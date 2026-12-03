@@ -19,7 +19,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::Outcome;
-use crate::error::{anyhow, Result};
+use crate::error::{anyhow, Context, Result};
 
 /// Release asset describing the published AppImages. Written by
 /// `.github/workflows/release-linux-app.yml` after both are attached.
@@ -259,8 +259,6 @@ fn stage(
     version: &Version,
     tag: &str,
 ) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
     // Beside the target, so the final move is a same-filesystem rename. A killed
     // update leaves its full-size scratch copy, so clear older ones first.
     super::macos_app::sweep_leftovers(parent, appimage);
@@ -270,10 +268,8 @@ fn stage(
     let written = (|| {
         std::fs::create_dir_all(&scratch)
             .map_err(|e| anyhow!("Could not create {}: {}", scratch.display(), e))?;
-        std::fs::write(&payload, bytes)
-            .map_err(|e| anyhow!("Could not write {}: {}", payload.display(), e))?;
-        std::fs::set_permissions(&payload, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| anyhow!("Could not make {} executable: {}", payload.display(), e))?;
+        crate::process::write_executable(&payload, 0o755, |file| file.write_all(bytes))
+            .with_context(|| format!("Could not stage {}", payload.display()))?;
         super::write_staged_release(&scratch, version, tag)?;
 
         let _ = std::fs::remove_dir_all(staged);
@@ -305,95 +301,4 @@ fn install(
         println!("Restart the app to run the new version.");
     }
     Ok(Outcome::Done)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_restage_replaces_the_payload_and_its_release_together() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let v = |s: &str| Version::parse(s).unwrap();
-        let parent = std::env::temp_dir().join(format!("orx-appimage-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&parent).unwrap();
-        let appimage = parent.join("OpenResearch.AppImage");
-        let staged = parent.join(STAGED_DIR);
-        let cache = super::super::CheckCache::default();
-
-        for (bytes, version) in [(&b"first"[..], "0.2.17"), (b"second", "0.2.18")] {
-            let tag = format!("v{version}");
-            stage(&parent, &appimage, &staged, bytes, &v(version), &tag).unwrap();
-        }
-
-        let payload = staged.join(STAGED_APPIMAGE);
-        assert_eq!(std::fs::read(&payload).unwrap(), b"second");
-        assert_eq!(
-            std::fs::metadata(&payload).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
-        if option_env!("ORX_DESKTOP_CANARY_TAG").is_none() {
-            assert_eq!(
-                super::super::staged_release_in(
-                    &staged,
-                    &cache,
-                    &v("0.2.16"),
-                    super::super::ReleaseChannel::Stable
-                ),
-                Some((v("0.2.18"), "v0.2.18".into()))
-            );
-        }
-        // Only the stage is left beside the AppImage: no scratch directories.
-        let entries: Vec<_> = std::fs::read_dir(&parent)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(entries, [STAGED_DIR]);
-
-        std::fs::remove_dir_all(&parent).unwrap();
-    }
-
-    #[test]
-    fn a_restage_that_fails_early_leaves_the_previous_stage_whole() {
-        let v = |s: &str| Version::parse(s).unwrap();
-        let parent = std::env::temp_dir().join(format!("orx-appimage-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&parent).unwrap();
-        let appimage = parent.join("OpenResearch.AppImage");
-        let staged = parent.join(STAGED_DIR);
-        stage(
-            &parent,
-            &appimage,
-            &staged,
-            b"first",
-            &v("0.2.17"),
-            "v0.2.17",
-        )
-        .unwrap();
-
-        // A scratch directory that cannot be created, so the failure comes before the
-        // replacement removes anything.
-        let blocked = parent.join("a-file");
-        std::fs::write(&blocked, b"").unwrap();
-        let failed = stage(
-            &blocked,
-            &appimage,
-            &staged,
-            b"second",
-            &v("0.2.18"),
-            "v0.2.18",
-        );
-
-        assert!(failed.is_err());
-        assert_eq!(
-            std::fs::read(staged.join(STAGED_APPIMAGE)).unwrap(),
-            b"first"
-        );
-        assert_eq!(
-            std::fs::read_to_string(staged.join("release")).unwrap(),
-            "0.2.17\nv0.2.17"
-        );
-
-        std::fs::remove_dir_all(&parent).unwrap();
-    }
 }

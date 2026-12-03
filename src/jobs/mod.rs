@@ -1,14 +1,12 @@
-//! Job backends — external compute that orx launches and supervises itself.
+//! Job backends — provider clients the run engine's adapters drive.
 //!
-//! Orx submits natively (HF Jobs, Modal, Vercel Sandbox, Kubernetes, SSH, Slurm, an OpenResearch
-//! box, Tinker through a local controller, or this machine) and a detached
-//! `orx supervise` watches the job beside it. The run's `backend_json` descriptor
-//! is the serialized handle a later supervisor uses to reattach.
+//! A run launched by orx 0.2 keeps its handle in `backend_json` as a [`BackendDescriptor`], which
+//! the engine reads to watch or adopt it.
 
 pub mod huggingface;
 pub mod kubernetes;
 pub mod localbox;
-mod managed_env;
+pub(crate) mod managed_env;
 pub mod modal;
 pub mod openresearch;
 pub mod ray;
@@ -18,7 +16,7 @@ pub mod ssh;
 pub mod tinker;
 pub mod vercel;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -46,10 +44,44 @@ pub fn default_python_env(env: &HashMap<String, String>) -> HashMap<String, Stri
     env
 }
 
-/// Backend descriptor stored on the local run.
-/// `kind` discriminates. This is a fixed field list — a key absent here does
-/// NOT survive a parse → to_json round-trip, so anything a backend must keep
-/// needs its own (optional) field.
+/// This process's interpreter overrides, for `orx up` to check against its own.
+pub fn caller_python_overrides() -> BTreeMap<String, String> {
+    [modal::MODAL_ENV, vercel::VERCEL_ENV]
+        .iter()
+        .filter_map(|env| env.override_var)
+        .filter_map(|var| Some((var.to_string(), std::env::var(var).ok()?)))
+        .filter(|(_, python)| !python.trim().is_empty())
+        .collect()
+}
+
+/// A provider's answer to a launch that nothing started: its HTTP status, which the engine
+/// judges, or `None` when nothing is left running for certain.
+#[derive(Debug, Deserialize)]
+pub struct Refused {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+/// Launchers exit with this code after printing a [`Refused`] as JSON on stderr.
+const LAUNCHER_REFUSED: i32 = 6;
+
+/// A Python launcher's refusal, if its exit says it printed one.
+fn launcher_refusal(code: Option<i32>, stderr: &str) -> Option<Refused> {
+    if code != Some(LAUNCHER_REFUSED) {
+        return None;
+    }
+    serde_json::from_str(stderr.trim()).ok()
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Backend descriptor stored on the local run; `kind` discriminates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendDescriptor {
@@ -90,7 +122,7 @@ pub struct BackendDescriptor {
     pub ssh_port: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_user: Option<String>,
-    /// Requested execution limit for OpenResearch and Slurm jobs.
+    /// Requested execution limit for OpenResearch, Hugging Face, and Slurm jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     /// Requested `#SBATCH --cpus-per-task` (slurm_job only).
@@ -110,28 +142,14 @@ pub struct BackendDescriptor {
     /// The host's storage root at submit; Slurm derives its run dir from it, SSH keeps it for source-cache cleanup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_root: Option<String>,
+    /// Fields a newer orx wrote, kept so an older supervisor's rewrite doesn't drop them.
+    #[serde(flatten)]
+    pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 impl BackendDescriptor {
     pub fn parse(json: &str) -> Result<Self> {
         serde_json::from_str(json).map_err(|e| anyhow!("Unreadable backend descriptor: {}", e))
-    }
-
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
-    }
-
-    /// The HF (namespace, jobId) handle, or an error naming what's missing.
-    pub fn hf_ref(&self) -> Result<(&str, &str)> {
-        if self.kind != "hf_job" {
-            return Err(anyhow!("Unsupported backend kind: {}", self.kind));
-        }
-        match (self.namespace.as_deref(), self.job_id.as_deref()) {
-            (Some(ns), Some(id)) => Ok((ns, id)),
-            _ => Err(anyhow!(
-                "Backend descriptor is missing namespace/jobId — was the job submitted?"
-            )),
-        }
     }
 
     /// The k8s (namespace, job name) handle; context rides on `self.context`.
@@ -145,16 +163,6 @@ impl BackendDescriptor {
                 "Backend descriptor is missing namespace/jobName — was the job submitted?"
             )),
         }
-    }
-
-    /// The Modal sandbox id (the reattach handle); `namespace` holds the app.
-    pub fn modal_ref(&self) -> Result<&str> {
-        if self.kind != "modal_job" {
-            return Err(anyhow!("Unsupported backend kind: {}", self.kind));
-        }
-        self.job_id.as_deref().ok_or_else(|| {
-            anyhow!("Backend descriptor is missing the Modal sandbox id — was the job submitted?")
-        })
     }
 
     /// The Vercel (sandbox name, process id) handle; the name rides on
@@ -181,30 +189,6 @@ impl BackendDescriptor {
             (Some(host), Some(id)) => Ok((host, id)),
             _ => Err(anyhow!(
                 "Backend descriptor is missing the slurm host/job id — was the job submitted?"
-            )),
-        }
-    }
-
-    /// The local run dir (the reattach handle) for a local controller.
-    pub fn local_ref(&self) -> Result<&str> {
-        if !matches!(self.kind.as_str(), "local_job" | "tinker_job") {
-            return Err(anyhow!("Unsupported backend kind: {}", self.kind));
-        }
-        self.job_id.as_deref().ok_or_else(|| {
-            anyhow!("Backend descriptor is missing the run dir — was the job submitted?")
-        })
-    }
-
-    /// The Ray Jobs (address, submission id) handle; address rides on
-    /// `namespace`, dashboard link on `url`.
-    pub fn ray_ref(&self) -> Result<(&str, &str)> {
-        if self.kind != "ray_job" {
-            return Err(anyhow!("Unsupported backend kind: {}", self.kind));
-        }
-        match (self.namespace.as_deref(), self.job_id.as_deref()) {
-            (Some(addr), Some(id)) => Ok((addr, id)),
-            _ => Err(anyhow!(
-                "Backend descriptor is missing the Ray address/submission id — was the job submitted?"
             )),
         }
     }
@@ -256,211 +240,5 @@ impl BackendDescriptor {
         );
         target.managed_generation = Some(self.job_id.clone()?);
         Some(target)
-    }
-}
-
-/// Map an HF job stage onto the local run-status vocabulary. `UPDATING` appears
-/// in the wild as a live state (see huggingface_hub).
-pub fn stage_to_run_status(stage: &str) -> crate::store::RunStatus {
-    use crate::store::RunStatus;
-    match stage {
-        "SCHEDULING" => RunStatus::Starting,
-        "RUNNING" | "UPDATING" => RunStatus::Running,
-        "COMPLETED" => RunStatus::Done,
-        "ERROR" => RunStatus::Failed,
-        "CANCELED" | "DELETED" => RunStatus::Cancelled,
-        _ => RunStatus::Running,
-    }
-}
-
-pub fn is_terminal_stage(stage: &str) -> bool {
-    matches!(stage, "COMPLETED" | "CANCELED" | "ERROR" | "DELETED")
-}
-
-/// A run log's lines. An unterminated last line may still be mid-flush, so it
-/// only counts once the writer has exited (`drain`).
-pub fn log_lines(text: &str, drain: bool) -> impl Iterator<Item = &str> {
-    text.split_inclusive('\n')
-        .filter_map(move |line| match line.strip_suffix('\n') {
-            Some(line) => Some(line.strip_suffix('\r').unwrap_or(line)),
-            None => drain.then_some(line),
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn openresearch_descriptor() -> BackendDescriptor {
-        BackendDescriptor {
-            ssh_container: None,
-            monitoring_error: None,
-            cancellation_accepted: false,
-            rental_lease: None,
-            kind: "openresearch_job".to_string(),
-            namespace: Some("org_1".to_string()),
-            job_id: Some("sb_1".to_string()),
-            flavor: Some("h100_sxm:2".to_string()),
-            image: None,
-            url: None,
-            context: None,
-            manifest: None,
-            resources: None,
-            ssh_host: None,
-            ssh_port: None,
-            ssh_user: None,
-            timeout_secs: Some(14_400),
-            cpus_per_task: None,
-            mem: None,
-            source_digest: None,
-            source_path: None,
-            source_size: None,
-            remote_root: None,
-        }
-    }
-
-    /// The ssh endpoint fields are camelCase on the wire, absent while `None`,
-    /// and survive a parse → to_json round-trip once set.
-    #[test]
-    fn openresearch_descriptor_round_trips() {
-        let mut d = openresearch_descriptor();
-        let json = d.to_json();
-        assert!(
-            !json.contains("sshHost"),
-            "None fields must not serialize: {json}"
-        );
-        assert!(json.contains("\"timeoutSecs\":14400"), "{json}");
-
-        d.ssh_host = Some("203.0.113.7".to_string());
-        d.ssh_port = Some(22022);
-        d.ssh_user = Some("root".to_string());
-        d.cpus_per_task = Some(8);
-        d.mem = Some("64G".to_string());
-        let json = d.to_json();
-        assert!(json.contains("\"sshHost\":\"203.0.113.7\""), "{json}");
-        assert!(json.contains("\"cpusPerTask\":8"), "{json}");
-
-        let back = BackendDescriptor::parse(&json).unwrap();
-        assert_eq!(back.ssh_port, Some(22022));
-        assert_eq!(back.mem.as_deref(), Some("64G"));
-        assert_eq!(
-            crate::local::slurm::requested_resources(&back).as_deref(),
-            Some("cpus 8  mem 64G")
-        );
-        assert_eq!(
-            crate::local::slurm::status_resources(&back),
-            "requested cpus 8  mem 64G"
-        );
-        d.cpus_per_task = None;
-        assert_eq!(
-            crate::local::slurm::requested_resources(&d).as_deref(),
-            Some("cpus partition default  mem 64G")
-        );
-        d.mem = None;
-        assert_eq!(crate::local::slurm::requested_resources(&d), None);
-        assert_eq!(back.openresearch_ref().unwrap(), ("org_1", "sb_1"));
-    }
-
-    /// Descriptors written before the ssh/timeout fields existed still parse.
-    #[test]
-    fn older_descriptors_without_new_fields_still_parse() {
-        let d = BackendDescriptor::parse(
-            r#"{"kind":"ssh_job","namespace":"mybox","jobId":".orx/runs/r1"}"#,
-        )
-        .unwrap();
-        assert_eq!(d.ssh_ref().unwrap(), ("mybox", ".orx/runs/r1"));
-        assert_eq!(d.ssh_host, None);
-        assert_eq!(d.timeout_secs, None);
-        assert_eq!(d.cpus_per_task, None);
-        // A Slurm run from before cpus/mem were recorded may still have requested them.
-        let slurm =
-            BackendDescriptor::parse(r#"{"kind":"slurm_job","namespace":"login","jobId":"123"}"#)
-                .unwrap();
-        assert_eq!(
-            crate::local::slurm::status_resources(&slurm),
-            "requested cpus/mem: unknown (older run or partition default)"
-        );
-        assert_eq!(d.ssh_container, None);
-        let mut d = d;
-        d.ssh_container = Some(ssh::ContainerRun {
-            reference: "research".into(),
-            id: "immutable-id".into(),
-            started_at: "2026-09-21T00:00:00Z".into(),
-            run_dir: "/home/user/.orx/runs/r1".into(),
-        });
-        let json = d.to_json();
-        assert!(json.contains("sshContainer"));
-        assert_eq!(
-            BackendDescriptor::parse(&json).unwrap().ssh_container,
-            d.ssh_container
-        );
-    }
-
-    #[test]
-    fn tinker_descriptor_round_trips_as_a_local_handle() {
-        let json = r#"{"kind":"tinker_job","jobId":"/tmp/run"}"#;
-        let descriptor = BackendDescriptor::parse(json).unwrap();
-        assert_eq!(descriptor.local_ref().unwrap(), "/tmp/run");
-        assert_eq!(
-            BackendDescriptor::parse(&descriptor.to_json())
-                .unwrap()
-                .kind,
-            "tinker_job"
-        );
-    }
-
-    #[test]
-    fn openresearch_ref_rejects_other_kinds() {
-        let mut d = openresearch_descriptor();
-        d.kind = "ssh_job".to_string();
-        assert!(d.openresearch_ref().is_err());
-        assert!(d.openresearch_ssh_target().is_none());
-    }
-
-    /// The target is only available once the supervisor recorded the endpoint,
-    /// and carries the port + first-use host-key options.
-    #[test]
-    fn openresearch_ssh_target_builds_dest_and_opts() {
-        let mut d = openresearch_descriptor();
-        assert!(d.openresearch_ssh_target().is_none());
-        d.ssh_host = Some("203.0.113.7".to_string());
-        d.ssh_port = Some(22022);
-        d.ssh_user = Some("root".to_string());
-        let target = d.openresearch_ssh_target().unwrap();
-        assert_eq!(target.dest, "root@203.0.113.7");
-        let opts = target.extra_opts.join(" ");
-        assert!(opts.contains("-p 22022"), "{opts}");
-        assert!(opts.contains("StrictHostKeyChecking=no"), "{opts}");
-    }
-
-    #[test]
-    fn default_python_env_injects_when_absent_and_lets_author_win() {
-        // Injected when the caller didn't set them.
-        let got = default_python_env(&HashMap::new());
-        assert_eq!(got.get(PYTHONUNBUFFERED).map(String::as_str), Some("1"));
-        assert_eq!(got.get(PYTHONIOENCODING).map(String::as_str), Some("utf-8"));
-
-        // Explicit values are preserved — even falsy ones — never overwritten.
-        let author = HashMap::from([
-            (PYTHONUNBUFFERED.to_string(), "0".to_string()),
-            (PYTHONIOENCODING.to_string(), "cp1252".to_string()),
-        ]);
-        let got = default_python_env(&author);
-        assert_eq!(got.get(PYTHONUNBUFFERED).map(String::as_str), Some("0"));
-        assert_eq!(
-            got.get(PYTHONIOENCODING).map(String::as_str),
-            Some("cp1252")
-        );
-    }
-
-    #[test]
-    fn log_lines_hold_back_a_partial_last_line_until_drained() {
-        let text = "a\r\nb\n{\"partial\": ";
-        assert_eq!(log_lines(text, false).collect::<Vec<_>>(), ["a", "b"]);
-        assert_eq!(
-            log_lines(text, true).collect::<Vec<_>>(),
-            ["a", "b", "{\"partial\": "]
-        );
-        assert_eq!(log_lines("", true).count(), 0);
     }
 }

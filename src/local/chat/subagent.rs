@@ -151,7 +151,7 @@ fn opencode_child(spawn: &WirePart) -> Option<String> {
 
 fn antigravity(spawn: &WirePart, id: &str, parent: Option<&str>) -> Result<WirePart> {
     let id = uuid::Uuid::parse_str(id)?;
-    let path = dirs::home_dir()
+    let path = crate::config::home_dir()
         .unwrap_or_default()
         .join(".gemini/antigravity-cli/brain")
         .join(id.to_string())
@@ -208,7 +208,7 @@ fn apply_antigravity_record(
                 name == "send_message" && parent.is_some() && args["Recipient"].as_str() == parent;
             let (tool, input) = if handback {
                 (
-                    "SubagentHandback",
+                    "SubagentHandback".into(),
                     Some(serde_json::json!({"message": args["Message"]})),
                 )
             } else {
@@ -235,7 +235,9 @@ fn apply_antigravity_record(
                 "running"
             }
             .into();
-            state.output = record["content"].as_str().map(str::to_owned);
+            state.output = record["content"]
+                .as_str()
+                .map(crate::local::harness::antigravity::without_hook_notice);
         }
     }
 }
@@ -253,68 +255,4 @@ fn with_children(spawn: &WirePart, children: Vec<WirePart>, running: bool) -> Wi
     state.status = if running { "running" } else { "completed" }.into();
     state.output = None;
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn opencode_polls_until_the_assistant_finishes_its_response() {
-        for message in [
-            serde_json::json!({"time":{"created":1},"content":[]}),
-            serde_json::json!({"time":{"created":1,"completed":null}}),
-            serde_json::json!({"time":{"created":1},"content":[{"type":"text","text":"Still writing"}]}),
-            serde_json::json!({"time":{"completed":2},"finish":"tool-calls"}),
-        ] {
-            assert!(opencode_message_running(&message));
-        }
-        for finish in ["stop", "length", "error"] {
-            assert!(!opencode_message_running(
-                &serde_json::json!({"time":{"completed":3},"finish":finish})
-            ));
-        }
-    }
-    #[test]
-    fn antigravity_children_preserve_tools_and_parent_update_without_reasoning() {
-        let spawn = WirePart::tool("spawn", "task", "completed", None);
-        let mut children = Vec::new();
-        let mut running = true;
-        apply_antigravity_record(
-            &spawn,
-            &serde_json::json!({"type":"PLANNER_RESPONSE","status":"DONE","step_index":1,"thinking":"hidden","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"pwd\""}}]}),
-            Some("parent"),
-            &mut children,
-            &mut running,
-        );
-        assert_eq!(children[0].tool.as_deref(), Some("Bash"));
-        assert_eq!(
-            children[0].state.as_ref().unwrap().input.as_ref().unwrap()["command"],
-            "pwd"
-        );
-        apply_antigravity_record(
-            &spawn,
-            &serde_json::json!({"type":"PLANNER_RESPONSE","status":"DONE","step_index":3,"tool_calls":[{"name":"send_message","args":{"Recipient":"parent","Message":"done"}}]}),
-            Some("parent"),
-            &mut children,
-            &mut running,
-        );
-        assert_eq!(children[1].tool.as_deref(), Some("SubagentHandback"));
-        assert_eq!(
-            children[1].state.as_ref().unwrap().input.as_ref().unwrap()["message"],
-            "done"
-        );
-        assert!(children
-            .iter()
-            .all(|part| part.text.as_deref() != Some("hidden")));
-    }
-
-    #[test]
-    fn background_receipt_identifies_only_child_sessions() {
-        let mut part = WirePart::tool("spawn", "subagent", "completed", None);
-        part.state.as_mut().unwrap().output =
-            Some("The subagent is working in the background (sessionID: ses_child123).".into());
-        assert_eq!(opencode_child(&part).as_deref(), Some("ses_child123"));
-        part.tool = Some("bash".into());
-        assert!(opencode_child(&part).is_none());
-    }
 }

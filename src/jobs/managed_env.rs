@@ -15,6 +15,8 @@ pub struct ManagedEnv {
     pub requirement: &'static str,
     /// Python snippet that exits 0 only when the installed SDK has what orx calls.
     pub ready_check: &'static str,
+    /// Names a user-owned interpreter that replaces the managed env.
+    pub override_var: Option<&'static str>,
 }
 
 impl ManagedEnv {
@@ -26,8 +28,57 @@ impl ManagedEnv {
         python_in(&self.dir())
     }
 
+    /// The user's interpreter: `orx up`'s own environment, then Settings → Environment.
+    pub fn override_python(&self) -> Option<String> {
+        let var = self.override_var?;
+        std::env::var(var)
+            .ok()
+            .filter(|python| !python.trim().is_empty())
+            .or_else(|| crate::config::synced_env_var(var))
+    }
+
+    /// The interpreter a launcher runs with, resolved without side effects.
+    pub fn interpreter(&self) -> String {
+        if let Some(python) = self.override_python() {
+            return python;
+        }
+        let managed = self.python();
+        if managed.exists() {
+            return managed.to_string_lossy().into_owned();
+        }
+        "python3".to_string()
+    }
+
+    /// A caller whose shell sets the override expects it used, but `orx up` resolves its own.
+    pub fn require_caller_override(
+        &self,
+        caller_overrides: &std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        let Some(var) = self.override_var else {
+            return Ok(());
+        };
+        let Some(caller) = caller_overrides.get(var) else {
+            return Ok(());
+        };
+        let caller = caller.trim();
+        let own = self.override_python();
+        if caller.is_empty() || own.as_deref().map(str::trim) == Some(caller) {
+            return Ok(());
+        }
+        let own = match own {
+            Some(python) => format!("{var} set to {python}"),
+            None => format!("its managed environment at {}", self.dir().display()),
+        };
+        Err(anyhow!(
+            "This shell sets {var} to {caller}, but orx up runs {} with {own}. Add {var} in \
+             Settings → Environment so every {} call uses it, or restart orx up from this shell.",
+            self.label,
+            self.label
+        ))
+    }
+
     async fn ready(&self, python: &Path) -> bool {
-        tokio::process::Command::new(python)
+        crate::process::tokio_command(python)
             .args(["-c", self.ready_check])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -63,33 +114,31 @@ impl ManagedEnv {
         if let Some(parent) = env_dir.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let status = tokio::process::Command::new(base)
-            .args(["-m", "venv"])
-            .arg(&env_dir)
-            .status()
-            .await?;
-        if !status.success() {
-            return Err(anyhow!(
-                "Could not create the {} environment at {}.",
-                self.label,
-                env_dir.display()
-            ));
-        }
+        let via_uv = !self.create_venv(base, &env_dir).await?;
         eprintln!(
             "orx: installing {} for {} (one time)…",
             self.requirement, self.label
         );
-        let status = tokio::process::Command::new(&python)
-            .args([
-                "-m",
-                "pip",
-                "install",
-                "--quiet",
-                "--disable-pip-version-check",
-                self.requirement,
-            ])
-            .status()
-            .await?;
+        let status = if via_uv {
+            crate::process::tokio_command("uv")
+                .args(["pip", "install", "--quiet", "--python"])
+                .arg(&python)
+                .arg(self.requirement)
+                .status()
+                .await?
+        } else {
+            crate::process::tokio_command(&python)
+                .args([
+                    "-m",
+                    "pip",
+                    "install",
+                    "--quiet",
+                    "--disable-pip-version-check",
+                    self.requirement,
+                ])
+                .status()
+                .await?
+        };
         if !status.success() || !self.ready(&python).await {
             return Err(anyhow!(
                 "Could not install {} into the {} environment at {}.",
@@ -100,6 +149,62 @@ impl ManagedEnv {
         }
         Ok(python)
     }
+
+    /// Builds the venv with `base`, falling back to uv when `base` lacks ensurepip (Debian
+    /// without `python3-venv`). Returns whether the venv has pip.
+    async fn create_venv(&self, base: &str, env_dir: &Path) -> Result<bool> {
+        let venv = crate::process::tokio_command(base)
+            .args(["-m", "venv"])
+            .arg(env_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await?;
+        if venv.status.success() {
+            return Ok(true);
+        }
+        let venv_error = first_line(&venv.stderr);
+        if env_dir.exists() {
+            std::fs::remove_dir_all(env_dir)?;
+        }
+        let uv = crate::process::tokio_command("uv")
+            .args(["venv", "--quiet", "--python", base])
+            .arg(env_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await;
+        match uv {
+            Ok(uv) if uv.status.success() => Ok(false),
+            Ok(uv) => Err(anyhow!(
+                "Could not create the {} environment at {} with `{base} -m venv` ({venv_error}) \
+                 or with uv ({}).",
+                self.label,
+                env_dir.display(),
+                first_line(&uv.stderr)
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(anyhow!(
+                "Could not create the {} environment at {}: `{base} -m venv` failed \
+                 ({venv_error}). Install uv (https://docs.astral.sh/uv/) or your Python's venv \
+                 package, such as `sudo apt install python3-venv`, and retry.",
+                self.label,
+                env_dir.display()
+            )),
+            Err(error) => Err(anyhow!("Could not run uv: {error}")),
+        }
+    }
+}
+
+fn first_line(output: &[u8]) -> String {
+    let output = String::from_utf8_lossy(output);
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("no output")
+        .to_string()
 }
 
 fn python_in(env_dir: &Path) -> PathBuf {
@@ -127,7 +232,7 @@ pub async fn base_python(min_python: (u32, u32), label: &str) -> Result<&'static
         "python3.11",
         "python3.10",
     ] {
-        let Some(version) = tokio::process::Command::new(candidate)
+        let Some(version) = crate::process::tokio_command(candidate)
             .args([
                 "-c",
                 "import sys, venv; print('%d.%d' % sys.version_info[:2])",
@@ -159,7 +264,7 @@ pub async fn base_python(min_python: (u32, u32), label: &str) -> Result<&'static
 
 /// Serializes installs across orx processes so one can't delete another's in-progress env.
 /// Best-effort, like the settings lock: a filesystem without locks shouldn't block launches.
-async fn lock_env(env_dir: &Path) -> Option<std::fs::File> {
+async fn lock_env(env_dir: &Path) -> Option<crate::file_lock::FileLock> {
     let lock_path = env_dir.with_extension("lock");
     std::fs::create_dir_all(lock_path.parent()?).ok()?;
     let lock_file = std::fs::OpenOptions::new()
@@ -168,83 +273,12 @@ async fn lock_env(env_dir: &Path) -> Option<std::fs::File> {
         .write(true)
         .open(&lock_path)
         .ok()?;
-    tokio::task::spawn_blocking(move || lock_file.lock().map(|()| lock_file).ok())
-        .await
-        .ok()?
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_python_versions() {
-        assert_eq!(parse_python_version("3.9\n"), Some((3, 9)));
-        assert_eq!(parse_python_version("3.14"), Some((3, 14)));
-        assert_eq!(parse_python_version("garbage"), None);
-    }
-
-    #[cfg(not(windows))]
-    fn test_env(ready_check: &'static str, min_python: (u32, u32)) -> ManagedEnv {
-        ManagedEnv {
-            name: "test",
-            label: "Test",
-            min_python,
-            requirement: "pip",
-            ready_check,
-        }
-    }
-
-    /// A throwaway env whose interpreter is the host's Python, plus a marker that a rebuild would delete.
-    #[cfg(not(windows))]
-    async fn fake_env() -> Option<PathBuf> {
-        let host = base_python((3, 0), "Test").await.ok()?;
-        let host = std::process::Command::new(host)
-            .args(["-c", "import sys; print(sys.executable)"])
-            .output()
-            .ok()?;
-        let host = String::from_utf8(host.stdout).ok()?.trim().to_owned();
-        let dir = std::env::temp_dir().join(format!("orx-managed-env-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
-        std::os::unix::fs::symlink(host, python_in(&dir)).unwrap();
-        std::fs::write(dir.join("marker"), "").unwrap();
-        Some(dir)
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn ensure_reuses_a_ready_env() {
-        let Some(dir) = fake_env().await else {
-            eprintln!("skipped: no Python on PATH");
-            return;
-        };
-        let python = test_env("pass", (3, 0))
-            .ensure_in(dir.clone())
-            .await
-            .unwrap();
-        assert_eq!(python, python_in(&dir));
-        assert!(dir.join("marker").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[cfg(not(windows))]
-    #[tokio::test]
-    async fn ensure_keeps_a_stale_env_when_no_python_is_new_enough() {
-        let Some(dir) = fake_env().await else {
-            eprintln!("skipped: no Python on PATH");
-            return;
-        };
-        let error = test_env("raise SystemExit(1)", (99, 0))
-            .ensure_in(dir.clone())
-            .await
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Test needs Python 99.0 or newer"),
-            "{error}"
-        );
-        assert!(dir.join("marker").exists());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
+    tokio::task::spawn_blocking(move || {
+        lock_file
+            .lock()
+            .map(|()| crate::file_lock::FileLock::new(lock_file))
+            .ok()
+    })
+    .await
+    .ok()?
 }

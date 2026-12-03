@@ -1,14 +1,12 @@
 //! Native folder selection for the loopback dashboard.
 
 use std::path::PathBuf;
-#[cfg(not(target_os = "windows"))]
-use std::process::Command;
 
 use crate::error::{anyhow, Result};
 
 #[cfg(target_os = "macos")]
 pub fn pick_folder() -> Result<Option<PathBuf>> {
-    let output = Command::new("osascript")
+    let output = crate::process::command("osascript")
         .args([
             "-e",
             "POSIX path of (choose folder with prompt \"Choose a project folder\")",
@@ -66,6 +64,8 @@ pub fn pick_folder() -> Result<Option<PathBuf>> {
     }
 
     // A visible topmost owner keeps the modal dialog in front of the dashboard.
+    // SAFETY: the class and window names are static NUL-terminated literals; every other
+    // pointer is null, which CreateWindowExW accepts for no parent, menu, instance or param.
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -88,6 +88,7 @@ pub fn pick_folder() -> Result<Option<PathBuf>> {
             std::io::Error::last_os_error()
         )
     })?);
+    // SAFETY: `hwnd` is the live window `owner` created on this thread and destroys on drop.
     unsafe {
         SetForegroundWindow(hwnd);
     }
@@ -118,7 +119,7 @@ pub fn pick_folder() -> Result<Option<PathBuf>> {
             ][..],
         ),
     ] {
-        let mut picker = Command::new(program);
+        let mut picker = crate::process::command(program);
         picker.args(args);
         crate::local::shell_env::restore_host_gui_env(&mut picker);
         // `.` is kdialog's start folder; the app's own is inside the read-only image.

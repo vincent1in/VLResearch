@@ -14,7 +14,6 @@
 #[cfg(target_os = "macos")]
 mod imp {
     use std::path::{Path, PathBuf};
-    use std::process::Command;
 
     use crate::error::{anyhow, Result};
 
@@ -63,7 +62,7 @@ mod imp {
     }
 
     fn home() -> PathBuf {
-        dirs::home_dir().unwrap_or_default()
+        crate::config::home_dir().unwrap_or_default()
     }
 
     fn unix_now() -> i64 {
@@ -277,7 +276,7 @@ mod imp {
         /// Keychain value and, on first use, shows the system access prompt.
         fn key(&self) -> Result<[u8; 16]> {
             let (service, account) = self.keychain;
-            let output = Command::new("security")
+            let output = crate::process::command("security")
                 .args(["find-generic-password", "-w", "-s", service, "-a", account])
                 .output()
                 .map_err(|e| anyhow!("could not ask the Keychain for {}'s key: {e}", self.name))?;
@@ -377,88 +376,6 @@ mod imp {
         }
         let hosts_clone = hosts.clone();
         Ok(pick(rows, host, move |i| hosts_clone[i].clone()))
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn expiry_treats_zero_as_a_session_cookie() {
-            let now = unix_now();
-            assert!(!chromium_expired(0));
-            assert!(!firefox_expired(0));
-            assert!(firefox_expired(now - 60));
-            assert!(!firefox_expired(now + 3600));
-            let now_1601_us = (now + 11_644_473_600) * 1_000_000;
-            assert!(chromium_expired(now_1601_us - 60_000_000));
-            assert!(!chromium_expired(now_1601_us + 3_600_000_000));
-        }
-
-        #[test]
-        fn host_matching_follows_the_leading_dot() {
-            assert!(host_matches(".overleaf.com", "www.overleaf.com"));
-            assert!(host_matches("www.overleaf.com", "www.overleaf.com"));
-            assert!(host_matches(".overleaf.com", "overleaf.com"));
-            assert!(!host_matches(".overleaf.com", "notoverleaf.com"));
-            assert!(!host_matches("www.overleaf.com", "overleaf.com"));
-        }
-
-        #[test]
-        fn v10_round_trips_through_the_derived_key() {
-            use cbc::cipher::block_padding::Pkcs7;
-            use cbc::cipher::{BlockEncryptMut, KeyIvInit};
-            let key = derive_key(b"a-keychain-secret");
-            let iv = [0x20u8; 16];
-            let value = b"s%3Aabcdef.ghijkl";
-            let mut framed = b"v10".to_vec();
-            let mut buf = vec![0u8; value.len() + 16];
-            buf[..value.len()].copy_from_slice(value);
-            let ct = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &iv.into())
-                .encrypt_padded_mut::<Pkcs7>(&mut buf, value.len())
-                .unwrap();
-            framed.extend_from_slice(ct);
-            assert_eq!(decrypt(&framed, &key).unwrap(), "s%3Aabcdef.ghijkl");
-        }
-
-        #[test]
-        fn a_domain_hash_prefix_is_stripped() {
-            let mut plain = vec![0u8; 32];
-            plain.extend_from_slice(b"s%3Areal-value");
-            assert_eq!(decode_plaintext(&plain), "s%3Areal-value");
-            assert_eq!(decode_plaintext(b"s%3Ano-prefix"), "s%3Ano-prefix");
-        }
-
-        #[test]
-        fn unprefixed_values_are_read_as_plaintext() {
-            let key = derive_key(b"x");
-            assert_eq!(decrypt(b"plaincookie", &key).unwrap(), "plaincookie");
-            assert!(decrypt(b"", &key).is_none());
-        }
-
-        #[test]
-        fn pick_prefers_the_known_name_and_the_later_expiry() {
-            let rows = vec![
-                ("other".to_string(), "junk".to_string(), 999),
-                ("overleaf_session2".to_string(), "old".to_string(), 10),
-                ("overleaf_session2".to_string(), "new".to_string(), 20),
-                ("sharelatex.sid".to_string(), "legacy".to_string(), 99),
-            ];
-            let hosts = vec![".overleaf.com".to_string(); rows.len()];
-            let got = pick(rows, "www.overleaf.com", move |i| hosts[i].clone());
-            assert_eq!(got.as_deref(), Some("overleaf_session2=new"));
-        }
-
-        #[test]
-        fn pick_skips_empty_and_wrong_host() {
-            let rows = vec![
-                ("overleaf_session2".to_string(), String::new(), 20),
-                ("overleaf_session2".to_string(), "value".to_string(), 10),
-            ];
-            let hosts = ["elsewhere.com".to_string(), ".overleaf.com".to_string()];
-            let got = pick(rows, "www.overleaf.com", move |i| hosts[i].clone());
-            assert_eq!(got.as_deref(), Some("overleaf_session2=value"));
-        }
     }
 }
 

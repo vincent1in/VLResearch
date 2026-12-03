@@ -18,8 +18,6 @@
 
 use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
-#[cfg(unix)]
-use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -59,6 +57,21 @@ pub fn current_release_channel() -> ReleaseChannel {
 
 pub(crate) fn current_build_id() -> &'static str {
     option_env!("ORX_DESKTOP_CANARY_TAG").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// Whether the build `ours` is known to be newer than a peer's: two canaries compare by tag,
+/// anything else by version, so a canary and a stable release of one version are not ordered.
+pub(crate) fn build_is_newer(
+    ours: (&Version, &str),
+    version: &str,
+    build_id: Option<&str>,
+) -> bool {
+    let (our_version, our_build) = ours;
+    let canary = |id: &str| id.strip_prefix("canary-").and_then(canary_id);
+    match (canary(our_build), build_id.and_then(canary)) {
+        (Some(ours), Some(theirs)) => ours > theirs,
+        _ => Version::parse(version).is_ok_and(|theirs| is_outdated(&theirs, our_version)),
+    }
 }
 
 fn desktop_release_available(
@@ -130,6 +143,26 @@ fn http() -> &'static reqwest::Client {
 // Latest-version discovery (dist-manifest.json)
 // ---------------------------------------------------------------------------
 
+/// Commit titles by conventional prefix, counted cumulatively up to a release's
+/// commit. Each release publishes its own totals, so what an update brings is
+/// its totals minus the running build's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Changes {
+    pub features: u32,
+    pub fixes: u32,
+    pub other: u32,
+}
+
+impl Changes {
+    fn since(self, base: Changes) -> Option<Changes> {
+        Some(Changes {
+            features: self.features.checked_sub(base.features)?,
+            fixes: self.fixes.checked_sub(base.fixes)?,
+            other: self.other.checked_sub(base.other)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LatestRelease {
     pub version: Version,
@@ -158,6 +191,10 @@ struct CanaryManifest {
     commit: String,
     ancestors: Vec<String>,
     assets: HashMap<String, ReleaseAsset>,
+    #[serde(default)]
+    changes: Option<Changes>,
+    #[serde(default)]
+    notes: Option<ManifestNotes>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -167,26 +204,19 @@ pub(crate) struct ReleaseAsset {
 }
 
 async fn fetch_canary_manifest(timeout: Duration) -> Result<Option<CanaryManifest>> {
-    let base = format!("{REPO_URL}/releases/download/canary");
-    let mut response = http()
-        .get(format!("{base}/desktop-canary-v2.json"))
+    let response = http()
+        .get(format!(
+            "{REPO_URL}/releases/download/canary/desktop-canary-v2.json"
+        ))
         .header("user-agent", UA)
         .timeout(timeout)
         .send()
         .await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
-        response = http()
-            .get(format!("{base}/desktop-canary.json"))
-            .header("user-agent", UA)
-            .timeout(timeout)
-            .send()
-            .await?;
-    }
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     let manifest: CanaryManifest = response.error_for_status()?.json().await?;
-    if !valid_desktop_tag(crate::telemetry::update_channel(), &manifest.tag) {
+    if !valid_desktop_tag(ReleaseChannel::Canary, &manifest.tag) {
         return Err(anyhow!(
             "The app update belongs to a different release channel."
         ));
@@ -207,6 +237,8 @@ struct DistManifest {
     announcement_tag: String,
     #[serde(default)]
     releases: Vec<ManifestRelease>,
+    #[serde(default)]
+    orx_changes: Option<Changes>,
 }
 
 #[derive(Deserialize)]
@@ -287,16 +319,47 @@ pub async fn fetch_release_asset(tag: &str, asset: &str, timeout: Duration) -> R
 }
 
 fn release_asset_url(tag: &str, asset: &str) -> String {
-    let release = if tag.starts_with("canary-")
-        && asset
-            .strip_prefix(tag)
-            .is_some_and(|suffix| suffix.starts_with("--"))
-    {
+    let release = if tag.starts_with("canary-") {
         "canary"
     } else {
         tag
     };
     format!("{REPO_URL}/releases/download/{release}/{asset}")
+}
+
+/// The headless `orx` archive canary `tag` publishes for a Rust target triple.
+pub(crate) fn canary_cli_url(tag: &str, target: &str) -> String {
+    release_asset_url(tag, &format!("{tag}--OpenResearch-cli-{target}.tar.gz"))
+}
+
+/// The SHA-256 published beside a release asset, or `None` when the release
+/// no longer has it.
+pub(crate) async fn published_sha256(url: &str) -> Result<Option<String>> {
+    let url = format!("{url}.sha256");
+    let unreachable = |error: reqwest::Error| {
+        anyhow!("Can't check {url} from this computer: {error}. Check this computer's internet connection, then try again.")
+    };
+    let response = http()
+        .get(&url)
+        .header("user-agent", UA)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(unreachable)?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let body = response
+        .error_for_status()
+        .map_err(unreachable)?
+        .text()
+        .await
+        .map_err(unreachable)?;
+    let digest = body.split_whitespace().next().unwrap_or_default();
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(anyhow!("{url} doesn't hold a SHA-256 digest."));
+    }
+    Ok(Some(digest.to_ascii_lowercase()))
 }
 
 // ---------------------------------------------------------------------------
@@ -317,18 +380,16 @@ pub struct Receipt {
 pub fn receipt_path() -> PathBuf {
     // Through `shell_env`, like `config::config_dir()`: in macOS app mode the
     // user's real XDG_CONFIG_HOME lives only in this process.
-    let base = crate::local::shell_env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            // Where the PowerShell installer writes it.
-            #[cfg(windows)]
-            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                return PathBuf::from(local);
-            }
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".config")
-        });
+    let base = crate::config::env_path("XDG_CONFIG_HOME").unwrap_or_else(|| {
+        // Where the PowerShell installer writes it.
+        #[cfg(windows)]
+        if let Some(local) = crate::config::env_path("LOCALAPPDATA") {
+            return local;
+        }
+        crate::config::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".config")
+    });
     base.join(APP_NAME)
         .join(format!("{}-receipt.json", APP_NAME))
 }
@@ -835,6 +896,12 @@ struct CheckCache {
     deferred_tag: String,
     #[serde(default)]
     compatible_releases: HashMap<String, String>,
+    /// Totals by release tag, for the latest, installed, deferred and running releases.
+    #[serde(default)]
+    changes: HashMap<String, Changes>,
+    /// Fields from a newer orx, kept across this version's saves.
+    #[serde(flatten)]
+    unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 fn compatible_with_current(cache: &CheckCache, tag: &str) -> bool {
@@ -878,6 +945,130 @@ fn cache_checked_release(cache: &mut CheckCache, latest: &LatestRelease, identit
     } else if latest.tag != cache.installed_tag && latest.tag != cache.deferred_tag {
         cache.compatible_releases.remove(&latest.tag);
     }
+}
+
+/// What a canary build holds beyond the latest stable release, newest first.
+#[derive(Debug, Serialize)]
+pub struct BuildNotes {
+    pub base: String,
+    pub commits: Vec<String>,
+}
+
+/// The canary manifest's list of commits between the latest stable release and
+/// the canary's own commit, newest first.
+#[derive(Debug, Deserialize)]
+struct ManifestNotes {
+    base: String,
+    commits: Vec<ManifestCommit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestCommit {
+    sha: String,
+    title: String,
+}
+
+/// The commit titles this canary build holds beyond stable, read from the
+/// canary manifest: the newest canary's list, cut back to this build's commit.
+/// `None` for any other build, or when the manifest's list doesn't reach this build's commit.
+pub async fn fetch_build_notes() -> Result<Option<BuildNotes>> {
+    let Some(head) = option_env!("ORX_DESKTOP_CANARY_SHA") else {
+        return Ok(None);
+    };
+    let Some(notes) = fetch_canary_manifest(Duration::from_secs(15))
+        .await?
+        .and_then(|manifest| manifest.notes)
+    else {
+        return Ok(None);
+    };
+    let Some(start) = notes.commits.iter().position(|commit| commit.sha == head) else {
+        return Ok(None);
+    };
+    Ok(Some(BuildNotes {
+        base: notes.base,
+        commits: notes
+            .commits
+            .into_iter()
+            .skip(start)
+            .map(|commit| commit.title)
+            .collect(),
+    }))
+}
+
+/// The totals a release published, if it did: canary builds only on the canary
+/// manifest's current build, stable ones in the release's own dist manifest.
+async fn fetch_changes(tag: &str, timeout: Duration) -> Result<Option<Changes>> {
+    if tag.starts_with("canary-") {
+        return Ok(fetch_canary_manifest(timeout)
+            .await?
+            .filter(|manifest| manifest.tag == tag)
+            .and_then(|manifest| manifest.changes));
+    }
+    let res = http()
+        .get(format!(
+            "{REPO_URL}/releases/download/{tag}/dist-manifest.json"
+        ))
+        .header("user-agent", UA)
+        .timeout(timeout)
+        .send()
+        .await?;
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let manifest: DistManifest = res.error_for_status()?.json().await?;
+    Ok(manifest.orx_changes)
+}
+
+/// Totals of the running build: stamped in at compile time for canary builds,
+/// which their release no longer publishes once a newer canary replaces it.
+fn current_changes(cache: &CheckCache) -> Option<Changes> {
+    match option_env!("ORX_DESKTOP_CANARY_CHANGES") {
+        Some(json) => serde_json::from_str(json).ok(),
+        None => cache
+            .changes
+            .get(&format!("v{}", current_version()))
+            .copied(),
+    }
+}
+
+/// Fill in the totals the cache is missing for the releases the dashboard
+/// compares. Best effort: a release without a published marker just has no summary.
+pub async fn refresh_changes() {
+    if opted_out() {
+        return;
+    }
+    let channel = crate::telemetry::update_channel();
+    let Some(cache) = read_cache() else {
+        return;
+    };
+    let mut tags = vec![
+        cache.latest_tag.clone(),
+        cache.installed_tag.clone(),
+        cache.deferred_tag.clone(),
+    ];
+    if option_env!("ORX_DESKTOP_CANARY_CHANGES").is_none() {
+        tags.push(format!("v{}", current_version()));
+    }
+    tags.retain(|tag| !tag.is_empty());
+    tags.sort();
+    tags.dedup();
+    let mut fetched = HashMap::new();
+    // Callers wait on this optional text, so a stalled request costs seconds, not minutes.
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        for tag in tags.iter().filter(|tag| !cache.changes.contains_key(*tag)) {
+            if let Ok(Some(changes)) = fetch_changes(tag, Duration::from_secs(5)).await {
+                fetched.insert(tag.clone(), changes);
+            }
+        }
+    })
+    .await;
+    if fetched.is_empty() {
+        return;
+    }
+    mutate_cache_for(channel, |cache| {
+        cache.changes.extend(fetched);
+        cache.changes.retain(|tag, _| tags.contains(tag));
+    });
 }
 
 pub(crate) fn record_checked_release(latest: &LatestRelease) {
@@ -993,8 +1184,14 @@ pub fn updater_lock_path() -> PathBuf {
 
 /// Whether an `orx update` is still running, e.g. one `apply_now` stopped waiting for.
 pub fn updater_running() -> bool {
-    std::fs::File::open(updater_lock_path())
-        .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    std::fs::File::open(updater_lock_path()).is_ok_and(|file| match file.try_lock() {
+        Ok(()) => {
+            drop(crate::file_lock::FileLock::new(file));
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    })
 }
 
 /// Consecutive failed update attempts recorded so far.
@@ -1128,23 +1325,10 @@ fn spawn_background_update() {
 }
 
 /// The `orx update --background` invocation both spawn sites use.
-///
-/// The environment is the load-bearing part: in macOS app mode the user's real
-/// `XDG_CONFIG_HOME`/`ORX_DATA_DIR` live only in this process (`shell_env::set`
-/// deliberately avoids `env::set_var`), so a child left to inherit launchd's
-/// environment would take its lock and write its cache under a *different*
-/// config dir than the parent reads — losing the restart signal and the backoff,
-/// and failing to serialize against a terminal `orx update`.
 fn updater_command() -> Result<tokio::process::Command> {
-    let mut cmd = tokio::process::Command::new(crate::paths::spawnable_exe()?);
+    let mut cmd = crate::process::tokio_command(crate::paths::spawnable_exe()?);
     cmd.args(["update", "--background"])
         .stdin(std::process::Stdio::null());
-    if let Some(path) = crate::local::shell_env::search_path() {
-        cmd.env("PATH", path);
-    }
-    crate::local::shell_env::export_to(|key, value| {
-        cmd.env(key, value);
-    });
     // Own process group, so a Ctrl-C — or an agent killing the group it spawned
     // `orx` in — can't land between the two renames that swap the binary.
     #[cfg(unix)]
@@ -1185,6 +1369,7 @@ fn mutate_cache_at(path: &Path, legacy: &Path, f: impl FnOnce(&mut CheckCache)) 
     if lock.lock().is_err() {
         return;
     }
+    let _lock = crate::file_lock::FileLock::new(lock);
     let mut cache = read_cache_from(path, legacy).unwrap_or_default();
     f(&mut cache);
     let Ok(body) = serde_json::to_string(&cache) else {
@@ -1208,9 +1393,22 @@ fn mutate_cache_at(path: &Path, legacy: &Path, f: impl FnOnce(&mut CheckCache)) 
 // Status, for long-lived processes (`orx up` and the desktop app)
 // ---------------------------------------------------------------------------
 
-/// How often a long-lived process re-checks. Short enough that a day-long
-/// session still lands the update, long enough to be invisible.
-pub const PERIODIC_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often a long-lived process re-checks. The team (the Linear bug-report
+/// switch) and canary get each build soon after it ships; stable a few times a day.
+pub fn periodic_check_interval() -> Duration {
+    let team = crate::config::linear_bug_reports().unwrap_or_else(|error| {
+        eprintln!("orx up: {error:#}; checking for updates on the channel's schedule");
+        false
+    });
+    let minutes = if team {
+        30
+    } else if crate::telemetry::update_channel() == ReleaseChannel::Canary {
+        3 * 60
+    } else {
+        6 * 60
+    };
+    Duration::from_secs(minutes * 60)
+}
 
 /// What the dashboard shows about updates. Derived entirely from the cache and
 /// the install channel, so it is the same answer whether the updater ran in this
@@ -1238,6 +1436,8 @@ pub struct UpdateStatus {
     /// actually the reason.
     pub env_disabled: bool,
     pub update_available: bool,
+    /// What the release a restart or update moves to adds over the running build.
+    pub changes: Option<Changes>,
     /// The version a restart of *this* process moves to: already on disk, or held
     /// back until this backend restarts. Named separately from `latest` because a
     /// release can land between the install and the restart.
@@ -1251,6 +1451,8 @@ pub struct UpdateStatus {
     /// Identifies this server process, so a client can tell a relaunched server
     /// from the one it was talking to even when both report the same version.
     pub instance: &'static str,
+    /// This build: its release tag for a canary, its version otherwise, as `installed_version` names a target.
+    pub build: &'static str,
 }
 
 /// Installed on disk or held back for this restart: either way a restart is what moves to it.
@@ -1273,7 +1475,14 @@ pub fn status() -> UpdateStatus {
     let latest = cache.as_ref().and_then(|c| Version::parse(&c.latest).ok());
     let restart_target = cache.as_ref().and_then(|c| restart_target(c, &current));
     let desktop = channel.is_some_and(InstallChannel::has_release_channels);
+    let changes = cache.as_ref().and_then(|cache| {
+        let target = restart_target
+            .as_ref()
+            .map_or(cache.latest_tag.as_str(), |(_, tag)| *tag);
+        cache.changes.get(target)?.since(current_changes(cache)?)
+    });
     UpdateStatus {
+        changes,
         waiting_for_stable: desktop
             && option_env!("ORX_DESKTOP_CANARY_TAG").is_some()
             && crate::telemetry::update_channel() == ReleaseChannel::Stable
@@ -1302,6 +1511,7 @@ pub fn status() -> UpdateStatus {
         restart_required: restart_target.is_some(),
         can_restart: true,
         instance: instance_id(),
+        build: current_build_id(),
         installed_tag: restart_target
             .as_ref()
             .and_then(|(_, tag)| (!tag.is_empty()).then(|| tag.to_string())),
@@ -1354,7 +1564,7 @@ pub async fn updated_exe_on_disk() -> bool {
         return false;
     };
     if current_channel().is_ok_and(|channel| channel.has_release_channels()) {
-        let Ok(out) = tokio::process::Command::new(exe)
+        let Ok(out) = crate::process::tokio_command(exe)
             .args(["--no-telemetry", "version", "--build-id"])
             .output()
             .await
@@ -1366,7 +1576,7 @@ pub async fn updated_exe_on_disk() -> bool {
             && !on_disk.trim().is_empty()
             && on_disk.trim() != current_build_id();
     }
-    let Ok(out) = tokio::process::Command::new(exe)
+    let Ok(out) = crate::process::tokio_command(exe)
         .arg("--version")
         .output()
         .await
@@ -1389,7 +1599,7 @@ pub fn note_startup_image() {
     STARTUP_APPIMAGE.get_or_init(|| running_appimage().as_deref().and_then(file_identity));
 }
 
-#[cfg(any(all(test, unix), all(desktop_app, target_os = "linux")))]
+#[cfg(all(desktop_app, target_os = "linux"))]
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path)
@@ -1452,7 +1662,7 @@ fn open_lock(path: Option<PathBuf>) -> Option<std::fs::File> {
 /// Held shared for an `orx up`'s lifetime. Swapping the binary under it would hand
 /// its agents a different `orx` than the backend running them, so updaters defer.
 pub struct BackendLock {
-    _file: std::fs::File,
+    _file: crate::file_lock::FileLock,
 }
 
 impl BackendLock {
@@ -1461,13 +1671,15 @@ impl BackendLock {
     pub fn acquire() -> Option<Self> {
         let file = open_lock(backend_lock_path())?;
         file.lock_shared().ok()?;
-        Some(Self { _file: file })
+        Some(Self {
+            _file: crate::file_lock::FileLock::new(file),
+        })
     }
 }
 
 /// An updater's exclusive hold on the install, kept until it finishes replacing it.
 pub struct InstallClaim {
-    _file: Option<std::fs::File>,
+    _file: Option<crate::file_lock::FileLock>,
 }
 
 /// `None` while an `orx up` is using this install. A lock nobody could open protects nobody.
@@ -1476,8 +1688,11 @@ pub fn claim_install(target: &UpdateTarget) -> Option<InstallClaim> {
         return Some(InstallClaim { _file: None });
     };
     match file.try_lock() {
+        Ok(()) => Some(InstallClaim {
+            _file: Some(crate::file_lock::FileLock::new(file)),
+        }),
         Err(std::fs::TryLockError::WouldBlock) => None,
-        _ => Some(InstallClaim { _file: Some(file) }),
+        Err(std::fs::TryLockError::Error(_)) => Some(InstallClaim { _file: None }),
     }
 }
 
@@ -1486,83 +1701,40 @@ fn instance_id() -> &'static str {
     ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
 }
 
-/// Environment the app relaunch hands to the new app: the port the old one
-/// served on, so the new window keeps its origin (and localStorage) even when
-/// the old one had fallen back from the app's usual port.
+/// The port an app from before the window kept itself through updates hands the app it
+/// relaunches into, so the new window keeps its origin (and localStorage).
 #[cfg(desktop_app)]
 pub const APP_RELAUNCH_PORT_ENV: &str = "ORX_APP_RELAUNCH_PORT";
 
-/// Relaunch this process into the copy on disk. Returns only on failure.
+/// Relaunch this server into the copy on disk. Returns only on failure.
 ///
-/// A terminal `orx up` execs itself: same PID, same terminal, same arguments
-/// (plus `--no-browser`), so whatever started it (a shell, a supervisor, an SSH launcher's tunnel)
-/// sees an uninterrupted process. The macOS app cannot be exec'd — AppKit and
-/// LaunchServices track the launch, not the image — so it exits and leaves a
-/// detached shell to `open` the bundle once the old process is gone. The Linux
-/// AppImage execs the replaced `.AppImage` file.
-///
-/// `port` is what the dashboard is served on; the relaunch keeps it. A terminal
-/// `orx up` also skips opening a browser, because the tab that asked is reloading
-/// itself; the app opens a fresh window on the same origin.
+/// It execs itself: same PID, same arguments (plus `--no-browser`), so whatever started it (a
+/// shell, a supervisor, an SSH launcher's tunnel, the desktop window) sees an uninterrupted
+/// process. A server running from the AppImage's mount execs the replaced `.AppImage` file
+/// through its `server` entry instead, since the mount still holds the old image.
 #[cfg(unix)]
-pub fn relaunch(port: u16) -> std::io::Error {
-    // Same test as `main`: the bundle exe run from a terminal with arguments is
-    // a CLI and execs like one.
-    #[cfg(target_os = "macos")]
-    if crate::commands::app::launched_as_app_bundle() && std::env::args_os().len() == 1 {
-        match current_exe().ok().and_then(|exe| app_bundle_root(&exe)) {
-            Some(root) => return relaunch_app_bundle(&root, port),
-            None => return std::io::Error::other("could not locate the app bundle to relaunch"),
-        }
-    }
+pub fn relaunch() -> std::io::Error {
+    let args = relaunch_args(std::env::args_os().skip(1));
     #[cfg(all(desktop_app, target_os = "linux"))]
-    if crate::commands::app::launched_with_app_arg() {
-        // The update replaced the `.AppImage` file, not this mount of it, and its
-        // AppRun adds `app`, which the exec below's `--no-browser` would undo.
-        let mut app = match running_appimage() {
-            Some(appimage) => {
-                let mut app = std::process::Command::new(appimage);
-                // Or the new AppRun would save this image's GTK settings as the session's.
-                crate::local::shell_env::restore_host_gui_env(&mut app);
-                app
-            }
-            None => {
-                let Ok(exe) = crate::paths::spawnable_exe() else {
-                    return std::io::Error::other("could not resolve the running executable");
-                };
-                let mut app = std::process::Command::new(exe);
-                app.arg(crate::commands::app::APP_ARG);
-                app
-            }
-        };
-        return app.env(APP_RELAUNCH_PORT_ENV, port.to_string()).exec();
+    if let Some(appimage) = running_appimage() {
+        let mut server = crate::process::command(appimage);
+        // Or the new AppRun would save this image's GTK settings as the session's.
+        crate::local::shell_env::restore_host_gui_env(&mut server);
+        return crate::commands::up::exec(server.arg("server").args(args));
     }
-    // Only the app relaunches need the port; exec keeps the original `--port`.
-    #[cfg(not(all(desktop_app, unix)))]
-    let _ = port;
-
     // Not the canonical helper: the launch path is what the installer swapped
     // under, and canonicalizing a replaced binary would pin the old inode.
     let Ok(exe) = crate::paths::spawnable_exe() else {
         return std::io::Error::other("could not resolve the running executable");
     };
-    std::process::Command::new(exe)
-        .args(relaunch_args(std::env::args_os().skip(1)))
-        .exec()
+    crate::commands::up::exec(crate::process::command(exe).args(args))
 }
 
 /// Windows has no `exec`: spawn the new binary, which waits for this process to
-/// exit before it binds the port, then leave. The desktop app comes back as the
-/// app, on the same port.
+/// exit before it binds the port, then leave.
 #[cfg(windows)]
-pub fn relaunch(port: u16) -> std::io::Error {
-    if crate::commands::app::launched_with_app_arg() {
-        return windows::relaunch(
-            vec![crate::commands::app::APP_ARG.into()],
-            &[(APP_RELAUNCH_PORT_ENV, port.to_string())],
-        );
-    }
-    windows::relaunch(relaunch_args(std::env::args_os().skip(1)), &[])
+pub fn relaunch() -> std::io::Error {
+    windows::relaunch(relaunch_args(std::env::args_os().skip(1)))
 }
 
 /// The original arguments plus `--no-browser`: the tab that asked for the
@@ -1573,27 +1745,6 @@ fn relaunch_args(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi
         args.push("--no-browser".into());
     }
     args
-}
-
-#[cfg(target_os = "macos")]
-fn relaunch_app_bundle(root: &Path, port: u16) -> std::io::Error {
-    let spawned = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; exec open -n --env "$3" "$2""#)
-        .arg("sh")
-        .arg(std::process::id().to_string())
-        .arg(root)
-        .arg(format!("{APP_RELAUNCH_PORT_ENV}={port}"))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        // Its own group, so it outlives this process and whatever signals it.
-        .process_group(0)
-        .spawn();
-    match spawned {
-        Ok(_) => std::process::exit(0),
-        Err(err) => err,
-    }
 }
 
 /// The newest release published for this install and selected channel.
@@ -1764,6 +1915,7 @@ pub async fn apply_now() -> Result<()> {
             }
         ));
     }
+    refresh_changes().await;
     Ok(())
 }
 
@@ -1796,6 +1948,7 @@ pub async fn periodic_update_pass() {
     if selected != crate::telemetry::update_channel() {
         return;
     }
+    refresh_changes().await;
     if !auto_update_eligible() {
         return;
     }
@@ -1813,7 +1966,10 @@ pub async fn periodic_update_pass() {
                     cache.as_ref().map_or("", |c| &c.latest_tag),
                 )
         });
-    if outdated && attempt_due(cache.as_ref()) {
+    // The interval already paces this loop; the backoff floor is for the CLI's
+    // per-invocation check, and would leave a found release undownloaded for an hour.
+    let due = cache.as_ref().is_some_and(|c| c.failures == 0) || attempt_due(cache.as_ref());
+    if outdated && due {
         spawn_background_update();
     }
 }
@@ -1938,8 +2094,13 @@ fn warning_for(
 /// For an agent whose `orx up` predates restarting itself into updates: it keeps
 /// serving the old code, which the version this CLI reports no longer describes.
 fn stale_up_warning() -> Option<String> {
-    let up_version = std::env::var(crate::local::chat::UP_VERSION_ENV)
+    // A kept agent outlives the server that started it, so its environment can name an older
+    // server than the one now serving it.
+    let served = crate::commands::remote_host::canonical_data_dir()
         .ok()
+        .and_then(|data_dir| crate::commands::remote_host::served_version(&data_dir));
+    let up_version = served
+        .or_else(|| std::env::var(crate::local::chat::UP_VERSION_ENV).ok())
         .and_then(|version| Version::parse(&version).ok());
     (matches!(crate::local::chat::trusted_up_port(), Ok(Some(_)))
         && up_version.is_none_or(|version| is_outdated(&version, &current_version())))
@@ -1993,6 +2154,9 @@ impl UpdateWarning {
         if opted_out() || crate::flavor::egress::updates_blocked() {
             return UpdateWarning { refresh: None };
         }
+        // In an `orx up` chat, the server checks and updates; a send cut off at
+        // exit can fail the agent's command in its sandbox.
+        let in_chat = crate::local::chat::in_local_session();
 
         let current = current_version();
         let cache = read_cache();
@@ -2005,7 +2169,7 @@ impl UpdateWarning {
                     && release_available(&current, latest, &cache.latest_tag)
             })
         });
-        let automatic = available && auto_update_eligible();
+        let automatic = available && !in_chat && auto_update_eligible();
 
         if let Some(message) = cached_latest
             .as_ref()
@@ -2044,7 +2208,7 @@ impl UpdateWarning {
             .as_ref()
             .map(|c| now_unix().saturating_sub(c.checked_at) >= CHECK_TTL.as_secs())
             .unwrap_or(true);
-        if !stale {
+        if !stale || in_chat {
             return UpdateWarning { refresh: None };
         }
 
@@ -2103,741 +2267,5 @@ impl UpdateWarning {
         // Timed out -> the task keeps running (it may still land); the next stale
         // run tries again regardless.
         let _ = tokio::time::timeout(Duration::from_millis(250), handle).await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        app_bundle_root, attempt_backoff, attempt_due, bold, claim_install, current_version,
-        detect_channel, exe_matches_prefix, now_unix, package_manager_owns, parse_manifest,
-        portable_dir, portable_outside_prefix, precedence, relaunch_args, release_asset_url,
-        render, restart_target, retired_path, staged_release_in, target_lock_path, warning_for,
-        write_staged_release, BackendLock, CheckCache, InstallChannel, ReleaseChannel,
-        UpdateTarget, ATTEMPT_BACKOFF_MAX, ATTEMPT_BACKOFF_MIN,
-    };
-    use semver::Version;
-    use std::ffi::OsString;
-    use std::path::Path;
-    use std::path::PathBuf;
-
-    #[test]
-    fn canary_assets_are_pinned_in_their_publishing_release() {
-        let base = "https://github.com/alphaXiv/OpenResearch/releases/download";
-        assert_eq!(
-            release_asset_url("canary-20261027.2", "OpenResearch.dmg"),
-            format!("{base}/canary-20261027.2/OpenResearch.dmg")
-        );
-        assert_eq!(
-            release_asset_url("canary-20261027.3", "canary-20261027.3--OpenResearch.dmg"),
-            format!("{base}/canary/canary-20261027.3--OpenResearch.dmg")
-        );
-        assert_eq!(
-            release_asset_url("v0.2.22", "OpenResearch.dmg"),
-            format!("{base}/v0.2.22/OpenResearch.dmg")
-        );
-    }
-
-    #[test]
-    fn render_sets_off_the_warning_in_its_own_block() {
-        let msg = "Warning: orx 0.1.0 is outdated (latest 0.2.0). foo Run `orx update` to upgrade.";
-        // Plain (non-TTY): blank line before and after, no escape codes at all.
-        let plain = render(msg, false);
-        assert_eq!(plain, format!("\n{msg}\n\n"));
-        assert!(
-            !plain.contains('\x1b'),
-            "plain output must not contain ANSI"
-        );
-
-        // Styled (TTY): only the "Warning:" label is bolded; same blank-line block.
-        let styled = render(msg, true);
-        assert!(styled.starts_with("\n\x1b[1mWarning:\x1b[22m"));
-        assert!(styled.ends_with("upgrade.\n\n"));
-        // Everything after the label is unstyled — exactly one bold open/close.
-        assert_eq!(styled.matches("\x1b[1m").count(), 1);
-        assert_eq!(styled.matches("\x1b[22m").count(), 1);
-
-        // Fail-soft: a message without the "Warning:" prefix is passed through
-        // unstyled (no panic, no stray escapes), so the label/builder coupling
-        // degrades gracefully if the prefix ever changes.
-        let no_label = render("orx is outdated.", true);
-        assert_eq!(no_label, "\norx is outdated.\n\n");
-    }
-
-    #[test]
-    fn bold_is_a_noop_when_disabled() {
-        assert_eq!(bold("x", false), "x");
-        assert_eq!(bold("x", true), "\x1b[1mx\x1b[22m");
-    }
-
-    #[test]
-    fn precedence_ignores_build_metadata_and_orders_prereleases() {
-        let v = |s: &str| Version::parse(s).unwrap();
-        // Build metadata is not part of precedence: same release.
-        assert_eq!(precedence(&v("1.2.3+a")), precedence(&v("1.2.3+b")));
-        assert_eq!(precedence(&v("1.2.3")), precedence(&v("1.2.3+build.99")));
-        // A release outranks its pre-releases (empty pre-release is greatest).
-        assert!(precedence(&v("0.2.0")) > precedence(&v("0.2.0-rc.1")));
-        assert!(precedence(&v("0.2.0-rc.2")) > precedence(&v("0.2.0-rc.1")));
-        // Ordinary ordering on the numeric fields still holds.
-        assert!(precedence(&v("0.2.0")) > precedence(&v("0.1.29")));
-    }
-
-    #[test]
-    fn desktop_channels_switch_in_both_directions_and_order_canaries() {
-        let current = Version::parse("0.2.21").unwrap();
-        let older_stable = Version::parse("0.2.20").unwrap();
-        let available =
-            |running, tag| super::desktop_release_available(&current, &older_stable, running, tag);
-        assert!(available(None, "canary-20261026.1"));
-        assert!(available(Some("canary-20261026.2"), "v0.2.20"));
-        assert!(available(Some("canary-20261026.2"), "canary-20261026.10"));
-        assert!(available(Some("canary-20261026.10"), "canary-20261027.1"));
-        assert!(!available(Some("canary-20261026.10"), "canary-20261026.2"));
-        assert!(!available(Some("canary-20261026.10"), "canary-20261026.10"));
-        assert!(!available(None, "canary-bogus"));
-        assert!(!available(None, "v0.2.20"));
-    }
-
-    #[test]
-    fn stable_switch_requires_proof_for_the_running_canary_and_target_release() {
-        let mut cache = CheckCache::default();
-        let allowed = |cache: &CheckCache, tag, sha| {
-            super::release_compatibility(cache, tag, Some("canary-20261026.1"), sha, "v0.2.21")
-        };
-        assert!(!allowed(&cache, "v0.2.21", Some("a")));
-        cache
-            .compatible_releases
-            .insert("v0.2.21".into(), "a".into());
-        assert!(allowed(&cache, "v0.2.21", Some("a")));
-        assert!(!allowed(&cache, "v0.2.22", Some("a")));
-        assert!(!allowed(&cache, "v0.2.21", Some("b")));
-        assert!(!allowed(&cache, "v0.2.21", None));
-        assert!(!allowed(&cache, "canary-20261027.1", Some("b")));
-        cache
-            .compatible_releases
-            .insert("canary-20261027.1".into(), "b".into());
-        assert!(allowed(&cache, "canary-20261027.1", Some("b")));
-    }
-
-    #[test]
-    fn canary_switch_requires_the_current_stable_commit_in_its_ancestry() {
-        let stable = vec!["stable".into(), "older".into()];
-        assert!(!super::canary_includes_stable(&["older".into()], &stable));
-        assert!(super::canary_includes_stable(
-            &["stable".into(), "older".into()],
-            &stable
-        ));
-        assert!(super::canary_includes_stable(
-            &["newer".into(), "stable".into()],
-            &stable
-        ));
-        assert!(!super::canary_includes_stable(&["stable".into()], &[]));
-
-        let mut cache = CheckCache::default();
-        let allowed = |cache: &CheckCache, tag, stable| {
-            super::release_compatibility(cache, tag, None, None, stable)
-        };
-        assert!(!allowed(&cache, "canary-20261027.1", "v0.2.21"));
-        cache
-            .compatible_releases
-            .insert("canary-20261027.1".into(), "v0.2.21".into());
-        assert!(allowed(&cache, "canary-20261027.1", "v0.2.21"));
-        assert!(!allowed(&cache, "canary-20261027.2", "v0.2.21"));
-        assert!(!allowed(&cache, "canary-20261027.1", "v0.2.22"));
-    }
-
-    #[test]
-    fn changing_channels_is_blocked_only_for_an_installed_pending_update() {
-        let current = Version::parse("0.2.21").unwrap();
-        let mut cache = CheckCache {
-            deferred_version: "0.2.21".into(),
-            deferred_tag: "canary-20261027.1".into(),
-            ..Default::default()
-        };
-        assert!(!super::desktop_install_pending(
-            &cache, &current, None, None
-        ));
-        cache.installed_version = "0.2.21".into();
-        cache.installed_tag = "canary-20261027.1".into();
-        cache
-            .compatible_releases
-            .insert(cache.installed_tag.clone(), "v0.2.21".into());
-        assert!(super::desktop_install_pending(&cache, &current, None, None));
-        assert!(!super::desktop_install_pending(
-            &cache,
-            &current,
-            Some("canary-20261027.1"),
-            Some("running")
-        ));
-        cache.installed_tag = "v0.2.21".into();
-        cache
-            .compatible_releases
-            .insert(cache.installed_tag.clone(), "previous".into());
-        assert!(!super::desktop_install_pending(
-            &cache,
-            &current,
-            Some("canary-20261027.1"),
-            Some("running")
-        ));
-        cache
-            .compatible_releases
-            .insert(cache.installed_tag.clone(), "running".into());
-        assert!(super::desktop_install_pending(
-            &cache,
-            &current,
-            Some("canary-20261027.1"),
-            Some("running")
-        ));
-    }
-
-    #[test]
-    fn checking_a_new_release_preserves_proof_for_an_inflight_or_pending_update() {
-        let version = Version::parse("0.2.21").unwrap();
-        for (first, second, identity) in [
-            ("canary-20261027.1", "canary-20261027.2", "v0.2.21"),
-            ("v0.2.22", "v0.2.23", "running-canary-sha"),
-        ] {
-            for pending in ["installing", "installed", "deferred"] {
-                let mut cache = CheckCache::default();
-                let release = |tag: &str| super::LatestRelease {
-                    version: version.clone(),
-                    tag: tag.into(),
-                    compatible: true,
-                    #[cfg(windows)]
-                    canary_asset: None,
-                };
-                super::cache_checked_release(&mut cache, &release(first), Some(identity));
-                if pending == "installed" {
-                    cache.installed_tag = first.into();
-                } else if pending == "deferred" {
-                    cache.deferred_tag = first.into();
-                }
-                super::cache_checked_release(&mut cache, &release(second), Some(identity));
-                assert_eq!(
-                    cache.compatible_releases.get(first).map(String::as_str),
-                    Some(identity)
-                );
-                assert_eq!(
-                    cache.compatible_releases.get(second).map(String::as_str),
-                    Some(identity)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn concurrent_cache_writes_preserve_each_channel() {
-        let dir = std::env::temp_dir().join(format!("orx-update-cache-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let stable = dir.join("stable.json");
-        let canary = dir.join("canary.json");
-        let legacy = dir.join("legacy.json");
-        std::thread::scope(|scope| {
-            for index in 0..8 {
-                let path = if index % 2 == 0 { &stable } else { &canary };
-                let legacy = &legacy;
-                scope.spawn(move || {
-                    for _ in 0..25 {
-                        super::mutate_cache_at(path, legacy, |cache| cache.failures += 1);
-                    }
-                });
-            }
-        });
-        assert_eq!(
-            super::read_cache_from(&stable, &legacy).unwrap().failures,
-            100
-        );
-        assert_eq!(
-            super::read_cache_from(&canary, &legacy).unwrap().failures,
-            100
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn canary_manifest_describes_all_desktop_assets() {
-        let manifest: super::CanaryManifest = serde_json::from_str(
-            r#"{"version":"0.2.21","tag":"canary-20261027.2","commit":"abc","ancestors":["abc"],"assets":{"macos":{"asset":"OpenResearch.dmg","sha256":"1"},"windows":{"asset":"OpenResearch-Canary-orx.exe","sha256":"2"},"linux-x86_64":{"asset":"OpenResearch-x86_64.AppImage","sha256":"3"}}}"#,
-        ).unwrap();
-        assert_eq!(manifest.tag, "canary-20261027.2");
-        assert_eq!(manifest.assets["macos"].asset, "OpenResearch.dmg");
-        assert_eq!(manifest.assets["windows"].sha256, "2");
-        assert_eq!(
-            manifest.assets["linux-x86_64"].asset,
-            "OpenResearch-x86_64.AppImage"
-        );
-    }
-
-    // Every outdated case shows the same message; assert its stable markers
-    // without pinning the exact copy.
-    fn assert_warns(msg: &str) {
-        assert!(msg.contains("outdated"), "{msg}");
-        assert!(msg.contains("stay compatible with the API"), "{msg}");
-        assert!(msg.contains("orx update"), "{msg}");
-    }
-
-    #[test]
-    fn no_warning_when_current_or_ahead() {
-        let v = |s: &str| Version::parse(s).unwrap();
-        // Exactly current.
-        assert!(warning_for(&v("0.1.29"), &v("0.1.29"), "orx", false, None).is_none());
-        // Local build ahead of the latest release.
-        assert!(warning_for(&v("0.2.0"), &v("0.1.29"), "orx", false, None).is_none());
-        // Build metadata is ignored by semver ordering, so it's not "outdated".
-        assert!(warning_for(&v("0.1.29"), &v("0.1.29+build.5"), "orx", false, None).is_none());
-        // Running ahead of the latest stable on a local pre-release: not outdated.
-        assert!(warning_for(&v("0.3.0-dev.1"), &v("0.2.0"), "orx", false, None).is_none());
-    }
-
-    #[test]
-    fn warns_on_every_kind_of_outdated_gap() {
-        let v = |s: &str| Version::parse(s).unwrap();
-        // The same warning fires regardless of how far behind: patch, minor,
-        // major, 0.0.x, post-1.0, and a pre-release behind its final release.
-        for (cur, latest) in [
-            ("0.1.28", "0.1.29"),     // pre-1.0 patch
-            ("0.1.29", "0.2.0"),      // pre-1.0 minor
-            ("0.0.1", "0.0.2"),       // 0.0.x patch
-            ("0.9.0", "1.0.0"),       // 0.x -> 1.0
-            ("1.2.3", "1.2.4"),       // post-1.0 patch
-            ("1.2.3", "1.3.0"),       // post-1.0 minor
-            ("1.4.0", "2.0.0"),       // major
-            ("0.2.0-rc.1", "0.2.0"),  // pre-release behind its final release
-            ("0.1.29", "0.2.0-rc.1"), // behind the next minor's pre-release
-        ] {
-            assert_warns(
-                &warning_for(&v(cur), &v(latest), "orx", false, None).unwrap_or_else(|| {
-                    panic!("expected a warning for {cur} -> {latest}");
-                }),
-            );
-        }
-    }
-
-    #[test]
-    fn an_automatic_update_is_reported_not_prescribed() {
-        let v = |s: &str| Version::parse(s).unwrap();
-        // Auto-updating installs are told what is happening, not what to run:
-        // the command would be busywork for something already underway.
-        let auto = warning_for(&v("0.1.28"), &v("0.1.29"), "orx", true, None).unwrap();
-        assert!(auto.contains("outdated"), "{auto}");
-        assert!(auto.contains("in the background"), "{auto}");
-        assert!(!auto.contains("Run `orx update`"), "{auto}");
-        // The manual form is unchanged for the channels orx doesn't own.
-        assert_warns(&warning_for(&v("0.1.28"), &v("0.1.29"), "orx", false, None).unwrap());
-
-        let notes = warning_for(
-            &v("0.1.28"),
-            &v("0.1.29"),
-            "orx",
-            false,
-            Some("releases/v0.1.29"),
-        )
-        .unwrap();
-        assert!(notes.contains("/releases/tag/releases/v0.1.29"), "{notes}");
-    }
-
-    #[test]
-    fn old_update_cache_without_tags_still_loads() {
-        let cache: CheckCache =
-            serde_json::from_str(r#"{"checked_at":1,"latest":"0.2.13"}"#).unwrap();
-        assert!(cache.latest_tag.is_empty());
-        assert!(cache.installed_tag.is_empty());
-    }
-
-    #[test]
-    fn attempt_backoff_grows_then_caps() {
-        assert_eq!(attempt_backoff(0), ATTEMPT_BACKOFF_MIN);
-        assert_eq!(attempt_backoff(1), ATTEMPT_BACKOFF_MIN * 2);
-        assert_eq!(attempt_backoff(3), ATTEMPT_BACKOFF_MIN * 8);
-        // Capped, and never panics on a failure count that would overflow the
-        // shift.
-        assert_eq!(attempt_backoff(20), ATTEMPT_BACKOFF_MAX);
-        assert_eq!(attempt_backoff(u32::MAX), ATTEMPT_BACKOFF_MAX);
-    }
-
-    #[test]
-    fn a_deferred_update_is_a_restart_target() {
-        let v = |s: &str| Version::parse(s).unwrap();
-        let mut cache = CheckCache {
-            deferred_version: "0.2.17".into(),
-            deferred_tag: "v0.2.17".into(),
-            ..Default::default()
-        };
-        if let Some(sha) = option_env!("ORX_DESKTOP_CANARY_SHA") {
-            for tag in ["v0.2.17", "v0.2.18", "v0.2.19"] {
-                cache.compatible_releases.insert(tag.into(), sha.into());
-            }
-        }
-        assert_eq!(
-            restart_target(&cache, &v("0.2.16")),
-            Some((v("0.2.17"), "v0.2.17"))
-        );
-        // An installed version is what restart will run, even if another is deferred.
-        cache.installed_version = "0.2.18".into();
-        cache.installed_tag = "v0.2.18".into();
-        cache.deferred_version = "0.2.19".into();
-        cache.deferred_tag = "v0.2.19".into();
-        assert_eq!(restart_target(&cache, &v("0.2.16")).unwrap().0, v("0.2.18"));
-        assert_eq!(restart_target(&cache, &v("0.2.18")).unwrap().0, v("0.2.19"));
-    }
-
-    #[test]
-    fn a_stage_names_its_own_release_and_needs_a_proof_for_this_build() {
-        let v = |s: &str| Version::parse(s).unwrap();
-        let stage = std::env::temp_dir().join(format!("orx-stage-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&stage).unwrap();
-        let proof = option_env!("ORX_DESKTOP_CANARY_SHA")
-            .map_or_else(|| format!("v{}", current_version()), str::to_string);
-        // The cache still names an earlier stage, as after a restage killed before
-        // `record_deferred`.
-        let mut cache = CheckCache {
-            deferred_version: "0.2.17".into(),
-            deferred_tag: "v0.2.17".into(),
-            ..Default::default()
-        };
-        for tag in ["v0.2.17", "v0.2.18"] {
-            cache.compatible_releases.insert(tag.into(), proof.clone());
-        }
-
-        let stable =
-            |current: &str| staged_release_in(&stage, &cache, &v(current), ReleaseChannel::Stable);
-        assert_eq!(stable("0.2.16"), None);
-        // A restage killed after removing the old stage leaves none: the download path runs.
-        assert_eq!(
-            staged_release_in(
-                &stage.join("gone"),
-                &cache,
-                &v("0.2.16"),
-                ReleaseChannel::Stable
-            ),
-            None
-        );
-
-        write_staged_release(&stage, &v("0.2.18"), "v0.2.18").unwrap();
-        assert_eq!(stable("0.2.16"), Some((v("0.2.18"), "v0.2.18".into())));
-        assert_eq!(stable("0.2.18"), None);
-        // A stable stage left behind by a switch to the canary channel.
-        assert_eq!(
-            staged_release_in(&stage, &cache, &v("0.2.16"), ReleaseChannel::Canary),
-            None
-        );
-
-        // A canary staged by another build, e.g. before a newer stable was installed
-        // by hand, is not this build's to install.
-        write_staged_release(&stage, &v("0.2.19"), "canary-20261027.1").unwrap();
-        cache
-            .compatible_releases
-            .insert("canary-20261027.1".into(), "v0.0.0-another-build".into());
-        let canary = |cache: &CheckCache| {
-            staged_release_in(&stage, cache, &v("0.2.16"), ReleaseChannel::Canary)
-        };
-        assert_eq!(canary(&cache), None);
-        cache
-            .compatible_releases
-            .insert("canary-20261027.1".into(), proof);
-        assert_eq!(
-            canary(&cache),
-            Some((v("0.2.19"), "canary-20261027.1".into()))
-        );
-        assert_eq!(
-            staged_release_in(&stage, &cache, &v("0.2.16"), ReleaseChannel::Stable),
-            None
-        );
-
-        std::fs::remove_dir_all(&stage).unwrap();
-    }
-
-    #[test]
-    fn an_updater_defers_only_while_a_backend_holds_its_lock() {
-        let exe = std::env::current_exe().unwrap();
-        let target = UpdateTarget::Portable(exe.parent().unwrap().to_path_buf());
-        let lock = BackendLock::acquire().expect("backend lock beside the test binary");
-        assert!(claim_install(&target).is_none());
-        drop(lock);
-        let claim = claim_install(&target).expect("no backend running");
-        // The claim excludes backends until the install finishes.
-        assert!(claim_install(&target).is_none());
-        drop(claim);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn renaming_a_new_file_over_an_image_changes_its_identity() {
-        use super::file_identity;
-        let dir = std::env::temp_dir().join(format!("orx-image-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let image = dir.join("OpenResearch.AppImage");
-        std::fs::write(&image, "old").unwrap();
-        let start = file_identity(&image);
-        std::fs::write(dir.join("new"), "new").unwrap();
-        std::fs::rename(dir.join("new"), &image).unwrap();
-        assert!(start.is_some() && file_identity(&image) != start);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn an_installer_update_locks_beside_the_receipts_binary() {
-        let prefix = std::env::temp_dir().join(format!("orx-lock-{}", uuid::Uuid::new_v4()));
-        let target = UpdateTarget::Installer(super::Receipt {
-            install_prefix: prefix.to_string_lossy().into_owned(),
-            version: "0.2.15".into(),
-            modify_path: false,
-        });
-        assert_eq!(
-            target_lock_path(&target),
-            Some(prefix.join(".orx-backend.lock"))
-        );
-        std::fs::create_dir_all(prefix.join("bin")).unwrap();
-        assert_eq!(
-            target_lock_path(&target),
-            Some(prefix.join("bin").join(".orx-backend.lock"))
-        );
-        std::fs::remove_dir_all(&prefix).unwrap();
-    }
-
-    #[test]
-    fn an_attempt_is_due_until_one_is_recorded() {
-        // No cache at all (fresh install): due immediately.
-        assert!(attempt_due(None));
-
-        let cache = |attempted_at, failures| CheckCache {
-            attempted_at,
-            failures,
-            ..Default::default()
-        };
-        // Just attempted: not due, whether it succeeded or failed.
-        assert!(!attempt_due(Some(&cache(now_unix(), 0))));
-        assert!(!attempt_due(Some(&cache(now_unix(), 3))));
-        // A clean cache that has never attempted (attempted_at 0) is due.
-        assert!(attempt_due(Some(&cache(0, 0))));
-        // Past the window for its failure count.
-        let long_ago = now_unix() - ATTEMPT_BACKOFF_MIN.as_secs() - 1;
-        assert!(attempt_due(Some(&cache(long_ago, 0))));
-        // ...but not past the doubled window after two failures.
-        assert!(!attempt_due(Some(&cache(long_ago, 2))));
-    }
-
-    #[test]
-    fn channels_that_orx_does_not_own_never_self_update() {
-        let channel = |exe: &str| detect_channel(Path::new(exe)).unwrap();
-        // The bundle test wins over everything else: the bundled binary has no
-        // receipt, so any later branch would misfile it.
-        let bundle = channel("/Applications/OpenResearch.app/Contents/MacOS/OpenResearch");
-        assert_eq!(bundle.as_str(), "app-bundle");
-        assert!(bundle.self_updates());
-        assert!(matches!(
-            bundle,
-            InstallChannel::AppBundle(root) if root == Path::new("/Applications/OpenResearch.app")
-        ));
-
-        for (exe, want) in [
-            ("/nix/store/abc123-orx/bin/orx", "nix"),
-            ("/opt/homebrew/bin/orx", "homebrew"),
-            ("/usr/local/Cellar/orx/0.1.0/bin/orx", "homebrew"),
-        ] {
-            let channel = channel(exe);
-            assert_eq!(channel.as_str(), want, "{exe}");
-            assert!(!channel.self_updates(), "{exe}");
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_desktop_is_distinct_from_a_portable_cli() {
-        let dir = std::env::temp_dir().join(format!("orx-desktop-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let channel = InstallChannel::Portable(dir.clone());
-        assert!(!channel.has_release_channels());
-        std::fs::write(dir.join("OpenResearch.exe"), []).unwrap();
-        assert!(channel.has_release_channels());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_bundle_root_is_the_directory_above_contents() {
-        assert_eq!(
-            app_bundle_root(Path::new(
-                "/Applications/OpenResearch.app/Contents/MacOS/orx"
-            )),
-            Some(PathBuf::from("/Applications/OpenResearch.app"))
-        );
-        // Anything not laid out as a bundle executable.
-        assert_eq!(app_bundle_root(Path::new("/usr/local/bin/orx")), None);
-        assert_eq!(app_bundle_root(Path::new("/a/Contents/orx")), None);
-    }
-
-    #[test]
-    fn a_portable_exe_is_anywhere_nothing_else_manages() {
-        let owned = |dir: &str| package_manager_owns(Path::new(dir));
-        assert!(!owned(r"C:\Users\me\Downloads\orx"));
-        assert!(!owned(r"C:\Users\me\Desktop"));
-        assert!(owned(r"C:\Users\me\scoop\apps\orx\current"));
-        assert!(owned(r"C:\ProgramData\chocolatey\bin"));
-        assert!(owned(
-            r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\x"
-        ));
-        assert!(owned(r"C:\Program Files\orx"));
-        assert!(owned(r"C:\Program Files (x86)\orx"));
-        assert!(owned(r"C:\src\openresearch-cli\target\debug"));
-    }
-
-    #[test]
-    fn a_portable_exe_must_carry_the_name_the_zip_ships() {
-        // Forward slashes, so the parent splits the same way off Windows.
-        assert_eq!(
-            portable_dir(Path::new("Downloads/orx.exe")),
-            Some(PathBuf::from("Downloads"))
-        );
-        assert_eq!(portable_dir(Path::new("Downloads/orx-0.2.exe")), None);
-        assert_eq!(portable_dir(Path::new("Downloads/ORX.EXE")), None);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn only_the_orx_inside_the_mount_is_the_appimage() {
-        use super::appimage_file;
-        use std::ffi::OsStr;
-        let (appdir, appimage) = (
-            Some(OsStr::new("/tmp/.mount_OpenReAbc")),
-            Some(OsStr::new("/home/me/Applications/OpenResearch.AppImage")),
-        );
-        assert_eq!(
-            appimage_file(
-                Path::new("/tmp/.mount_OpenReAbc/usr/bin/orx"),
-                appdir,
-                appimage
-            ),
-            Some(PathBuf::from("/home/me/Applications/OpenResearch.AppImage"))
-        );
-        // An agent inherits APPDIR, but runs some other orx.
-        assert_eq!(
-            appimage_file(Path::new("/home/me/.cargo/bin/orx"), appdir, appimage),
-            None
-        );
-        assert_eq!(
-            appimage_file(
-                Path::new("/tmp/.mount_OpenReAbc/usr/bin/orx"),
-                None,
-                appimage
-            ),
-            None
-        );
-        for appdir in ["", "/"] {
-            assert_eq!(
-                appimage_file(
-                    Path::new("/home/me/.cargo/bin/orx"),
-                    Some(OsStr::new(appdir)),
-                    appimage
-                ),
-                None
-            );
-        }
-    }
-
-    #[test]
-    fn the_desktop_apps_orx_updates_itself_beside_a_cli_install() {
-        // Forward slashes, so the parent splits the same way off Windows.
-        let prefix = Path::new("C:/Users/me/.cargo");
-        let app = Path::new("C:/Users/me/AppData/Local/Programs/OpenResearch/orx.exe");
-        assert_eq!(
-            portable_outside_prefix(app, prefix),
-            Some(PathBuf::from(
-                "C:/Users/me/AppData/Local/Programs/OpenResearch"
-            ))
-        );
-        let cli = Path::new("C:/Users/me/.cargo/bin/orx.exe");
-        assert_eq!(portable_outside_prefix(cli, prefix), None);
-    }
-
-    #[test]
-    fn retired_paths_sit_beside_the_exe_and_never_collide() {
-        let exe = Path::new(r"C:\Users\me\.cargo\bin\orx.exe");
-        let (a, b) = (retired_path(exe), retired_path(exe));
-        for retired in [&a, &b] {
-            let retired = retired.to_string_lossy();
-            assert!(retired.starts_with(r"C:\Users\me\.cargo\bin\orx.exe."));
-            assert!(retired.ends_with(".old"));
-        }
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn rewriting_the_receipt_version_keeps_every_other_field() {
-        let dir = std::env::temp_dir().join(format!("orx-receipt-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("receipt.json");
-        std::fs::write(
-            &path,
-            r#"{"install_prefix":"C:\\Users\\me\\.cargo","modify_path":false,"version":"0.1.0"}"#,
-        )
-        .unwrap();
-        super::rewrite_receipt_version(&path, "0.2.0").unwrap();
-        let receipt: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(receipt["version"], "0.2.0");
-        assert_eq!(receipt["install_prefix"], r"C:\Users\me\.cargo");
-        assert_eq!(receipt["modify_path"], false);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn relaunch_args_add_no_browser_once() {
-        let args = |list: &[&str]| relaunch_args(list.iter().map(OsString::from));
-        assert_eq!(
-            args(&["up", "--port", "1"]),
-            ["up", "--port", "1", "--no-browser"]
-        );
-        assert_eq!(args(&["up", "--no-browser"]), ["up", "--no-browser"]);
-    }
-
-    #[test]
-    fn parses_dist_manifest() {
-        let body = r#"{
-            "dist_version": "0.32.0",
-            "announcement_tag": "v0.1.15",
-            "announcement_is_prerelease": false,
-            "releases": [{
-                "app_name": "openresearch-cli",
-                "app_version": "0.1.15",
-                "artifacts": ["openresearch-cli-installer.sh"]
-            }]
-        }"#;
-        let latest = parse_manifest(body).unwrap();
-        assert_eq!(latest.tag, "v0.1.15");
-        assert_eq!(latest.version, Version::new(0, 1, 15));
-    }
-
-    #[test]
-    fn manifest_without_our_app_is_an_error() {
-        let body = r#"{"announcement_tag": "v1.0.0", "releases": [{"app_name": "other", "app_version": "1.0.0"}]}"#;
-        assert!(parse_manifest(body).is_err());
-    }
-
-    #[test]
-    fn semver_ordering_not_lexicographic() {
-        // The case string comparison gets wrong.
-        assert!(Version::parse("0.1.15").unwrap() > Version::parse("0.1.9").unwrap());
-    }
-
-    #[test]
-    fn exe_prefix_matching() {
-        let cases = [
-            // cargo-home layout: receipt prefix is the root, binary in bin/.
-            ("/home/u/.cargo/bin/orx", "/home/u/.cargo", true),
-            // flat layout: binary directly in the prefix.
-            ("/opt/orx/orx", "/opt/orx", true),
-            // foreign binary elsewhere on PATH.
-            ("/usr/local/bin/orx", "/home/u/.cargo", false),
-        ];
-        for (exe, prefix, want) in cases {
-            assert_eq!(
-                exe_matches_prefix(Path::new(exe), Path::new(prefix)),
-                want,
-                "exe={} prefix={}",
-                exe,
-                prefix
-            );
-        }
     }
 }

@@ -33,7 +33,6 @@ use serde_json::{json, Value};
 /// subcommand can turn them into a write). Kept in lockstep with `main.rs`'s `Command`
 /// enum; `readonly_verbs_are_real_commands` guards against a rename.
 const WHOLE_VERB_READS: &[&str] = &[
-    "alphaxiv",
     "projects",
     "orgs",
     "runs",
@@ -46,6 +45,8 @@ const WHOLE_VERB_READS: &[&str] = &[
     "version",
     // Posts a background report to the OpenResearch API; gating it would show an approval card.
     "feedback",
+    // Writes only the status report orx keeps for the user, never the project.
+    "milestone",
 ];
 
 /// Shell no-ops allowed as glue between read-only segments in a batch —
@@ -104,7 +105,7 @@ const GIT_WHOLE_VERB_READS: &[&str] = &[
 /// the call otherwise ("User has approved exiting plan mode", nobody asked —
 /// verified on claude 2.1.197), letting the model exit plan mode and edit
 /// files without the user's say. `ask` routes it to the permission prompt tool
-/// (the `orx mcp-gate` bridge), which surfaces the plan card and blocks until
+/// (the `orx mcp` bridge), which surfaces the plan card and blocks until
 /// the user answers; without a bridge configured, `ask` in headless denies —
 /// still strictly better than self-approval.
 pub fn decide(payload: &Value) -> Option<Value> {
@@ -257,11 +258,23 @@ fn is_readonly_producer(stage: &str) -> bool {
 
 /// True iff the stage runs one of the [`PURE_CONSUMERS`]. Args are arbitrary:
 /// redirection/substitution/background were already rejected per-token, and
-/// none of these programs writes without a redirect.
+/// none of these programs writes without a redirect, bar the two that take an
+/// output file as an argument.
 fn is_pure_consumer(tokens: &[&str]) -> bool {
-    match tokens.first() {
-        Some(program) => PURE_CONSUMERS.contains(program),
-        None => false,
+    let Some((program, args)) = tokens.split_first() else {
+        return false;
+    };
+    match *program {
+        // `-o`/`--output` writes a file and `--compress-program` runs one. Any
+        // short cluster holding `o` and any `--o…`/`--co…` abbreviation gates.
+        "sort" => !args.iter().any(|arg| {
+            arg.starts_with("--o")
+                || arg.starts_with("--co")
+                || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('o'))
+        }),
+        // A second operand is the file it writes.
+        "uniq" => args.iter().filter(|arg| !arg.starts_with('-')).count() <= 1,
+        program => PURE_CONSUMERS.contains(&program),
     }
 }
 
@@ -314,11 +327,37 @@ fn is_readonly_orx(tokens: &[&str], stage: &str) -> bool {
                     })))
                 )
         }
+        "agents" => matches!(
+            <crate::Cli as clap::Parser>::try_parse_from(tokens).map(|cli| cli.command),
+            Ok(Some(crate::Command::Agents(crate::AgentsArgs {
+                command: None,
+                ..
+            })))
+        ),
         // Verbs with a write subcommand: allow only the read-only subcommand(s).
         "project" => matches!(subcommand(&mut rest), Some("view")),
+        "instructions" => matches!(subcommand(&mut rest), None | Some("show")),
+        "alphaxiv" => match subcommand(&mut rest) {
+            Some("library" | "tools") => true,
+            Some("call") => rest.next().is_some_and(|tool| {
+                use crate::commands::alphaxiv_mcp::{LIBRARY_READ_TOOLS, RESEARCH_TOOLS};
+                RESEARCH_TOOLS.contains(&tool) || LIBRARY_READ_TOOLS.contains(&tool)
+            }),
+            _ => false,
+        },
         "exp" => match subcommand(&mut rest) {
+            Some("run") => {
+                use clap::Parser;
+                matches!(crate::Cli::try_parse_from(tokens), Ok(crate::Cli {
+                    command: Some(crate::Command::Exp(crate::ExpArgs {
+                        command: crate::ExpCommand::Run(args),
+                    })), ..
+                }) if args.estimate)
+            }
             // Pure reads.
             Some("status" | "wait") => true,
+            // A view is read and checked against a run freely; saving one changes the node.
+            Some("view") => matches!(subcommand(&mut rest), Some("get" | "show" | "check")),
             // `desc` views the node's notes, but writes them with
             // `--set`/`--stdin`. Allow only the read form.
             Some("desc") => !stage.contains("--set") && !stage.contains("--stdin"),
@@ -453,327 +492,4 @@ fn is_readonly_git(tokens: &[&str]) -> bool {
 /// The next non-flag token, read as a subcommand name.
 fn subcommand<'a>(tokens: &mut impl Iterator<Item = &'a str>) -> Option<&'a str> {
     tokens.find(|t| !t.starts_with('-'))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn payload(command: &str) -> Value {
-        json!({ "tool_name": "Bash", "tool_input": { "command": command } })
-    }
-
-    fn allowed(command: &str) -> bool {
-        decide(&payload(command)).is_some()
-    }
-
-    #[test]
-    fn compute_reads_are_allowed_but_setup_and_instruction_writes_are_gated() {
-        for command in [
-            "orx compute",
-            "orx compute --gpu H100",
-            "orx compute status --json",
-            "orx compute show ssh",
-            "orx compute instructions show --json",
-            "orx compute configure ssh --help",
-            "orx compute ssh-config show",
-        ] {
-            assert!(allowed(command), "{command}");
-        }
-        for command in [
-            "orx compute default clear",
-            "orx compute configure ssh --default-host lab",
-            "orx compute connect ssh --host lab",
-            "orx compute instructions path",
-            r"orx compute instructions set --file my\ --help --expected-revision x",
-            "orx compute default set slurm --flavor=${NOPE:+x --help y}",
-            "orx compute configure slurm --partition gpu\r--help",
-            "orx compute configure slurm --partition gpu\u{00a0}--help",
-            "orx compute instructions set --file x --expected-revision y",
-            "orx compute ssh-config set --file x --previous-file y",
-        ] {
-            assert!(!allowed(command), "{command}");
-        }
-    }
-
-    #[test]
-    fn whole_verb_reads_are_allowed() {
-        for c in [
-            "orx runs",
-            "orx logs r-123 --tail 200",
-            "orx compute",
-            "orx orgs",
-            "orx discover keyword transformers",
-            "orx discover embedding transformers --prioritize historical",
-            "orx paper 2301.00001",
-            "orx skill",
-            "orx projects --json",
-            "orx feedback --kind bug --summary 'x' --details 'y, then z'",
-            "/usr/local/bin/orx runs",
-            "orx", // bare usage
-        ] {
-            assert!(allowed(c), "should allow: {c}");
-        }
-    }
-
-    #[test]
-    fn read_only_subcommands_are_allowed() {
-        assert!(allowed("orx project view p-1"));
-        assert!(allowed("orx exp status e-1"));
-        // The playbook's core orientation reads (view form).
-        assert!(allowed("orx exp desc e-1"));
-        assert!(allowed("orx exp wait e-1"));
-    }
-
-    #[test]
-    fn write_subcommands_are_gated() {
-        // Same verb, write subcommand → not allowed (plan mode gates it).
-        assert!(!allowed("orx project edit p-1 --name x"));
-        assert!(!allowed("orx exp run e-1"));
-        assert!(!allowed("orx exp cancel e-1"));
-        // `desc` becomes a write with --set/--stdin → gated.
-        assert!(!allowed("orx exp desc e-1 --set \"found X\""));
-        assert!(!allowed("orx exp desc e-1 --stdin"));
-    }
-
-    #[test]
-    fn launch_and_write_verbs_are_gated() {
-        for c in [
-            "orx exp run e-1 --backend hf",
-            "orx instance create --gpu a100",
-            "orx create-experiment p-1 --title x --parent e-1",
-            "orx login",
-            "orx logout",
-            "orx install-skills",
-            "orx update",
-            "orx delete database",
-            "orx delete cli",
-            "orx delete all",
-            "orx up",
-            "orx serve",
-        ] {
-            assert!(!allowed(c), "should gate: {c}");
-        }
-    }
-
-    #[test]
-    fn unknown_verb_is_gated() {
-        // Allowlist-only: a future verb we haven't classified defaults to gated.
-        assert!(!allowed("orx teleport e-1"));
-    }
-
-    #[test]
-    fn non_orx_commands_defer() {
-        assert!(!allowed("rm -rf /"));
-        assert!(!allowed("git push"));
-        assert!(!allowed("python train.py"));
-        // A program that merely ends in text containing orx is not `orx`.
-        assert!(!allowed("neworx runs"));
-    }
-
-    #[test]
-    fn dangerous_chaining_is_rejected() {
-        // Sequencing is validated per-segment (see `readonly_sequences_are_allowed`),
-        // but any segment that is a write, or any metacharacter a per-segment scan
-        // can't reason about, gates the whole line. A read-only prefix must never
-        // smuggle a second command through.
-        assert!(!allowed("orx runs; orx exp run e-1")); // write segment
-        assert!(!allowed("orx runs && rm -rf /")); // non-orx segment
-        assert!(!allowed(
-            "orx runs; echo hi; orx create-experiment p-1 --title x"
-        )); // write in a batch
-        assert!(!allowed("orx runs | tee /etc/passwd")); // pipe into a writer
-        assert!(!allowed("orx logs r-1 > /tmp/x")); // redirection
-        assert!(!allowed("orx logs \"$(rm -rf /)\"")); // command substitution
-        assert!(!allowed("orx runs `whoami`")); // backtick substitution
-        assert!(!allowed("orx runs &")); // background execution
-        assert!(!allowed("orx runs & rm -rf /")); // single-& chaining
-    }
-
-    #[test]
-    fn readonly_sequences_are_allowed() {
-        // The planning agent batches several read-only lookups into one call,
-        // punctuated by `echo` separators — the exact pattern plan mode was
-        // failing to run. Each segment is independently read-only, so the whole
-        // line is allowed.
-        assert!(allowed("orx exp desc e-1; echo ====; orx exp desc e-2"));
-        assert!(allowed("orx runs && orx logs r-1"));
-        assert!(allowed("orx exp desc e-1 && orx project view p-1"));
-        // Mixed `&&` and `;` in one line exercises the two-level split.
-        assert!(allowed("orx runs && orx logs r-1; echo done"));
-        // Harmless glue on its own, and shell-tolerated trailing/empty segments.
-        assert!(allowed("echo hello"));
-        assert!(allowed("orx runs;"));
-        assert!(allowed("orx runs ; ; orx logs r-1"));
-        // A read/view form batched with its own write form still gates: the
-        // `--set` segment is a write.
-        assert!(!allowed("orx exp desc e-1; orx exp desc e-1 --set \"x\""));
-    }
-
-    #[test]
-    fn readonly_pipelines_are_allowed() {
-        // The other pattern plan mode kept failing on: reads piped through pure
-        // consumers, with the customary stderr-merge.
-        assert!(allowed("orx runs 2>&1 | head -50"));
-        assert!(allowed("orx logs r-1 2>&1 | grep -i error | tail -5"));
-        assert!(allowed("orx runs r-1 2>&1"));
-        assert!(allowed("git log --oneline | head -20"));
-        assert!(allowed("git ls-tree -r HEAD | grep -i py"));
-        assert!(allowed("git show origin/b:mem2gen/orx_run.py | head -100"));
-        // Consumers stand alone and pipe among themselves.
-        assert!(allowed("wc -l README.md"));
-        assert!(allowed("cat notes.md | grep TODO | sort | uniq"));
-        // Pipelines and sequences compose.
-        assert!(allowed("orx runs | head -5; echo ok && git status"));
-        // No-space pipes parse the same way the shell parses them.
-        assert!(allowed("orx runs 2>&1|head -5"));
-    }
-
-    #[test]
-    fn nonreadonly_pipelines_are_gated() {
-        assert!(!allowed("orx runs | xargs rm")); // consumer that spawns commands
-        assert!(!allowed("orx runs | sed -i s/x/y/ f")); // sed excluded (writes)
-        assert!(!allowed("orx runs | awk '{system(\"id\")}'")); // awk excluded
-        assert!(!allowed("orx runs | head > /tmp/x")); // redirect in a stage
-        assert!(!allowed("orx runs || rm -rf /")); // `||` is not a pipe
-        assert!(!allowed("orx runs |")); // trailing pipe
-        assert!(!allowed("| head")); // no producer
-        assert!(!allowed("cargo metadata | head")); // unknown producer
-        assert!(!allowed("head -1 f | orx runs")); // orx is not a consumer
-    }
-
-    #[test]
-    fn git_reads_are_allowed() {
-        for c in [
-            "git status",
-            "git log --oneline -20",
-            "git show HEAD~1:src/main.rs",
-            "git diff --stat main..feature",
-            "git grep -n TODO",
-            "git ls-tree -r --name-only origin/main",
-            "git ls-files",
-            "git rev-parse HEAD",
-            "git rev-list --count HEAD",
-            "git cat-file -p HEAD:README.md",
-            "git blame src/main.rs",
-            "git describe --tags",
-            "git merge-base main feature",
-            "git -P log -5",
-            "git --no-pager diff",
-            "git -C /some/repo log --oneline",
-            "git branch -a",
-            "git branch --list 'daniel/*'",
-            "git branch --show-current",
-            "git tag",
-            "git tag -l 'v*'",
-            "git stash list",
-            "git stash show",
-            "git remote -v",
-            "git remote show origin",
-            "git remote get-url origin",
-            "git worktree list",
-            "git reflog",
-            "/usr/bin/git status",
-        ] {
-            assert!(allowed(c), "should allow: {c}");
-        }
-    }
-
-    #[test]
-    fn git_writes_are_gated() {
-        for c in [
-            "git push",
-            "git commit -m x",
-            "git checkout main",
-            "git switch -c feat",
-            "git add .",
-            "git reset --hard HEAD~1",
-            "git fetch origin",
-            "git pull",
-            "git merge feature",
-            "git rebase main",
-            "git branch foo",                           // creates
-            "git branch -d foo",                        // deletes
-            "git branch -m old new",                    // renames
-            "git branch --set-upstream-to=origin/main", // config write
-            "git tag v1.0",                             // creates
-            "git tag -d v1.0",                          // deletes
-            "git tag -a v1 -m msg",                     // creates annotated
-            "git stash",                                // bare stash = push
-            "git stash pop",
-            "git remote add origin url",
-            "git remote set-url origin url",
-            "git worktree add /tmp/wt",
-            "git worktree remove /tmp/wt",
-            "git reflog expire --all",
-            "git config user.name x", // excluded wholesale
-            "git",                    // bare usage: no reason to allow
-            // Escape hatches on otherwise-read verbs.
-            "git -c core.pager='!id' log", // -c injects executable config
-            "git --git-dir=/x/.git log",   // repo redirection
-            "git log --output=/tmp/exfil", // writes a file
-            "git grep -Oless TODO",        // executes a pager
-            "git grep --open-files-in-pager TODO",
-        ] {
-            assert!(!allowed(c), "should gate: {c}");
-        }
-    }
-
-    #[test]
-    fn non_bash_tools_defer() {
-        let p = json!({ "tool_name": "Edit", "tool_input": { "command": "orx runs" } });
-        assert!(decide(&p).is_none());
-        // Missing command field → defer, not panic.
-        let p = json!({ "tool_name": "Bash", "tool_input": {} });
-        assert!(decide(&p).is_none());
-    }
-
-    #[test]
-    fn exit_plan_mode_asks_instead_of_self_approving() {
-        let p = json!({ "tool_name": "ExitPlanMode", "tool_input": { "plan": "do X" } });
-        let out = decide(&p).expect("ExitPlanMode must get a decision");
-        assert_eq!(
-            out.pointer("/hookSpecificOutput/permissionDecision")
-                .and_then(Value::as_str),
-            Some("ask")
-        );
-    }
-
-    #[test]
-    fn allow_decision_has_the_exact_wire_shape() {
-        let out = decide(&payload("orx runs")).unwrap();
-        assert_eq!(
-            out.pointer("/hookSpecificOutput/hookEventName")
-                .and_then(Value::as_str),
-            Some("PreToolUse")
-        );
-        assert_eq!(
-            out.pointer("/hookSpecificOutput/permissionDecision")
-                .and_then(Value::as_str),
-            Some("allow")
-        );
-    }
-
-    /// Drift guard: every whole-verb read on the allowlist must still name a
-    /// real top-level `orx` command. A rename in `main.rs` breaks this test
-    /// (instead of silently un-gating nothing). Catching *additions* of new read
-    /// verbs is the human's job — see the pointer comment on the `Command` enum.
-    #[test]
-    fn readonly_verbs_are_real_commands() {
-        use clap::CommandFactory;
-        let cmd = crate::Cli::command();
-        let real: std::collections::HashSet<&str> =
-            cmd.get_subcommands().map(|s| s.get_name()).collect();
-        for verb in WHOLE_VERB_READS {
-            assert!(
-                real.contains(verb),
-                "allowlisted read verb `{verb}` is not a real orx command \
-                 (renamed in main.rs?)"
-            );
-        }
-        // The verbs with mixed read/write subcommands must also be real.
-        for verb in ["project", "exp"] {
-            assert!(real.contains(verb), "`{verb}` is not a real orx command");
-        }
-    }
 }

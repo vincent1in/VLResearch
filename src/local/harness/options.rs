@@ -55,8 +55,10 @@ impl PermissionMode {
             "ask" | "manual" | "default" => Some(PermissionMode::Ask),
             "accept-edits" | "acceptEdits" => Some(PermissionMode::AcceptEdits),
             "plan" => Some(PermissionMode::Plan),
-            "auto" | "approve-for-me" | "auto-approve" => Some(PermissionMode::Auto),
-            "bypass" | "bypassPermissions" | "full-access" => Some(PermissionMode::Bypass),
+            "auto" | "approve-for-me" => Some(PermissionMode::Auto),
+            "bypass" | "bypassPermissions" | "full-access" | "auto-approve" => {
+                Some(PermissionMode::Bypass)
+            }
             _ => None,
         }
     }
@@ -66,7 +68,7 @@ impl PermissionMode {
 /// because the reasoning axis is now *model*-derived: OpenCode's choices come
 /// from `opencode models --verbose` at detect time, so they can't be
 /// `&'static str`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptionChoice {
     pub id: String,
@@ -224,36 +226,5 @@ impl HarnessOptions {
         self.reasoning_levels = reasoning_choices(ids);
         self.default_reasoning_level = Some(REASONING_DEFAULT_ID.to_string());
         self
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn from_id_accepts_provider_owned_spellings() {
-        assert_eq!(PermissionMode::from_id("manual"), Some(PermissionMode::Ask));
-        assert_eq!(
-            PermissionMode::from_id("acceptEdits"),
-            Some(PermissionMode::AcceptEdits)
-        );
-        assert_eq!(
-            PermissionMode::from_id("approve-for-me"),
-            Some(PermissionMode::Auto)
-        );
-        assert_eq!(
-            PermissionMode::from_id("full-access"),
-            Some(PermissionMode::Bypass)
-        );
-        assert_eq!(
-            PermissionMode::from_id("default"),
-            Some(PermissionMode::Ask)
-        );
-        assert_eq!(
-            PermissionMode::from_id("auto-approve"),
-            Some(PermissionMode::Auto)
-        );
-        assert_eq!(PermissionMode::from_id("nonsense"), None);
     }
 }

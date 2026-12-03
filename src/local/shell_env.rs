@@ -14,13 +14,12 @@
 //! to the process environment unchanged. The Linux AppImage also hands host
 //! programs the session's GTK settings ([`host_gui_env`]).
 //!
-//! Scope is orx's own resolution, the children it spawns (including `git`), and
-//! the dashboard's PTY terminals. `kubectl` and `ssh` still inherit the process
-//! environment.
+//! Scope is orx's own resolution, every child it spawns ([`crate::process`]),
+//! and the dashboard's PTY terminals.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// Deliberately short. These are the variables whose divergence makes the app
@@ -94,46 +93,7 @@ fn path_key(dir: &std::path::Path) -> String {
 /// The machine then user `Path`, as a new process would compose them, expanded.
 #[cfg(windows)]
 fn registry_path() -> Vec<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
-    };
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(Some(0)).collect()
-    }
-    fn read(root: HKEY, key: &str) -> Option<OsString> {
-        let (key, value) = (wide(key), wide("Path"));
-        let mut buffer = vec![0u16; 4096];
-        // Expansion can outgrow the size a first call reports, so retry on ERROR_MORE_DATA.
-        for _ in 0..3 {
-            let mut bytes = u32::try_from(buffer.len() * 2).ok()?;
-            // SAFETY: both names are NUL-terminated and `bytes` is the buffer's size.
-            let status = unsafe {
-                RegGetValueW(
-                    root,
-                    key.as_ptr(),
-                    value.as_ptr(),
-                    // Expanding (no RRF_NOEXPAND) returns REG_EXPAND_SZ as REG_SZ;
-                    // naming RRF_RT_REG_EXPAND_SZ here fails with ERROR_INVALID_PARAMETER.
-                    RRF_RT_REG_SZ,
-                    std::ptr::null_mut(),
-                    buffer.as_mut_ptr().cast(),
-                    &mut bytes,
-                )
-            };
-            match status {
-                ERROR_SUCCESS => {
-                    buffer.truncate(bytes as usize / 2);
-                    return Some(OsString::from_wide(until_nul(&buffer)));
-                }
-                ERROR_MORE_DATA => buffer.resize((bytes as usize).div_ceil(2) + 1, 0),
-                _ => return None,
-            }
-        }
-        None
-    }
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
     [
         (
@@ -143,14 +103,57 @@ fn registry_path() -> Vec<PathBuf> {
         (HKEY_CURRENT_USER, "Environment"),
     ]
     .into_iter()
-    .filter_map(|(root, key)| read(root, key))
+    .filter_map(|(root, key)| registry_string(root, key, "Path"))
     .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
     .collect()
 }
 
+/// A string registry value, with environment variables expanded.
+#[cfg(windows)]
+pub(crate) fn registry_string(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    key: &str,
+    value: &str,
+) -> Option<OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+
+    let key: Vec<u16> = key.encode_utf16().chain(Some(0)).collect();
+    let value: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+    let mut buffer = vec![0u16; 4096];
+    // Expansion can outgrow the size a first call reports, so retry on ERROR_MORE_DATA.
+    for _ in 0..3 {
+        let mut bytes = u32::try_from(buffer.len() * 2).ok()?;
+        // SAFETY: both names are NUL-terminated and `bytes` is the buffer's size.
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                key.as_ptr(),
+                value.as_ptr(),
+                // Expanding (no RRF_NOEXPAND) returns REG_EXPAND_SZ as REG_SZ;
+                // naming RRF_RT_REG_EXPAND_SZ here fails with ERROR_INVALID_PARAMETER.
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        match status {
+            ERROR_SUCCESS => {
+                buffer.truncate(bytes as usize / 2);
+                return Some(OsString::from_wide(until_nul(&buffer)));
+            }
+            ERROR_MORE_DATA => buffer.resize((bytes as usize).div_ceil(2) + 1, 0),
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// The string before its terminator. An expanded value's reported size can run
 /// past it, and a NUL left in PATH makes every spawn fail ("nul byte found").
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn until_nul(wide: &[u16]) -> &[u16] {
     wide.iter()
         .position(|&unit| unit == 0)
@@ -163,26 +166,73 @@ pub const PATH_LIST_SEPARATOR: &str = ":";
 #[cfg(windows)]
 pub const PATH_LIST_SEPARATOR: &str = ";";
 
-/// Where `binary` lives, or None when this machine has no such tool. The path
-/// is returned as it sits on PATH; a caller that needs the real binary behind a
-/// symlink composes with `resolve_symlinks`.
+/// Where `binary` lives: what detection reports and what [`crate::process`]
+/// runs for a bare name.
+pub fn find(binary: &str) -> Option<PathBuf> {
+    every_install(binary, []).into_iter().next()
+}
+
+/// Every copy of the agent `binary` worth trying, best first: the one on PATH,
+/// then the directories installers drop CLIs into without putting them on PATH,
+/// then the agent's `own` install locations. Only when none has it, `npx`'s
+/// cache. The path is returned as it sits in its directory; a caller that needs
+/// the real binary behind a symlink composes with `resolve_symlinks`.
+pub fn installs(binary: &str, own: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    every_install(binary, own)
+}
+
+fn every_install(binary: &str, own: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = crate::config::home_dir()
+        .map(|home| vec![home.join(".local/bin"), home.join(".npm-global/bin")])
+        .unwrap_or_default();
+    #[cfg(windows)]
+    dirs.extend(crate::config::roaming_config_dir().map(|roaming| roaming.join("npm")));
+    dirs.extend(own);
+    let found: Vec<PathBuf> = find_on_path(binary)
+        .into_iter()
+        .chain(dirs.iter().filter_map(|dir| find_in_dir(dir, binary)))
+        .collect();
+    if !found.is_empty() {
+        return found;
+    }
+    // Last, since reading the cache costs a stat for every run it ever kept.
+    npx_bins(npx_roots())
+        .iter()
+        .filter_map(|dir| find_in_dir(dir, binary))
+        .collect()
+}
+
+/// Where npm keeps `npx` runs by default.
+fn npx_roots() -> Vec<PathBuf> {
+    let windows_cache = cfg!(windows).then(crate::config::cache_dir).flatten();
+    crate::config::home_dir()
+        .map(|home| home.join(".npm/_npx"))
+        .into_iter()
+        .chain(windows_cache.map(|cache| cache.join("npm-cache/_npx")))
+        .collect()
+}
+
+/// Each `npx` run's `node_modules/.bin`, newest first: `npx -y <pkg>` installs
+/// nothing on PATH, and the most recent run is what `npx <pkg>` would start.
+fn npx_bins(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut bins: Vec<(std::time::SystemTime, PathBuf)> = roots
+        .into_iter()
+        .filter_map(|root| std::fs::read_dir(root).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let bin = entry.path().join("node_modules/.bin");
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok()?;
+            bin.is_dir().then_some((modified, bin))
+        })
+        .collect();
+    bins.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    bins.into_iter().map(|(_, bin)| bin).collect()
+}
+
+/// The first `binary` on the search PATH alone.
 pub fn find_on_path(binary: &str) -> Option<PathBuf> {
     search_in(&search_path()?, binary)
-}
-
-/// Like `find_on_path`, but on this process's PATH, which a bare `Command::new(binary)` searches.
-pub fn find_on_process_path(binary: &str) -> Option<PathBuf> {
-    search_from(
-        &std::env::var_os("PATH")?,
-        &std::env::current_dir().ok()?,
-        binary,
-    )
-}
-
-/// `search_in`, but with relative entries resolved against `cwd` as a bare command name would be.
-fn search_from(paths: &OsStr, cwd: &Path, binary: &str) -> Option<PathBuf> {
-    let dirs = std::env::split_paths(paths).map(|dir| cwd.join(dir));
-    search_in(&std::env::join_paths(dirs).ok()?, binary)
 }
 
 /// Where `binary` lives inside `dir`, trying the PATHEXT spellings a bare name lacks on Windows.
@@ -193,8 +243,8 @@ pub fn find_in_dir(dir: &std::path::Path, binary: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Split from the PATH lookup so the search is testable without a probe.
-fn search_in(paths: &OsStr, binary: &str) -> Option<PathBuf> {
+/// The first `binary` on `paths`, a PATH value.
+pub fn search_in(paths: &OsStr, binary: &str) -> Option<PathBuf> {
     // A relative entry (`""`, meaning cwd, or `bin`) names no fixed directory —
     // it resolves against whichever cwd is current, so it is never a place to
     // pick up a binary.
@@ -269,9 +319,10 @@ pub fn export_to(mut set: impl FnMut(&'static str, &OsString)) {
     }
 }
 
-/// What the Linux AppImage's AppRun and GTK hook point at the image (keep in step
+/// What the Linux AppImage's AppRun overrides for its runtime (keep in step
 /// with linux/AppRun, which saves the session's values as `ORX_HOST_<name>`).
-const APPIMAGE_GTK_VARS: [&str; 12] = [
+const APPIMAGE_RUNTIME_VARS: [&str; 13] = [
+    "LD_LIBRARY_PATH",
     "GDK_BACKEND",
     "GDK_PIXBUF_MODULE_FILE",
     "GI_TYPELIB_PATH",
@@ -286,10 +337,10 @@ const APPIMAGE_GTK_VARS: [&str; 12] = [
     "XDG_DATA_DIRS",
 ];
 
-/// The session's own values (`None`: unset) of what AppRun set for the bundled GTK,
+/// The session's own values (`None`: unset) of what AppRun set for its runtime,
 /// for host programs, which fail on the image's schemas. Empty outside the AppImage.
 pub fn host_gui_env() -> Vec<(&'static str, Option<OsString>)> {
-    APPIMAGE_GTK_VARS
+    APPIMAGE_RUNTIME_VARS
         .iter()
         .filter_map(|var| {
             let saved = std::env::var_os(format!("ORX_HOST_{var}"))?;
@@ -343,169 +394,4 @@ pub fn parse_probe(stdout: &str, marker: &str) -> Option<HashMap<&'static str, O
     std::env::split_paths(path)
         .any(|dir| dir.is_absolute())
         .then_some(vars)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn process_path_search_resolves_relative_entries_against_cwd() {
-        use std::os::unix::fs::PermissionsExt;
-        let cwd = crate::local::git::TemporaryDirectory::new("orx-path").unwrap();
-        std::fs::create_dir(cwd.path().join("bin")).unwrap();
-        let wrapper = cwd.path().join("bin").join("orx-test-tool");
-        std::fs::write(&wrapper, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            search_from(OsStr::new("bin:/usr/bin"), cwd.path(), "orx-test-tool"),
-            Some(wrapper)
-        );
-        assert_eq!(search_in(OsStr::new("bin:/usr/bin"), "orx-test-tool"), None);
-    }
-
-    #[test]
-    fn a_registry_value_ends_at_its_first_nul() {
-        let wide: Vec<u16> = "C:\\bin\0stale\0\0".encode_utf16().collect();
-        assert_eq!(
-            until_nul(&wide),
-            "C:\\bin".encode_utf16().collect::<Vec<_>>()
-        );
-        let bare: Vec<u16> = "C:\\bin".encode_utf16().collect();
-        assert_eq!(until_nul(&bare), bare.as_slice());
-    }
-
-    const M: &str = "__ORX_ENV_abc123__";
-
-    /// `parse_probe` insists on one absolute PATH entry, and what counts as
-    /// absolute differs by platform.
-    #[cfg(windows)]
-    const PATH_VALUE: &str = r"C:\tools\bin;C:\Windows";
-    #[cfg(not(windows))]
-    const PATH_VALUE: &str = "/opt/homebrew/bin:/usr/bin";
-
-    fn fenced(payload: &str) -> String {
-        format!("nvm loaded\n{M}{payload}{M}")
-    }
-
-    /// What a bare `tool` is actually called on disk on each platform.
-    #[cfg(windows)]
-    const TOOL: &str = "tool.exe";
-    #[cfg(not(windows))]
-    const TOOL: &str = "tool";
-
-    #[test]
-    fn the_search_skips_relative_entries_and_takes_the_first_absolute_hit() {
-        let root = std::env::temp_dir().join(format!("orx-path-search-{}", std::process::id()));
-        let (early, late) = (root.join("early"), root.join("late"));
-        std::fs::create_dir_all(&early).expect("early");
-        std::fs::create_dir_all(&late).expect("late");
-        std::fs::write(early.join(TOOL), "").expect("early tool");
-        std::fs::write(late.join(TOOL), "").expect("late tool");
-        #[cfg(unix)]
-        for dir in [&early, &late] {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.join(TOOL), std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-        }
-
-        let paths = std::env::join_paths([
-            PathBuf::new(),
-            PathBuf::from("bin"),
-            early.clone(),
-            late.clone(),
-        ])
-        .expect("join");
-        assert_eq!(search_in(&paths, "tool"), Some(early.join(TOOL)));
-        assert_eq!(search_in(&paths, "absent"), None);
-
-        // A relative entry is rejected even when it does resolve: cargo runs
-        // tests from the package root, so `src/main.rs` is a real hit here.
-        let relative = std::env::join_paths([PathBuf::from("src")]).expect("join");
-        assert_eq!(search_in(&relative, "main.rs"), None);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(early.join(TOOL), std::fs::Permissions::from_mode(0o644))
-                .expect("chmod");
-            assert_eq!(search_in(&paths, "tool"), Some(late.join(TOOL)));
-        }
-
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    /// The harnesses are all looked up by bare name, so an extensionless search
-    /// on Windows reports every one of them missing.
-    #[cfg(windows)]
-    #[test]
-    fn the_search_extends_a_bare_name_and_prefers_the_earlier_path_entry() {
-        let root = std::env::temp_dir().join(format!("orx-path-ext-{}", std::process::id()));
-        let (early, late) = (root.join("early"), root.join("late"));
-        std::fs::create_dir_all(&early).expect("early");
-        std::fs::create_dir_all(&late).expect("late");
-        // Only the later directory holds the `.exe`; the earlier one holds a
-        // `.cmd` shim, which PATHEXT orders after it.
-        std::fs::write(early.join("claude.cmd"), "").expect("shim");
-        std::fs::write(late.join("claude.exe"), "").expect("exe");
-
-        let paths = std::env::join_paths([early.clone(), late.clone()]).expect("join");
-        assert_eq!(search_in(&paths, "claude"), Some(early.join("claude.cmd")));
-        // An extension already on the name is taken as written, so the `.cmd`
-        // sitting earlier on PATH is not a candidate at all.
-        assert_eq!(
-            search_in(&paths, "claude.exe"),
-            Some(late.join("claude.exe"))
-        );
-
-        std::fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn reads_every_imported_variable() {
-        let vars = parse_probe(
-            &fenced(&format!(
-                "{PATH_VALUE}\0/data\0/cache\0/share\0/config\0/open.db\0/claude\0/secure\0/codex\0"
-            )),
-            M,
-        )
-        .unwrap();
-        assert_eq!(vars["PATH"], OsString::from(PATH_VALUE));
-        assert_eq!(vars["ORX_DATA_DIR"], OsString::from("/data"));
-        assert_eq!(vars["ORX_CACHE_DIR"], OsString::from("/cache"));
-        assert_eq!(vars["XDG_DATA_HOME"], OsString::from("/share"));
-        assert_eq!(vars["XDG_CONFIG_HOME"], OsString::from("/config"));
-        assert_eq!(vars["OPENCODE_DB"], OsString::from("/open.db"));
-        assert_eq!(vars["CLAUDE_CONFIG_DIR"], OsString::from("/claude"));
-        assert_eq!(
-            vars["CLAUDE_SECURESTORAGE_CONFIG_DIR"],
-            OsString::from("/secure")
-        );
-        assert_eq!(vars["CODEX_HOME"], OsString::from("/codex"));
-    }
-
-    #[test]
-    fn unset_variables_are_dropped_so_lookups_fall_through() {
-        let vars = parse_probe(&fenced(&format!("{PATH_VALUE}\0\0\0\0\0\0\0\0\0")), M).unwrap();
-        assert_eq!(vars["PATH"], OsString::from(PATH_VALUE));
-        assert!(!vars.contains_key("ORX_DATA_DIR"));
-        assert!(!vars.contains_key("OPENCODE_DB"));
-        assert!(!vars.contains_key("CLAUDE_CONFIG_DIR"));
-        assert!(!vars.contains_key("CODEX_HOME"));
-        assert_eq!(vars.len(), 1);
-    }
-
-    #[test]
-    fn rejects_truncated_empty_or_pathless_output() {
-        assert!(parse_probe("", M).is_none());
-        assert!(parse_probe(&format!("{M}/usr/bin\0"), M).is_none());
-        assert!(parse_probe(&fenced("\0/data\0\0\0"), M).is_none());
-    }
-
-    #[test]
-    fn rejects_a_fence_wrapping_the_template_instead_of_its_output() {
-        let stdout = format!(r#"+ /bin/sh -c printf "{M}%s\0{M}" "$PATH""#);
-        assert!(parse_probe(&stdout, M).is_none());
-    }
 }

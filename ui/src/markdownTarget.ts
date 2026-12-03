@@ -6,6 +6,10 @@ export interface MarkdownTarget {
   hash: string;
 }
 
+export function isNetworkImage(target: string): boolean {
+  return /^(https?:)?\/\//i.test(target.trim());
+}
+
 export function isExternalMarkdownTarget(target: string): boolean {
   return /^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith("//");
 }
@@ -24,27 +28,31 @@ export function resolveMarkdownTarget(
 
   let pathname: string;
   try {
-    pathname = decodeURIComponent(encodedPath);
+    // Markdown keeps a `%` not followed by two alphanumerics literal (`50%off`).
+    pathname = decodeURIComponent(encodedPath.replace(/%(?![0-9a-f]{2})/gi, "%25"));
   } catch {
     return null;
   }
   if (!pathname || pathname.includes("\0")) return null;
 
+  // On Windows the document's drive is the root a leading slash means.
+  const drive = preserveLeadingSlash ? /^[a-z]:(?=\/|$)/i.exec(folder)?.[0] : undefined;
+  const root = drive ? [drive] : [];
   const leadingSlash = pathname.startsWith("/");
-  const parts = leadingSlash ? [] : folder.split("/").filter(Boolean);
+  const parts = leadingSlash ? [...root] : folder.split("/").filter(Boolean);
   for (const part of pathname.split("/")) {
     if (!part || part === ".") continue;
     if (part === "..") {
-      if (parts.length === 0) return null;
+      if (parts.length === root.length) return null;
       parts.pop();
       continue;
     }
     parts.push(part);
   }
 
-  if (parts.length === 0) return null;
+  if (parts.length === root.length) return null;
   return {
-    path: `${preserveLeadingSlash && (leadingSlash || folder.startsWith("/")) ? "/" : ""}${parts.join("/")}`,
+    path: `${preserveLeadingSlash && !drive && (leadingSlash || folder.startsWith("/")) ? "/" : ""}${parts.join("/")}`,
     query,
     hash,
   };
@@ -60,10 +68,12 @@ export function documentAssetTarget(documentPath: string, src: string, preserveL
   return resolveMarkdownTarget(documentPath.split("/").slice(0, -1).join("/"), src, preserveLeadingSlash);
 }
 
-/** One place an image may load from; `resolveAsset` serves an HTML document's assets from that same place. */
+/** One place an image may load from; `resolveAsset` serves an HTML document's assets from that same place,
+ * and `resolveLink` names the file a relative link in it opens. */
 export interface ImageCandidate {
   url: string;
   resolveAsset: (src: string) => string | null;
+  resolveLink: (href: string) => string | null;
 }
 
 /** A cited file link's path; `resolveFilePath` takes the still-encoded target. */
@@ -88,7 +98,7 @@ export function markdownTargetUrl(url: string, target: MarkdownTarget): string {
 export function splitLineSuffix(target: string): { path: string; line?: number } {
   const match = /^(.+?)(?::(\d+)(?:[:-]\d+)?|#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)$/.exec(target);
   if (!match) return { path: target };
-  const line = Number(match[2] ?? match[3]);
+  const line = Number(match.at(2) ?? match[3]);
   return line > 0 ? { path: match[1], line } : { path: match[1] };
 }
 
@@ -158,9 +168,25 @@ export function chatImageTargets(src: string): NonNullable<ReturnType<typeof cha
 }
 
 interface HastNode {
+  type?: string;
   tagName?: string;
+  value?: string;
   children?: HastNode[];
-  properties?: Record<string, unknown>;
+  properties?: Record<string, string | number | boolean | (string | number)[] | null | undefined>;
+}
+
+/** Remote images become links to them, or their text inside a link, so rendering Markdown never fetches from the network. */
+export function rehypeNetworkImages() {
+  return (tree: HastNode) => {
+    const visit = (node: HastNode, insideLink: boolean) => node.children?.forEach((child, index, children) => {
+      const src = child.tagName === "img" ? String(child.properties?.src ?? "") : "";
+      if (!isNetworkImage(src)) return visit(child, insideLink || child.tagName === "a");
+
+      const text = { type: "text", value: String(child.properties?.alt || src) };
+      children[index] = insideLink ? text : { type: "element", tagName: "a", properties: { href: src }, children: [text] };
+    });
+    visit(tree, false);
+  };
 }
 
 export function rehypeSafeUrls() {

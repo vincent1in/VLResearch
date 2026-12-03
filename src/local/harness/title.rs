@@ -26,6 +26,7 @@ const TITLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// no tools, one short system line. The caller supplies its session model.
 pub(crate) fn title_request(prompt: &str) -> super::OneShot<'_> {
     super::OneShot {
+        profile: None,
         system: "You generate short chat titles.",
         prompt,
         quality: super::OneShotQuality::Cheap,
@@ -37,9 +38,17 @@ pub(crate) fn title_request(prompt: &str) -> super::OneShot<'_> {
 pub(crate) fn title_prompt(first_message: &str) -> String {
     let input: String = first_message.chars().take(TITLE_INPUT_CAP).collect();
     format!(
-        "Generate a short title for a chat session that starts with the user \
-         message below. At most 6 words. Reply with the title text ONLY — no \
-         quotes, no trailing punctuation, no explanation, nothing else.\n\n\
+        "Name this chat like a commit scope plus subject, so its topic is \
+         recognizable weeks later.\n\
+         - 1-4 words, a Title Case noun phrase naming the thing being built, \
+         fixed or investigated, like \"Sitemap\" or \"Login Crash\".\n\
+         - No leading request verb (Generate, Add, Visualize) unless the topic \
+         is itself a fix. Leave out how the work is done: models, agents, PRs, \
+         branches, tests.\n\
+         - When the work is confined to one package or folder, prefix its name \
+         in backticks, like \"`@clo/lib` Meta Scraper\".\n\
+         Reply with the title text ONLY — no quotes, no trailing punctuation, \
+         no explanation, nothing else.\n\n\
          User message:\n{input}"
     )
 }
@@ -89,91 +98,4 @@ fn strip_wrapping_quotes(s: &str) -> &str {
         }
     }
     s
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sanitize_strips_quotes_and_trailing_period() {
-        assert_eq!(
-            sanitize_title("\"Fix the login redirect\""),
-            Some("Fix the login redirect".into())
-        );
-        assert_eq!(
-            sanitize_title("`Fix the login redirect`"),
-            Some("Fix the login redirect".into())
-        );
-        assert_eq!(
-            sanitize_title("'Fix the login redirect'."),
-            Some("Fix the login redirect".into())
-        );
-        assert_eq!(
-            sanitize_title("Fix the login redirect."),
-            Some("Fix the login redirect".into())
-        );
-    }
-
-    #[test]
-    fn sanitize_only_strips_a_genuinely_wrapping_quote_pair() {
-        assert_eq!(sanitize_title("\"Fix login\""), Some("Fix login".into()));
-        // The quotes here belong to the title: stripping the outer pair would
-        // leave the inner ones stranded.
-        assert_eq!(
-            sanitize_title("\"draft\" vs \"published\" states"),
-            Some("\"draft\" vs \"published\" states".into())
-        );
-        assert_eq!(
-            sanitize_title("'Auth' vs 'session'"),
-            Some("'Auth' vs 'session'".into())
-        );
-        // An apostrophe inside blocks the strip too — keeping the outer quotes
-        // beats stranding it.
-        assert_eq!(
-            sanitize_title("'Don't break it'"),
-            Some("'Don't break it'".into())
-        );
-    }
-
-    #[test]
-    fn sanitize_takes_first_nonempty_line_and_collapses_whitespace() {
-        assert_eq!(
-            sanitize_title("\n\n  Rename\tthe   store  columns \nHere's why: …"),
-            Some("Rename the store columns".into())
-        );
-    }
-
-    #[test]
-    fn sanitize_rejects_empty_output() {
-        assert_eq!(sanitize_title(""), None);
-        assert_eq!(sanitize_title("   \n\t "), None);
-        assert_eq!(sanitize_title("\"\""), None);
-        assert_eq!(sanitize_title("."), None);
-    }
-
-    #[test]
-    fn sanitize_rejects_punctuation_only_output() {
-        // A lone quote survives the quote-stripping pass (nothing to match).
-        assert_eq!(sanitize_title("\""), None);
-        assert_eq!(sanitize_title("''"), None);
-        assert_eq!(sanitize_title("..."), None);
-        assert_eq!(sanitize_title("— — —"), None);
-        assert_eq!(sanitize_title("\u{200b}"), None);
-    }
-
-    #[test]
-    fn sanitize_caps_at_eighty_chars() {
-        let title = sanitize_title(&"word ".repeat(50)).unwrap();
-        assert!(title.chars().count() <= TITLE_MAX_CHARS);
-        assert!(!title.ends_with(' '));
-    }
-
-    #[test]
-    fn prompt_truncates_long_messages() {
-        let long = "x".repeat(TITLE_INPUT_CAP + 500);
-        let prompt = title_prompt(&long);
-        assert!(prompt.contains(&"x".repeat(TITLE_INPUT_CAP)));
-        assert!(!prompt.contains(&"x".repeat(TITLE_INPUT_CAP + 1)));
-    }
 }

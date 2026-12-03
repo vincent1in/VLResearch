@@ -15,7 +15,9 @@ import {
 } from "@tanstack/react-table";
 import { ArrowDown, ArrowUp, Search } from "lucide-react";
 import { useDeferredValue, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { FILE_PREVIEW_BYTES } from "../api";
 import { detectDelimiter, parseCsv } from "../csv";
+import { fmtBytes } from "../i18n";
 import { m } from "../paraglide/messages.js";
 import type { FileScrollPosition } from "./FileViewer";
 import { Input } from "./ui";
@@ -50,7 +52,7 @@ function buildSchema(rows: Row[]) {
 
   const numeric = Array.from({ length: columnCount }, (_, i) => {
     const values = body.map((row) => row[i]?.trim()).filter(Boolean);
-    return values.length > 0 && values.every((value) => NUMBER.test(value!));
+    return values.length > 0 && values.every((value) => NUMBER.test(value));
   });
   const labels = Array.from({ length: columnCount }, (_, i) => head[i] || `#${i + 1}`);
   const widths = labels.map((label, i) => {
@@ -108,7 +110,7 @@ export function CsvTable({
     state: { globalFilter },
   });
 
-  const rows = table.getRowModel().rows;
+  const { rows } = table.getRowModel();
   const leafColumns = table.getAllLeafColumns();
   const gutterWidth = Math.max(String(body.length).length * 8 + 20, 44);
   const totalWidth = gutterWidth + table.getTotalSize();
@@ -116,6 +118,7 @@ export function CsvTable({
   const scrollRef = useRef<HTMLDivElement>(null);
   const initialScroll = useRef(scrollPosition);
   const virtualizer = useVirtualizer({
+    useFlushSync: false,
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     getItemKey: (index) => rows[index].id,
@@ -168,7 +171,7 @@ export function CsvTable({
       </div>
       {truncated && (
         <div className="file-view-note shrink-0 border-b border-b-border-variant py-2 px-4 text-sm text-muted">
-          {m.file_viewer_file_truncated_showing_the_first_512_kb()}
+          {m.file_viewer_file_truncated({ size: fmtBytes(FILE_PREVIEW_BYTES) })}
         </div>
       )}
       <div
@@ -197,7 +200,7 @@ export function CsvTable({
             <div role="row" className="flex bg-background border-b border-border" style={{ height: HEADER_HEIGHT }}>
               <div role="columnheader" className="sticky left-0 z-10 shrink-0 bg-background border-e border-border-variant" style={{ width: gutterWidth }} />
               {table.getHeaderGroups()[0]?.headers.map((header) => {
-                const column = header.column;
+                const { column } = header;
                 const index = Number(column.id);
                 const sorted = column.getIsSorted();
                 return (

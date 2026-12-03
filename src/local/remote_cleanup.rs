@@ -1,9 +1,10 @@
 //! Background removal of queued remote run dirs; the remote half lives in `jobs::ssh::cleanup`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicBool;
 
 use crate::error::Result;
-use crate::jobs::ssh::cleanup::{self, Outcome, RemoteRun};
+use crate::jobs::ssh::cleanup::{self, Outcome, RemoteRun, SourceCache};
 use crate::jobs::BackendDescriptor;
 use crate::store::Store;
 
@@ -16,14 +17,12 @@ pub type Failures = Vec<(String, String)>;
 pub struct HostBatch {
     host: String,
     runs: Vec<RemoteRun>,
-    /// Storage roots whose source cache this pass sweeps.
-    roots: BTreeSet<Option<String>>,
-    keep_digests: BTreeSet<String>,
+    roots: BTreeSet<SourceCache>,
 }
 
 pub struct HostResult {
     host: String,
-    roots: BTreeSet<Option<String>>,
+    roots: BTreeSet<SourceCache>,
     /// (run id, deleted flag the pass acted on, outcome).
     runs: Vec<(String, bool, Outcome)>,
 }
@@ -36,27 +35,21 @@ pub fn plan(store: &Store) -> Result<(Vec<HostBatch>, Failures)> {
     let slurm_keeps = crate::jobs::slurm::load_settings()?
         .unwrap_or_default()
         .keep_remote_runs;
-    let mut hosts: BTreeMap<String, (Vec<RemoteRun>, BTreeSet<Option<String>>)> = BTreeMap::new();
+    let mut hosts: BTreeMap<String, (Vec<RemoteRun>, BTreeSet<SourceCache>)> = BTreeMap::new();
     let mut rejected = Vec::new();
     for entry in store.due_remote_cleanups(BATCH)? {
-        let parsed = BackendDescriptor::parse(&entry.backend_json).and_then(|descriptor| {
-            let keeps = match descriptor.kind.as_str() {
-                "slurm_job" => slurm_keeps,
-                _ => descriptor
-                    .namespace
-                    .as_deref()
-                    .and_then(|host| ssh.hosts.get(host))
-                    .is_some_and(|saved| saved.keep_remote_runs),
-            };
-            Ok(
-                RemoteRun::from_descriptor(&entry.run_id, &descriptor, entry.deleted)?
-                    .map(|run| (run, keeps)),
-            )
-        });
+        let parsed = RemoteRun::from_backend(&entry.run_id, &entry.backend_json, entry.deleted);
+        let keeps = |run: &RemoteRun| match run.slurm {
+            true => slurm_keeps,
+            false => ssh
+                .hosts
+                .get(&run.host)
+                .is_some_and(|saved| saved.keep_remote_runs),
+        };
         match parsed {
-            Ok(Some((run, keeps))) if entry.deleted || !keeps => {
+            Ok(Some(run)) if entry.deleted || !keeps(&run) => {
                 let (runs, roots) = hosts.entry(run.host.clone()).or_default();
-                roots.insert(run.root().map(Into::into));
+                roots.insert(run.cache());
                 runs.push(run);
             }
             Ok(_) => store.finish_remote_cleanup(&entry.run_id, entry.deleted)?,
@@ -67,32 +60,34 @@ pub fn plan(store: &Store) -> Result<(Vec<HostBatch>, Failures)> {
         }
     }
     for (host, root) in store.due_source_sweeps()? {
-        hosts.entry(host).or_default().1.insert(root);
+        hosts.entry(host).or_default().1.insert((root, false));
     }
     let batches = hosts
         .into_iter()
-        .map(|(host, (runs, roots))| {
-            Ok(HostBatch {
-                keep_digests: active_source_digests(store, &host)?,
-                host,
-                runs,
-                roots,
-            })
-        })
-        .collect::<Result<_>>()?;
+        .map(|(host, (runs, roots))| HostBatch { host, runs, roots })
+        .collect();
     Ok((batches, rejected))
 }
 
 /// Source digests that unfinished SSH/Slurm runs on `host` may still stage.
 fn active_source_digests(store: &Store, host: &str) -> Result<BTreeSet<String>> {
     let mut digests = BTreeSet::new();
-    for run in store.list_active_runs()? {
+    for run in store.list_engine_runs()? {
         let Ok(descriptor) = BackendDescriptor::parse(&run.backend_json) else {
             continue;
         };
-        if matches!(descriptor.kind.as_str(), "ssh_job" | "slurm_job")
-            && descriptor.namespace.as_deref() == Some(host)
-        {
+        let target = match crate::engine::is_engine_row(&run) {
+            true => store
+                .engine_run_state(&run.id)?
+                .and_then(|state| state.launch)
+                .filter(|launch| matches!(launch.kind.as_str(), "ssh_job" | "slurm_job"))
+                .and_then(|launch| launch.target),
+            false => descriptor
+                .namespace
+                .clone()
+                .filter(|_| matches!(descriptor.kind.as_str(), "ssh_job" | "slurm_job")),
+        };
+        if target.as_deref() == Some(host) {
             digests.extend(descriptor.source_digest.filter(|digest| {
                 digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit())
             }));
@@ -101,16 +96,51 @@ fn active_source_digests(store: &Store, host: &str) -> Result<BTreeSet<String>> 
     Ok(digests)
 }
 
-pub async fn clean(batches: Vec<HostBatch>) -> Vec<HostResult> {
+/// Over the engine's connection to each host when `orx up` runs one.
+pub async fn clean(
+    batches: Vec<HostBatch>,
+    moving: &AtomicBool,
+    gate: &tokio::sync::Mutex<()>,
+) -> Vec<HostResult> {
     let mut results = Vec::new();
-    for batch in batches {
-        let outcomes =
-            match cleanup::clean_host(&batch.host, &batch.runs, &batch.roots, &batch.keep_digests)
-                .await
-            {
-                Ok(outcomes) => outcomes,
-                Err(error) => vec![Outcome::Failed(format!("{error:#}")); batch.runs.len()],
-            };
+    for mut batch in batches {
+        let had_runs = !batch.runs.is_empty();
+        let candidates = std::mem::take(&mut batch.runs);
+        let host = batch.host.clone();
+        let eligible = crate::commands::up::with_gated_store(moving, gate, move |store| {
+            let mut runs = Vec::new();
+            for run in candidates {
+                if store.remote_cleanup_eligible(&run.run_id, run.deleted())? {
+                    runs.push(run);
+                }
+            }
+            Ok((runs, active_source_digests(store, &host)?))
+        })
+        .await;
+        let (runs, keep_digests) = match eligible {
+            Some(Ok(eligible)) => eligible,
+            None => break,
+            Some(Err(error)) => {
+                eprintln!("orx up: remote cleanup eligibility: {error:#}");
+                continue;
+            }
+        };
+        if had_runs && runs.is_empty() {
+            continue;
+        }
+        batch.runs = runs;
+        let slurm = batch.runs.iter().any(|run| run.slurm);
+        let (outcomes, roots) = match crate::commands::up::api_v2::host_target(&batch.host, slurm) {
+            Ok(target) => (
+                cleanup::clean_host(&target, &batch.runs, &batch.roots, &keep_digests).await,
+                batch.roots,
+            ),
+            Err(error) => (Err(error), BTreeSet::new()),
+        };
+        let outcomes = match outcomes {
+            Ok(outcomes) => outcomes,
+            Err(error) => vec![Outcome::Failed(format!("{error:#}")); batch.runs.len()],
+        };
         let runs = batch
             .runs
             .iter()
@@ -119,7 +149,7 @@ pub async fn clean(batches: Vec<HostBatch>) -> Vec<HostResult> {
             .collect();
         results.push(HostResult {
             host: batch.host,
-            roots: batch.roots,
+            roots,
             runs,
         });
     }
@@ -130,7 +160,8 @@ pub async fn clean(batches: Vec<HostBatch>) -> Vec<HostResult> {
 pub fn record(store: &Store, results: Vec<HostResult>) -> Result<Failures> {
     let mut failures = Vec::new();
     for result in results {
-        for root in &result.roots {
+        // Engine sources are swept by the next pass that cleans a run on their host.
+        for (root, _) in result.roots.iter().filter(|(_, engine)| !engine) {
             // Run passes can leave tars too fresh to remove; a sweep-only pass is best effort.
             if result.runs.is_empty() {
                 store.finish_source_sweep(&result.host, root.as_deref())?;

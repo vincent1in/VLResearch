@@ -1,3 +1,4 @@
+import { useWorkspace } from "./workspace";
 // The Overleaf side of a .tex tab: which Overleaf project this paper belongs to,
 // and keeping the two copies in step. Split out of FileViewer for the same
 // reason useLatexCompile was — the component already carries three file
@@ -14,31 +15,10 @@
 // for conflicts, and for whenever the live channel is down.
 
 import { useQuery } from "@tanstack/react-query";
-import {
-  isCurrentScope,
-  queryClient,
-} from "./queries/client";
-
-import { getOverleafStateQuery, getOverleafStatusQuery } from "./queries/files";
 
 import { useCallback, useMemo, useEffect, useRef, useState } from "react";
-import {
-  importOverleafSession,
-  linkOverleaf,
-  overleafUploadUrl,
-  saveOverleafSession,
-  saveOverleafToken,
-  startOverleafLive,
-  stopOverleafLive,
-  syncOverleaf,
-  unlinkOverleaf,
-  type OverleafLink,
-  type OverleafLiveStatus,
-  type OverleafResolution,
-  type OverleafState,
-  type OverleafSyncResult,
-} from "./api";
-import { onOverleafEvent } from "./events";
+import type { OverleafLink, OverleafLiveStatus, OverleafResolution, OverleafSyncResult } from "./api";
+import { mutImportOverleafSession, mutLinkOverleaf, mutSaveOverleafSession, mutSaveOverleafToken, mutSyncOverleaf, mutUnlinkOverleaf } from "./queries/overleaf";
 
 /** How often a linked paper asks whether Overleaf has moved. The question is
  * one request that transfers nothing; a clone follows only when it has. */
@@ -117,7 +97,13 @@ export function useOverleafSync({
   /** A sync wrote these files; the viewer reloads when its own is among them. */
   onPulled: (paths: string[]) => void;
 }): OverleafSync {
-  const options = useMemo(() => getOverleafStateQuery(projectId, filePath, { sessionId }), [projectId, filePath, sessionId]);
+  const workspace = useWorkspace();
+  const { getOverleafStateQuery, getOverleafStatusQuery } = workspace.queries;
+  const { queryClient } = workspace;
+  const { startOverleafLive, stopOverleafLive, overleafUploadUrl } = workspace.api;
+  const { onOverleafEvent } = workspace.events;
+
+  const options = useMemo(() => getOverleafStateQuery(projectId, filePath, { sessionId }), [getOverleafStateQuery, projectId, filePath, sessionId]);
   const stateQuery = useQuery({ ...options, enabled, subscribed: enabled });
   const hasToken = stateQuery.data?.hasToken ?? false;
   const hasSession = stateQuery.data?.hasSession ?? false;
@@ -130,20 +116,6 @@ export function useOverleafSync({
   const [error, setError] = useState<string | null>(null);
   const [staleOnDisk, setStaleOnDisk] = useState(false);
 
-  // The cookie is machine-wide, so it rides the same cached state the token
-  // does rather than a copy of its own.
-  const setSession = useCallback(
-    (hasSession: boolean) => {
-      if (isCurrentScope(options.queryKey)) {
-        queryClient.setQueryData(options.queryKey, (state) => state && { ...state, hasSession });
-      }
-    },
-    [options],
-  );
-
-  const apply = useCallback((state: OverleafState) => {
-    if (isCurrentScope(options.queryKey)) queryClient.setQueryData(options.queryKey, state);
-  }, [options]);
   useEffect(() => {
     setLast(null);
     setLiveAttempt(0);
@@ -180,7 +152,7 @@ export function useOverleafSync({
       syncingRef.current = true;
       setSyncing(true);
       setError(null);
-      syncOverleaf(projectId, filePath, { sessionId, resolve })
+      mutSyncOverleaf.runAsHeadlessPromise(workspace, projectId, filePath, sessionId ?? null, resolve ?? null, {})
         .then((result) => {
           failedRef.current = false;
           setLast(result);
@@ -202,7 +174,7 @@ export function useOverleafSync({
         });
       return true;
     },
-    [projectId, filePath, sessionId, hasToken, link],
+    [workspace, projectId, filePath, sessionId, hasToken, link],
   );
 
   // Once a paper is linked it stays in step on its own: linking syncs, and so
@@ -283,7 +255,7 @@ export function useOverleafSync({
         .then(() => stopOverleafLive(projectId, filePath, { sessionId }))
         .catch(() => undefined);
     };
-  }, [liveReady, liveAttempt, projectId, filePath, sessionId]);
+  }, [liveReady, liveAttempt, projectId, filePath, sessionId, startOverleafLive, stopOverleafLive]);
 
   // What the channel reports: its state, and the files Overleaf just changed.
   // A pull of this file is handled exactly as a git pull is — the buffer is
@@ -301,7 +273,7 @@ export function useOverleafSync({
       if (dirtyRef.current) setStaleOnDisk(true);
       else pulledRef.current(ev.paths);
     });
-  }, [filePath]);
+  }, [filePath, onOverleafEvent]);
 
   // And the other direction: ask whether Overleaf has moved, and sync when it
   // has. The marker is left alone — this is not a change on our side.
@@ -319,7 +291,7 @@ export function useOverleafSync({
         });
     }, POLL_MS);
     return () => clearInterval(timer);
-  }, [enabled, autoRun, loaded, hasToken, link, dirty, projectId, filePath, sessionId, sync, liveActive]);
+  }, [enabled, autoRun, loaded, hasToken, link, dirty, projectId, filePath, sessionId, sync, liveActive, queryClient, getOverleafStatusQuery]);
 
   // The live channel carries Overleaf's documents, not its figures. A slow
   // git sync alongside it keeps those moving on their own; slow because each
@@ -349,22 +321,19 @@ export function useOverleafSync({
     reloaded: () => setStaleOnDisk(false),
     uploadUrl: overleafUploadUrl(projectId, filePath, { sessionId }),
     saveToken: async (token: string) => {
-      const result = await saveOverleafToken(token);
+      await mutSaveOverleafToken.runAsHeadlessPromise(workspace, token, {});
       syncedMarker.current = null;
       failedRef.current = false;
       setError(null);
-      if (isCurrentScope(options.queryKey)) queryClient.setQueryData(options.queryKey, (state) => state && { ...state, hasToken: result.hasToken });
     },
     saveSession: async (session: string) => {
-      const result = await saveOverleafSession(session, { host: link?.host });
-      setSession(result.hasSession);
+      await mutSaveOverleafSession.runAsHeadlessPromise(workspace, session, link?.host ?? null, {});
       // A new cookie is the answer to a refused channel; ask again with it.
       retryRef.current = true;
       setLiveAttempt((n) => n + 1);
     },
     importSession: async () => {
-      const result = await importOverleafSession({ host: link?.host });
-      setSession(result.hasSession);
+      const result = await mutImportOverleafSession.runAsHeadlessPromise(workspace, link?.host ?? null, {});
       retryRef.current = true;
       setLiveAttempt((n) => n + 1);
       return result.source;
@@ -376,11 +345,11 @@ export function useOverleafSync({
       setLive(null);
       agreed.current = false;
       syncedMarker.current = null;
-      apply(await linkOverleaf(projectId, filePath, { project, sessionId }));
+      await mutLinkOverleaf.runAsHeadlessPromise(workspace, projectId, filePath, project, sessionId ?? null, {});
       onManualAction?.();
     },
     unlink: async () => {
-      apply(await unlinkOverleaf(projectId, filePath, { sessionId }));
+      await mutUnlinkOverleaf.runAsHeadlessPromise(workspace, projectId, filePath, sessionId ?? null, {});
       syncedMarker.current = null;
       failedRef.current = false;
       setLast(null);

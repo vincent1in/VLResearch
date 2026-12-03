@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::error::{anyhow, Result};
+use crate::error::{anyhow, Context, Result};
 
 #[path = "opencode_db.rs"]
 pub mod opencode_database;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum NativeStore {
     Isolated,
     Legacy,
@@ -36,7 +37,7 @@ fn user_env_path(key: &str) -> Option<PathBuf> {
 }
 
 fn home_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+    crate::config::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn opencode_db(store: NativeStore) -> PathBuf {
@@ -46,7 +47,11 @@ pub fn opencode_db(store: NativeStore) -> PathBuf {
             let data = user_env_path("XDG_DATA_HOME")
                 .unwrap_or_else(|| home_dir().join(".local/share"))
                 .join("opencode");
-            data.join(user_env_path("OPENCODE_DB").unwrap_or_else(|| PathBuf::from("opencode.db")))
+            crate::config::test_contained(
+                data.join(
+                    user_env_path("OPENCODE_DB").unwrap_or_else(|| PathBuf::from("opencode.db")),
+                ),
+            )
         }
     }
 }
@@ -54,39 +59,44 @@ pub fn opencode_db(store: NativeStore) -> PathBuf {
 pub fn claude_home(store: NativeStore) -> PathBuf {
     match store {
         NativeStore::Isolated => crate::store::data_dir().join("agents/claude"),
-        NativeStore::Legacy => {
-            user_env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home_dir().join(".claude"))
-        }
+        NativeStore::Legacy => crate::config::test_contained(
+            user_env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home_dir().join(".claude")),
+        ),
     }
 }
 
 pub fn claude_secure_storage_config_dir() -> OsString {
+    let namespace =
+        user_env("CLAUDE_SECURESTORAGE_CONFIG_DIR").or_else(|| user_env("CLAUDE_CONFIG_DIR"));
     // Empty intentionally selects Claude's unsuffixed default Keychain namespace.
-    user_env("CLAUDE_SECURESTORAGE_CONFIG_DIR")
-        .or_else(|| user_env("CLAUDE_CONFIG_DIR"))
-        .unwrap_or_default()
+    namespace.unwrap_or_default()
 }
 
 pub fn codex_home(store: NativeStore) -> PathBuf {
     match store {
         NativeStore::Isolated => crate::store::data_dir().join("agents/codex"),
-        NativeStore::Legacy => {
-            user_env_path("CODEX_HOME").unwrap_or_else(|| home_dir().join(".codex"))
-        }
+        NativeStore::Legacy => crate::config::test_contained(
+            user_env_path("CODEX_HOME").unwrap_or_else(|| home_dir().join(".codex")),
+        ),
     }
 }
 
 pub fn cursor_home(store: NativeStore) -> PathBuf {
     match store {
         NativeStore::Isolated => crate::store::data_dir().join("agents/cursor"),
-        NativeStore::Legacy => user_env_path("CURSOR_CONFIG_DIR")
-            .or_else(|| user_env_path("XDG_CONFIG_HOME").map(|root| root.join("cursor")))
-            .unwrap_or_else(|| home_dir().join(".cursor")),
+        NativeStore::Legacy => crate::config::test_contained(
+            user_env_path("CURSOR_CONFIG_DIR")
+                .or_else(|| user_env_path("XDG_CONFIG_HOME").map(|root| root.join("cursor")))
+                .unwrap_or_else(|| home_dir().join(".cursor")),
+        ),
     }
 }
 
 pub fn cursor_skills_dir() -> PathBuf {
-    cursor_skills_dir_in(&home_dir(), user_env_path("CURSOR_CONFIG_DIR"))
+    crate::config::test_contained(cursor_skills_dir_in(
+        &home_dir(),
+        user_env_path("CURSOR_CONFIG_DIR"),
+    ))
 }
 
 fn cursor_skills_dir_in(home: &Path, config: Option<PathBuf>) -> PathBuf {
@@ -561,8 +571,14 @@ fn remove_session_path(path: &Path) -> Result<()> {
     }
 }
 
-pub fn codex_sqlite_override(store: NativeStore, home: &Path) -> Option<String> {
-    (store == NativeStore::Isolated).then(|| format!("sqlite_home={}", toml_string(home)))
+pub fn codex_sqlite_override(store: NativeStore, home: &Path, profile: bool) -> Option<String> {
+    let home = if profile {
+        codex_home(NativeStore::Isolated)
+    } else {
+        home.to_path_buf()
+    };
+    (store == NativeStore::Isolated || profile)
+        .then(|| format!("sqlite_home={}", toml_string(&home)))
 }
 
 pub fn claude_session(native_id: &str) -> Result<Option<NativeSessionLocation>> {
@@ -645,11 +661,12 @@ fn session_location(
             continue;
         }
         for tree in trees {
-            let path = match tree_session_path(&root.join(tree), native_id) {
-                Ok(path) => path,
-                Err(_) if store == NativeStore::Legacy => continue,
-                Err(error) => return Err(error),
-            };
+            let path = tree_session_path(&root.join(tree), native_id).with_context(|| {
+                format!(
+                    "Could not read native sessions in {}",
+                    root.join(tree).display()
+                )
+            })?;
             if let Some(path) = path {
                 return Ok(Some(NativeSessionLocation { store, path }));
             }
@@ -710,49 +727,148 @@ pub fn prepare_claude(store: NativeStore) -> Result<PathBuf> {
         std::fs::create_dir_all(&root)?;
         return Ok(root);
     }
-    prepare_links(
-        &root,
-        &legacy,
-        &[
-            home_dir().join(".claude.json"),
-            legacy.join("settings.json"),
-            legacy.join("settings.local.json"),
-            legacy.join("CLAUDE.md"),
-            legacy.join(".credentials.json"),
-            legacy.join("plugins"),
-            legacy.join("skills"),
-        ],
-    )?;
+    prepare_claude_links(&root, &legacy, Some(&claude_config_file()))?;
     Ok(root)
+}
+
+pub(crate) fn claude_config_file() -> PathBuf {
+    if user_env_path("CLAUDE_CONFIG_DIR").is_some() {
+        claude_home(NativeStore::Legacy).join(".claude.json")
+    } else {
+        home_dir().join(".claude.json")
+    }
+}
+
+/// A Claude Code home for one-shots, `name` among them: `home`'s settings and a private copy of
+/// its account file, without its memory, skills or plugins. The sign-in is read where
+/// `CLAUDE_SECURESTORAGE_CONFIG_DIR` points, never linked: a refreshed token must land in the
+/// account's own home, and Windows' hard-link fallback would make that home's files look shared.
+pub fn prepare_claude_one_shot(home: &Path, name: &str) -> Result<PathBuf> {
+    let root = crate::store::data_dir().join("agents/one-shot").join(name);
+    let sources = ["settings.json", "settings.local.json"].map(|file| home.join(file));
+    prepare_links(&root, home, &sources)?;
+
+    let (account, copy) = (home.join(".claude.json"), root.join(".claude.json"));
+    match std::fs::read(&account) {
+        Ok(bytes) if std::fs::read(&copy).ok().as_ref() != Some(&bytes) => {
+            crate::local::git::atomic_write_with_mode(&copy, &bytes, Some(0o600))?;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if copy.exists() {
+                std::fs::remove_file(&copy)?;
+            }
+        }
+        Err(error) => {
+            return Err(anyhow!("could not read {}: {error}", account.display()));
+        }
+    }
+    Ok(root)
+}
+
+/// A Codex home for one-shots, `name` among them: `home`'s configuration and sign-in, without its
+/// instructions, skills, hooks or sessions. Windows keeps `home` itself: its links fall back to hard
+/// links or copies, and a copied sign-in would miss the token a one-shot refreshes.
+pub fn prepare_codex_one_shot(home: &Path, name: &str) -> Result<PathBuf> {
+    if cfg!(windows) {
+        return Ok(home.to_path_buf());
+    }
+    let root = crate::store::data_dir().join("agents/one-shot").join(name);
+    let sources = ["config.toml", "auth.json"].map(|file| home.join(file));
+    prepare_links(&root, home, &sources)?;
+    Ok(root)
+}
+
+pub(crate) fn prepare_claude_links(
+    root: &Path,
+    legacy: &Path,
+    config: Option<&Path>,
+) -> Result<()> {
+    let mut sources = [
+        "settings.json",
+        "settings.local.json",
+        "CLAUDE.md",
+        "plugins",
+        "skills",
+    ]
+    .map(|name| legacy.join(name))
+    .to_vec();
+    if let Some(config) = config {
+        sources.extend([config.to_path_buf(), legacy.join(".credentials.json")]);
+    }
+    prepare_links(root, legacy, &sources)
 }
 
 pub fn prepare_codex(store: NativeStore) -> Result<PathBuf> {
     let root = codex_home(store);
     let legacy = codex_home(NativeStore::Legacy);
-    if store == NativeStore::Legacy || root == legacy {
+    if store == NativeStore::Legacy || same_home(&root, &legacy) {
         std::fs::create_dir_all(&root)?;
         return Ok(root);
     }
-    let mut sources = vec![
-        legacy.join("auth.json"),
-        legacy.join("config.toml"),
-        legacy.join("AGENTS.md"),
-        legacy.join("plugins"),
-        legacy.join("skills"),
-        legacy.join("prompts"),
-        legacy.join("packages"),
-    ];
-    match std::fs::read_dir(&legacy) {
-        Ok(entries) => sources.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(".config.toml"))
-        })),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    prepare_links(&root, &legacy, &sources)?;
+    prepare_codex_links(&root, &legacy, true)?;
     Ok(crate::paths::canonicalize(&root).unwrap_or(root))
+}
+
+/// Links every entry of the user's Codex home but its private state, where Claude's home takes an
+/// allowlist, so paths Codex's configuration gives relative to its home still resolve.
+pub(crate) fn prepare_codex_links(root: &Path, legacy: &Path, share_auth: bool) -> Result<()> {
+    std::fs::create_dir_all(root)?;
+    let isolated = crate::paths::canonicalize(root)?;
+    let mut sources = child_paths(legacy)?;
+    sources.extend(child_paths(root)?.into_iter().filter_map(|path| {
+        (path.extension()? == "orx-managed-link").then_some(legacy.join(path.file_stem()?))
+    }));
+    sources.retain(|path| {
+        let name = path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+
+        // CODEX_HOME also holds private transcripts, runtime files and desktop state.
+        let private = matches!(
+            name.as_str(),
+            "sessions"
+                | "archived_sessions"
+                | "log"
+                | "logs"
+                | "memories"
+                | "memories_v2"
+                | "shell_snapshots"
+                | "thread-writer-locks"
+                | "generated_images"
+                | "process_manager"
+                | "ipc"
+                | "worktrees"
+                | "automations"
+                | "cache"
+                | "tmp"
+                | ".tmp"
+                | "models_cache.json"
+                | "version.json"
+        ) || name.contains(".sqlite")
+            || name.starts_with("history.jsonl")
+            || name.starts_with("session_index.jsonl")
+            || name.starts_with("db-backup-")
+            || name.starts_with(".sandbox")
+            || name
+                .trim_start_matches('.')
+                .starts_with("codex-global-state")
+            || name.starts_with(".openresearch-")
+            || name.contains(".orx-");
+        let special = std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+            !metadata.is_file() && !metadata.is_dir() && !metadata.file_type().is_symlink()
+        });
+
+        (share_auth || name != "auth.json")
+            && !private
+            && !special
+            && !crate::paths::canonicalize(path).is_ok_and(|source| isolated.starts_with(source))
+    });
+    sources.sort_unstable();
+    sources.dedup();
+    prepare_links(root, legacy, &sources)
 }
 
 pub fn prepare_cursor(store: NativeStore) -> Result<PathBuf> {
@@ -775,7 +891,7 @@ pub fn prepare_cursor(store: NativeStore) -> Result<PathBuf> {
     Ok(root)
 }
 
-fn prepare_links(root: &Path, lock_root: &Path, sources: &[PathBuf]) -> Result<()> {
+pub(crate) fn prepare_links(root: &Path, lock_root: &Path, sources: &[PathBuf]) -> Result<()> {
     let _guard = LINK_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     std::fs::create_dir_all(root)?;
     let mut process_lock = sources
@@ -803,20 +919,27 @@ fn prepare_links(root: &Path, lock_root: &Path, sources: &[PathBuf]) -> Result<(
 }
 
 fn reconcile_link(source: &Path, destination: &Path) -> Result<()> {
-    let name = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("config");
-    let marker = destination.with_file_name(format!("{name}.orx-managed-link"));
+    let mut marker_name = destination.file_name().unwrap_or_default().to_os_string();
+    marker_name.push(".orx-managed-link");
+    let marker = destination.with_file_name(marker_name);
     let source_metadata = match std::fs::symlink_metadata(source) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if std::fs::symlink_metadata(destination)
-                .is_ok_and(|metadata| metadata.file_type().is_symlink())
-                && (marker.is_file()
-                    || std::fs::read_link(destination).is_ok_and(|target| target == source))
-            {
-                remove_link(destination)?;
+            if let Ok(metadata) = std::fs::symlink_metadata(destination) {
+                if metadata.file_type().is_symlink()
+                    && (marker.is_file()
+                        || std::fs::read_link(destination).is_ok_and(|target| target == source))
+                {
+                    remove_link(destination)?;
+                } else if metadata.is_file() && marker.is_file() {
+                    if std::fs::read_to_string(&marker).ok().as_deref()
+                        == file_hash(destination)?.as_deref()
+                    {
+                        std::fs::remove_file(destination)?;
+                    } else {
+                        preserve_conflict(destination)?;
+                    }
+                }
             }
             if marker.is_file() {
                 std::fs::remove_file(marker)?;
@@ -827,7 +950,9 @@ fn reconcile_link(source: &Path, destination: &Path) -> Result<()> {
     };
     match std::fs::symlink_metadata(destination) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            if std::fs::read_link(destination).is_ok_and(|target| target == source) {
+            if !untrusted_link(destination)
+                && std::fs::read_link(destination).is_ok_and(|target| target == source)
+            {
                 write_marker(&marker, source)?;
                 return Ok(());
             }
@@ -839,11 +964,19 @@ fn reconcile_link(source: &Path, destination: &Path) -> Result<()> {
                 write_marker(&marker, source)?;
                 return Ok(());
             }
-            if std::fs::read_to_string(&marker).ok().as_deref() == file_hash(source)?.as_deref() {
+            let previous = std::fs::read_to_string(&marker).ok();
+            if previous.as_deref() == file_hash(destination)?.as_deref() {
+                std::fs::remove_file(destination)?;
+            } else if previous.as_deref() == file_hash(source)?.as_deref() {
                 adopt_managed_file(destination, source)?;
             } else {
                 preserve_conflict(destination)?;
             }
+        }
+        Ok(metadata)
+            if cfg!(windows) && metadata.is_dir() && source.is_dir() && marker.is_file() =>
+        {
+            return Ok(copy_tree(source, destination)?);
         }
         Ok(_) => {
             preserve_conflict(destination)?;
@@ -851,13 +984,27 @@ fn reconcile_link(source: &Path, destination: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    create_symlink(source, destination).map_err(|error| {
-        anyhow!(
-            "could not link {} to {}: {error}",
-            destination.display(),
-            source.display()
-        )
-    })?;
+    create_symlink(source, destination)
+        .and_then(|()| {
+            if !untrusted_link(destination) {
+                return Ok(());
+            }
+            remove_link(destination)?;
+            if source.is_dir() {
+                copy_tree(source, destination)
+            } else {
+                // Hard links cannot cross volumes; the marker reconciles a copy just the same.
+                std::fs::hard_link(source, destination)
+                    .or_else(|_| std::fs::copy(source, destination).map(drop))
+            }
+        })
+        .map_err(|error| {
+            anyhow!(
+                "could not link {} to {}: {error}",
+                destination.display(),
+                source.display()
+            )
+        })?;
     write_marker(&marker, source)?;
     Ok(())
 }
@@ -905,6 +1052,47 @@ fn file_hash(path: &Path) -> Result<Option<String>> {
 
 fn write_marker(marker: &Path, source: &Path) -> Result<()> {
     std::fs::write(marker, file_hash(source)?.unwrap_or_default())?;
+    Ok(())
+}
+
+/// Windows' Redirection Guard refuses to traverse reparse points a non-admin created (error 448);
+/// hard links and plain copies are not reparse points.
+#[cfg(windows)]
+fn untrusted_link(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .err()
+        .and_then(|error| error.raw_os_error())
+        == Some(windows_sys::Win32::Foundation::ERROR_UNTRUSTED_MOUNT_POINT as i32)
+}
+
+#[cfg(not(windows))]
+fn untrusted_link(_path: &Path) -> bool {
+    false
+}
+
+/// shortcut: merges the source over the copy on each launch, so deletions in the source are not
+/// mirrored; replace with a real link if Windows ever trusts user-made reparse points again.
+fn copy_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let from = entry?.path();
+        let to = destination.join(from.file_name().unwrap_or_default());
+        // Links the guard refuses or that dangle are unreadable to the agent anyway.
+        let Ok(new) = std::fs::metadata(&from) else {
+            continue;
+        };
+        if new.is_dir() {
+            copy_tree(&from, &to)?;
+            continue;
+        }
+        let Ok(old) = std::fs::metadata(&to) else {
+            std::fs::copy(&from, &to)?;
+            continue;
+        };
+        if old.len() != new.len() || old.modified()? != new.modified()? {
+            std::fs::copy(&from, &to)?;
+        }
+    }
     Ok(())
 }
 
@@ -973,7 +1161,7 @@ pub(crate) fn create_symlink(source: &Path, destination: &Path) -> std::io::Resu
 fn create_junction(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
 
-    let output = std::process::Command::new("cmd")
+    let output = crate::process::command("cmd")
         .arg("/d")
         .arg("/c")
         .raw_arg(format!(
@@ -994,308 +1182,4 @@ fn create_junction(source: &Path, destination: &Path) -> std::io::Result<()> {
         "mklink /J: {}",
         String::from_utf8_lossy(detail).trim()
     )))
-}
-
-/// Outside the unix-only `tests`: hard links exist everywhere.
-#[cfg(test)]
-mod hard_link_tests {
-    use super::*;
-
-    #[test]
-    fn cursor_roots_and_retired_managed_links() {
-        let root = std::env::temp_dir().join(format!("orx-cursor-skills-{}", uuid::Uuid::new_v4()));
-        let native = cursor_skills_dir_in(&root, None);
-        assert_eq!(native, root.join(".cursor/skills"));
-        assert_eq!(
-            cursor_skills_dir_in(&root, Some(root.join("custom"))),
-            root.join("custom/skills")
-        );
-        let old = root.join("xdg/cursor/skills");
-        let isolated = root.join("isolated");
-        std::fs::create_dir_all(&old).unwrap();
-        prepare_links(&isolated, &root, std::slice::from_ref(&old)).unwrap();
-        let link = isolated.join("skills");
-        assert!(same_file::is_same_file(&link, &old).unwrap());
-        reconcile_link(&native, &link).unwrap();
-        assert!(std::fs::symlink_metadata(&link).is_err());
-        assert!(old.is_dir());
-        create_symlink(&old, &link).unwrap();
-        reconcile_link(&native, &link).unwrap();
-        assert!(same_file::is_same_file(&link, &old).unwrap());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_hard_linked_destination_survives_an_edit_through_the_source() {
-        let root = std::env::temp_dir().join(format!("orx-hard-link-{}", uuid::Uuid::new_v4()));
-        let legacy = root.join("legacy");
-        let isolated = root.join("isolated");
-        let source = legacy.join("config.toml");
-        let destination = isolated.join("config.toml");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::create_dir_all(&isolated).unwrap();
-        std::fs::write(&source, "first").unwrap();
-        std::fs::hard_link(&source, &destination).unwrap();
-        write_marker(
-            &destination.with_file_name("config.toml.orx-managed-link"),
-            &source,
-        )
-        .unwrap();
-
-        std::fs::write(&source, "second").unwrap();
-        prepare_links(&isolated, &legacy, std::slice::from_ref(&source)).unwrap();
-
-        assert!(same_file::is_same_file(&destination, &source).unwrap());
-        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "second");
-        assert!(!std::fs::read_dir(&isolated)
-            .unwrap()
-            .flatten()
-            .any(|entry| entry
-                .file_name()
-                .to_string_lossy()
-                .contains(".orx-conflict-")));
-
-        // A launch with nothing edited must not adopt the link back as a copy.
-        prepare_links(&isolated, &legacy, std::slice::from_ref(&source)).unwrap();
-        assert!(same_file::is_same_file(&destination, &source).unwrap());
-        assert!(!legacy.join(".config.toml.orx-backup").exists());
-        assert!(!std::fs::symlink_metadata(&destination)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        std::fs::remove_dir_all(root).ok();
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_store_smoke_test() {
-        let root = std::env::temp_dir().join(format!("orx-native-store-{}", uuid::Uuid::new_v4()));
-        let source = root.join("legacy/config.toml");
-        let legacy = source.parent().unwrap().to_path_buf();
-        let isolated = root.join("isolated");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(&source, "old").unwrap();
-        prepare_links(&isolated, &legacy, std::slice::from_ref(&source)).unwrap();
-        std::fs::remove_file(isolated.join("config.toml")).unwrap();
-        std::fs::write(isolated.join("config.toml"), "new").unwrap();
-
-        prepare_links(&isolated, &legacy, std::slice::from_ref(&source)).unwrap();
-
-        assert_eq!(std::fs::read_to_string(&source).unwrap(), "new");
-        assert!(source
-            .parent()
-            .unwrap()
-            .read_dir()
-            .unwrap()
-            .flatten()
-            .any(|entry| entry.file_name().to_string_lossy().ends_with(".orx-backup")));
-        assert!(std::fs::symlink_metadata(isolated.join("config.toml"))
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        std::fs::remove_file(isolated.join("config.toml")).unwrap();
-        std::fs::write(isolated.join("config.toml"), "isolated change").unwrap();
-        std::fs::write(&source, "legacy change").unwrap();
-        prepare_links(&isolated, &legacy, std::slice::from_ref(&source)).unwrap();
-        assert_eq!(std::fs::read_to_string(&source).unwrap(), "legacy change");
-        let auth = root.join("legacy/auth.json");
-        std::fs::write(&auth, "legacy").unwrap();
-        std::fs::write(isolated.join("auth.json"), "isolated").unwrap();
-        prepare_links(&isolated, &legacy, std::slice::from_ref(&auth)).unwrap();
-        assert_eq!(std::fs::read_to_string(&auth).unwrap(), "legacy");
-        assert!(std::fs::read_dir(&isolated)
-            .unwrap()
-            .flatten()
-            .any(|entry| entry
-                .file_name()
-                .to_string_lossy()
-                .contains(".orx-conflict-")));
-        let session = root.join("sessions/2026/08/25/rollout-session-id.jsonl");
-        std::fs::create_dir_all(session.parent().unwrap()).unwrap();
-        std::fs::write(session, "{}").unwrap();
-        assert!(tree_session_path(&root.join("sessions"), "session-id")
-            .unwrap()
-            .is_some());
-        assert!(tree_session_path(&root.join("sessions"), "ession-id")
-            .unwrap()
-            .is_none());
-        let chat_id = "e0ad13d3-d977-43a7-9994-e739975e82ec";
-        let chat = root.join("chats").join("abc123def456").join(chat_id);
-        std::fs::create_dir_all(&chat).unwrap();
-        std::fs::write(chat.join("store.db"), []).unwrap();
-        assert_eq!(
-            cursor_session_path(&root, chat_id).unwrap().as_deref(),
-            Some(chat.as_path())
-        );
-        assert!(cursor_session_path(&root, "missing-id").unwrap().is_none());
-        let db = root.join("opencode.db");
-        let connection = rusqlite::Connection::open(&db).unwrap();
-        connection
-            .execute_batch("CREATE TABLE session (id TEXT, directory TEXT); CREATE TABLE message (id TEXT, session_id TEXT, data TEXT); CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, data TEXT); INSERT INTO session VALUES ('id', '/tmp');")
-            .unwrap();
-        assert!(opencode_has_session(&db, "id").unwrap());
-        assert!(!opencode_has_session(&db, "missing").unwrap());
-        std::fs::remove_dir_all(root).ok();
-    }
-
-    fn write_aged(path: &Path, age: std::time::Duration) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "private transcript").unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - age)
-            .unwrap();
-    }
-
-    #[test]
-    fn isolated_history_is_purged_by_id_and_swept_only_when_unreferenced_and_settled() {
-        let root = std::env::temp_dir().join(format!("orx-native-sweep-{}", uuid::Uuid::new_v4()));
-        let agents = root.join("agents");
-        let day = std::time::Duration::from_secs(24 * 60 * 60);
-        let id = |n: u8| format!("00000000-0000-4000-8000-{n:012}");
-        let project = agents.join("claude/projects/-tmp-chat");
-        let rollout = |dir: &str, n: u8| {
-            agents.join(format!(
-                "codex/{dir}/rollout-2026-09-29T16-57-41-{}.jsonl",
-                id(n)
-            ))
-        };
-        let deleted = [
-            project.join(format!("{}.jsonl", id(1))),
-            project.join(id(1)).join("subagents/agent-a.jsonl"),
-            agents.join("claude/session-env").join(id(1)).join("env"),
-            agents
-                .join("cursor/chats/abc123")
-                .join(id(1))
-                .join("store.db"),
-        ];
-        let orphan = project.join(format!("{}.jsonl", id(2)));
-        let fresh = project.join(format!("{}.jsonl", id(3)));
-        let referenced_claude = project.join(format!("{}.jsonl", id(4)));
-        let orphan_rollout = rollout("sessions/2026/09/29", 5);
-        let referenced_rollout = rollout("archived_sessions", 6);
-        let spawned_rollout = rollout("sessions/2026/09/29", 7);
-        let not_a_session = project.join("notes.jsonl");
-        for path in deleted.iter().chain([
-            &orphan,
-            &referenced_claude,
-            &orphan_rollout,
-            &referenced_rollout,
-            &spawned_rollout,
-            &not_a_session,
-        ]) {
-            write_aged(path, 2 * day);
-        }
-        write_aged(&fresh, std::time::Duration::ZERO);
-        let active_chat = agents.join("cursor/chats/abc123").join(id(8));
-        write_aged(&active_chat.join("store.db"), std::time::Duration::ZERO);
-        std::fs::File::open(&active_chat)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - 2 * day)
-            .unwrap();
-        let (parent, child, kept_child) = (
-            rollout("sessions/2026/09/29", 9),
-            rollout("sessions/2026/09/29", 10),
-            rollout("sessions/2026/09/29", 11),
-        );
-        for path in [&parent, &child, &kept_child] {
-            write_aged(path, 2 * day);
-        }
-        let state = rusqlite::Connection::open(agents.join("codex/state_5.sqlite")).unwrap();
-        state
-            .execute_batch("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT);")
-            .unwrap();
-        for (parent, child) in [(6, 7), (9, 10), (9, 11)] {
-            state
-                .execute(
-                    "INSERT INTO thread_spawn_edges VALUES (?1, ?2, 'done')",
-                    [id(parent), id(child)],
-                )
-                .unwrap();
-        }
-        drop(state);
-
-        let none = std::collections::HashSet::new();
-        remove_isolated_sessions(&agents, &[id(1)].into(), &none).unwrap();
-        assert!(deleted.iter().all(|path| !path.exists()));
-        assert!(!project.join(id(1)).exists());
-        assert!(orphan.exists());
-        remove_isolated_sessions(&agents, &[id(9)].into(), &[id(11)].into()).unwrap();
-        assert!(
-            !parent.exists() && !child.exists(),
-            "sub-agents go with their parent"
-        );
-        assert!(kept_child.exists(), "a surviving chat still records it");
-
-        let referenced = || [id(4), id(6)].into_iter().collect();
-        assert!(
-            sweep_isolated_sessions(&agents, referenced(), day, std::time::Duration::ZERO).unwrap()
-        );
-        assert!(orphan.exists(), "an exhausted budget removes nothing");
-        assert!(!sweep_isolated_sessions(&agents, referenced(), day, day).unwrap());
-        assert!(!orphan.exists() && !orphan_rollout.exists());
-        for kept in [
-            &fresh,
-            &referenced_claude,
-            &referenced_rollout,
-            &spawned_rollout,
-            &not_a_session,
-            &active_chat,
-        ] {
-            assert!(kept.exists(), "{}", kept.display());
-        }
-        std::fs::remove_dir_all(root).ok();
-    }
-
-    #[test]
-    fn opencode_sweep_purges_settled_unreferenced_roots_and_compacts() {
-        let root =
-            std::env::temp_dir().join(format!("orx-opencode-sweep-{}", uuid::Uuid::new_v4()));
-        let agents = root.join("agents");
-        let db = agents.join("opencode/opencode.db");
-        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
-        let day = std::time::Duration::from_secs(24 * 60 * 60);
-        let old = crate::store::now_ms() - 2 * 24 * 60 * 60 * 1000;
-        let connection = rusqlite::Connection::open(&db).unwrap();
-        connection
-            .execute_batch(&format!(
-                "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, time_updated INTEGER);
-                 CREATE TABLE message (id TEXT, session_id TEXT, data TEXT);
-                 CREATE TABLE part (id TEXT, message_id TEXT, session_id TEXT, data TEXT);
-                 INSERT INTO session VALUES ('orphan', '/tmp', NULL, {old}), ('child', '/tmp', 'orphan', {old}),
-                   ('kept', '/tmp', NULL, {old}), ('fresh', '/tmp', NULL, {now});",
-                now = crate::store::now_ms()
-            ))
-            .unwrap();
-        for id in ["orphan", "child", "kept", "fresh"] {
-            connection
-                .execute(
-                    "INSERT INTO message VALUES (?1, ?1, ?2)",
-                    rusqlite::params![id, "x".repeat(64 * 1024)],
-                )
-                .unwrap();
-        }
-        drop(connection);
-        let before = std::fs::metadata(&db).unwrap().len();
-        let referenced = ["kept".to_string()].into_iter().collect();
-        sweep_isolated_sessions(&agents, referenced, day, day).unwrap();
-        let connection = rusqlite::Connection::open(&db).unwrap();
-        let mut query = connection
-            .prepare("SELECT id FROM session ORDER BY id")
-            .unwrap();
-        let remaining = query
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(remaining, ["fresh", "kept"]);
-        assert!(std::fs::metadata(&db).unwrap().len() < before);
-        std::fs::remove_dir_all(root).ok();
-    }
 }

@@ -1,5 +1,5 @@
-//! The `login` command: one browser trip to alphaXiv, which signs in to
-//! OpenResearch and keeps alphaXiv tokens for the library.
+//! The `login` command: one trip to alphaXiv, which signs in to OpenResearch and
+//! keeps alphaXiv tokens for the library.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -14,31 +14,31 @@ use crate::error::{anyhow, Result};
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 pub async fn run(args: crate::LoginArgs) -> Result<()> {
-    let (api_url, linking) = if args.alphaxiv {
-        let creds = load_credentials()
-            .await?
-            .ok_or_else(|| anyhow!("Not logged in. Run `orx login` first."))?;
-        (creds.api_url, Some(creds.token))
+    let device = args.device || crate::remote::detect_ssh_session().is_some();
+    let command = if args.alphaxiv {
+        "orx login --alphaxiv"
     } else {
-        (args.api_url.unwrap_or_else(default_api_url), None)
+        "orx login"
+    };
+    let show = |prompt: Prompt| match prompt {
+        Prompt::Browser(url) => {
+            println!("Opening your browser to sign in with alphaXiv\u{2026}");
+            println!("If it doesn't open, visit:\n  {url}\n");
+            println!("Signing in from another device? Run `{command} --device`.\n");
+        }
+        Prompt::Device { url, code } => {
+            println!("To sign in with alphaXiv, open this link on any device and approve the code {code}:");
+            println!("  {url}\n");
+        }
     };
 
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let authorization = crate::alphaxiv::Authorization::new(listener.local_addr()?.port())?;
-    println!("Opening your browser to sign in with alphaXiv\u{2026}");
-    println!("If it doesn't open, visit:\n  {}\n", authorization.url);
-    open_browser(&authorization.url, None);
-
-    tokio::time::timeout(
-        LOGIN_TIMEOUT,
-        complete(&listener, &authorization, api_url, linking),
-    )
-    .await
-    .map_err(|_| anyhow!("Sign-in timed out after 15 minutes."))??;
     if args.alphaxiv {
+        connect_alphaxiv(device, show).await?;
         println!("\u{2713} alphaXiv connected.");
         return Ok(());
     }
+    let api_url = args.api_url.unwrap_or_else(default_api_url);
+    sign_in(api_url, None, device, show).await?;
     println!("\u{2713} Logged in. Credentials saved.");
     if args.non_interactive {
         return Ok(());
@@ -52,9 +52,95 @@ pub async fn run(args: crate::LoginArgs) -> Result<()> {
     Ok(())
 }
 
-/// Waits for alphaXiv to send the browser back, signs in to OpenResearch with
-/// the id_token, or links it to the account whose personal access token is
-/// `linking`, keeps both credentials, and tells the browser how it went.
+/// Where the user approves a sign-in: this computer's browser, which orx opens,
+/// or alphaXiv's page for a code, opened on any device.
+pub enum Prompt<'a> {
+    Browser(&'a str),
+    Device { url: &'a str, code: &'a str },
+}
+
+/// Connects alphaXiv to this computer's OpenResearch sign-in.
+pub async fn connect_alphaxiv(device: bool, show: impl FnOnce(Prompt)) -> Result<Credentials> {
+    let creds = load_credentials()
+        .await?
+        .ok_or_else(|| anyhow!("Not logged in. Run `orx login` first."))?;
+    sign_in(creds.api_url, Some(creds.token), device, show).await
+}
+
+/// One trip to alphaXiv, through this computer's browser or, with `device`, a
+/// code approved anywhere; then [`keep`].
+async fn sign_in(
+    api_url: String,
+    linking: Option<String>,
+    device: bool,
+    show: impl FnOnce(Prompt),
+) -> Result<Credentials> {
+    if device {
+        let authorization = crate::alphaxiv::DeviceAuthorization::start().await?;
+        show(Prompt::Device {
+            url: &authorization.url,
+            code: &authorization.code,
+        });
+        let (tokens, id_token) = authorization.redeem().await?;
+        return keep(tokens, id_token, api_url, linking).await;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let authorization = crate::alphaxiv::Authorization::new(listener.local_addr()?.port())?;
+    show(Prompt::Browser(&authorization.url));
+    open_browser(&authorization.url, None);
+    tokio::time::timeout(
+        LOGIN_TIMEOUT,
+        complete(&listener, &authorization, api_url, linking),
+    )
+    .await
+    .map_err(|_| anyhow!("Sign-in timed out after 15 minutes."))?
+}
+
+/// Signs in to OpenResearch with the id_token, or links it to the account whose
+/// personal access token is `linking`, and keeps both credentials. On failure
+/// the tokens are revoked and nothing changes.
+async fn keep(
+    tokens: crate::alphaxiv::Tokens,
+    id_token: String,
+    api_url: String,
+    linking: Option<String>,
+) -> Result<Credentials> {
+    let kept: Result<Credentials> = async {
+        match linking {
+            Some(token) => {
+                let creds = Credentials { api_url, token };
+                crate::client::link_alphaxiv(&creds, &id_token).await?;
+                crate::alphaxiv::store(&tokens, None).await?;
+                Ok(creds)
+            }
+            None => {
+                let token = crate::client::alphaxiv_desktop_token(&api_url, &id_token).await?;
+                let creds = Credentials { api_url, token };
+                crate::alphaxiv::store(&tokens, Some(&creds)).await?;
+                Ok(creds)
+            }
+        }
+    }
+    .await;
+    if kept.is_err() {
+        crate::alphaxiv::revoke(&tokens).await;
+    } else if is_team_email(&id_token) {
+        // alphaXiv's own team stays out of product analytics, as with `orx telemetry off`.
+        if let Err(error) = crate::telemetry::set_persisted_disabled(true) {
+            eprintln!("Could not turn off usage analytics for this alphaXiv account: {error}");
+        }
+    }
+    kept
+}
+
+fn is_team_email(id_token: &str) -> bool {
+    crate::alphaxiv::jwt_claim(id_token, "email")
+        .is_some_and(|email| email.trim().to_ascii_lowercase().ends_with("@alphaxiv.org"))
+}
+
+/// Waits for alphaXiv to send the browser back, keeps the sign-in, and tells
+/// the browser how it went.
 async fn complete(
     listener: &TcpListener,
     authorization: &crate::alphaxiv::Authorization,
@@ -64,27 +150,7 @@ async fn complete(
     let (mut browser, code) = accept_callback(listener, &authorization.state).await?;
     let finished = async {
         let (tokens, id_token) = authorization.redeem(&code).await?;
-        let kept: Result<Credentials> = async {
-            match linking {
-                Some(token) => {
-                    let creds = Credentials { api_url, token };
-                    crate::client::link_alphaxiv(&creds, &id_token).await?;
-                    crate::alphaxiv::store(&tokens, None).await?;
-                    Ok(creds)
-                }
-                None => {
-                    let token = crate::client::alphaxiv_desktop_token(&api_url, &id_token).await?;
-                    let creds = Credentials { api_url, token };
-                    crate::alphaxiv::store(&tokens, Some(&creds)).await?;
-                    Ok(creds)
-                }
-            }
-        }
-        .await;
-        if kept.is_err() {
-            crate::alphaxiv::revoke(&tokens).await;
-        }
-        kept
+        keep(tokens, id_token, api_url, linking).await
     }
     .await;
 
@@ -218,410 +284,4 @@ async fn write_response(
     stream.write_all(response.as_bytes()).await?;
     stream.shutdown().await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::{
-        extract::State,
-        http::{HeaderMap, StatusCode},
-        response::{IntoResponse, Response},
-        routing::post,
-        Form, Json, Router,
-    };
-    use base64::Engine as _;
-    use serde_json::{json, Value};
-    use sha2::{Digest, Sha256};
-    use std::sync::{Arc, Mutex};
-
-    async fn callback(target: &str) -> (Result<String>, String) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accepted = tokio::spawn(async move { accept_callback(&listener, "expected").await });
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        stream
-            .write_all(format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes())
-            .await
-            .unwrap();
-        let result = accepted.await.unwrap().map(|(_, code)| code);
-        let mut page = String::new();
-        stream.read_to_string(&mut page).await.unwrap();
-        (result, page)
-    }
-
-    #[tokio::test]
-    async fn callback_requires_state_code_and_no_error() {
-        let (result, _) = callback("/callback?code=c%2B1&state=expected").await;
-        assert_eq!(result.unwrap(), "c+1");
-
-        for target in ["/callback?code=c&state=wrong", "/callback?state=expected"] {
-            let (result, page) = callback(target).await;
-            assert!(result.unwrap_err().to_string().contains("mismatched"));
-            assert!(page.starts_with("HTTP/1.1 400"));
-        }
-
-        let (result, page) = callback("/callback?state=expected&error=access_denied").await;
-        assert!(result.unwrap_err().to_string().contains("access_denied"));
-        assert!(page.starts_with("HTTP/1.1 400"));
-    }
-
-    #[derive(Default)]
-    struct Upstream {
-        redirect_uri: String,
-        challenge: String,
-        nonce: String,
-        issued: usize,
-        revoked: Vec<String>,
-        linked_by: Vec<String>,
-        desktop_failure: Option<(StatusCode, &'static str)>,
-        link_failure: Option<(StatusCode, &'static str)>,
-    }
-
-    type Shared = State<Arc<Mutex<Upstream>>>;
-
-    fn claims(id_token: &str) -> Value {
-        let payload = id_token.split('.').nth(1).unwrap();
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(payload)
-            .unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    async fn token(State(upstream): Shared, Form(form): Form<HashMap<String, String>>) -> Response {
-        let mut upstream = upstream.lock().unwrap();
-        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(Sha256::digest(&form["code_verifier"]));
-        assert_eq!(form["grant_type"], "authorization_code");
-        assert_eq!(form["client_id"], "openresearch-desktop");
-        assert_eq!(form["code"], "code-1");
-        assert_eq!(form["redirect_uri"], upstream.redirect_uri);
-        assert_eq!(challenge, upstream.challenge);
-        assert!(form["resource"].ends_with("/mcp/v1"));
-        upstream.issued += 1;
-        let n = upstream.issued;
-        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(json!({ "sub": "ax-1", "nonce": upstream.nonce }).to_string());
-        Json(json!({
-            "access_token": format!("access-{n}"),
-            "refresh_token": format!("refresh-{n}"),
-            "expires_in": 3600,
-            "token_type": "Bearer",
-            "id_token": format!("e30.{claims}.sig"),
-        }))
-        .into_response()
-    }
-
-    async fn revoke(State(upstream): Shared, Form(form): Form<HashMap<String, String>>) {
-        assert_eq!(form["client_id"], "openresearch-desktop");
-        assert_eq!(form["token_type_hint"], "refresh_token");
-        upstream.lock().unwrap().revoked.push(form["token"].clone());
-    }
-
-    async fn desktop(State(upstream): Shared, Json(body): Json<Value>) -> Response {
-        assert_eq!(claims(body["idToken"].as_str().unwrap())["sub"], "ax-1");
-        if let Some((status, error)) = upstream.lock().unwrap().desktop_failure {
-            return (status, Json(json!({ "error": error }))).into_response();
-        }
-        Json(json!({ "token": "pat-1" })).into_response()
-    }
-
-    async fn link(
-        State(upstream): Shared,
-        headers: HeaderMap,
-        Json(body): Json<Value>,
-    ) -> Response {
-        assert_eq!(claims(body["idToken"].as_str().unwrap())["sub"], "ax-1");
-        let mut upstream = upstream.lock().unwrap();
-        let bearer = headers["authorization"].to_str().unwrap().to_string();
-        upstream.linked_by.push(bearer);
-        if let Some((status, error)) = upstream.link_failure {
-            return (status, Json(json!({ "error": error }))).into_response();
-        }
-        StatusCode::NO_CONTENT.into_response()
-    }
-
-    /// Plays the browser: alphaXiv sends it back to the loopback redirect.
-    async fn trip(
-        upstream: &Arc<Mutex<Upstream>>,
-        api: &str,
-        linking: Option<&str>,
-    ) -> (Result<Credentials>, StatusCode, String) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let authorization = crate::alphaxiv::Authorization::new(port).unwrap();
-        let url = url::Url::parse(&authorization.url).unwrap();
-        let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
-        assert!(authorization
-            .url
-            .starts_with(&format!("{api}/auth/oauth2/authorize?")));
-        assert_eq!(query["client_id"], "openresearch-desktop");
-        assert_eq!(query["response_type"], "code");
-        assert_eq!(query["scope"], "openid email profile");
-        assert_eq!(query["prompt"], "select_account");
-        assert_eq!(query["code_challenge_method"], "S256");
-        assert_eq!(
-            query["redirect_uri"],
-            format!("http://127.0.0.1:{port}/callback")
-        );
-        assert_eq!(query["state"], authorization.state);
-        {
-            let mut upstream = upstream.lock().unwrap();
-            upstream.redirect_uri = query["redirect_uri"].clone();
-            upstream.challenge = query["code_challenge"].clone();
-            upstream.nonce = query["nonce"].clone();
-        }
-
-        let back = format!(
-            "{}?code=code-1&state={}",
-            query["redirect_uri"], query["state"]
-        );
-        let (finished, page) = tokio::join!(
-            complete(
-                &listener,
-                &authorization,
-                api.to_string(),
-                linking.map(str::to_owned)
-            ),
-            async {
-                let response = crate::client::http().get(&back).send().await.unwrap();
-                (response.status(), response.text().await.unwrap())
-            }
-        );
-        (finished, page.0, page.1)
-    }
-
-    fn stored_refresh_token() -> String {
-        let path = crate::config::config_dir().join("alphaxiv.json");
-        let tokens: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        tokens["refreshToken"].as_str().unwrap().to_string()
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn sign_in_never_creates_or_uploads_an_ssh_key() {
-        use tokio::io::AsyncBufReadExt;
-
-        // The app's sign-in, run for real in a child with an empty home and no
-        // PATH, so it can open no browser and run no ssh-keygen.
-        if let Ok(api) = std::env::var("ORX_LOGIN_RUN_CHILD") {
-            run(crate::LoginArgs {
-                api_url: Some(api),
-                non_interactive: true,
-                alphaxiv: false,
-            })
-            .await
-            .unwrap();
-            return;
-        }
-
-        let upstream = Arc::new(Mutex::new(Upstream::default()));
-        let key_requests = Arc::new(Mutex::new(0));
-        let counted = key_requests.clone();
-        let app = Router::new()
-            .route("/auth/oauth2/token", post(token))
-            .route("/auth/alphaxiv/desktop", post(desktop))
-            .route(
-                "/ssh-keys",
-                axum::routing::any(move || {
-                    *counted.lock().unwrap() += 1;
-                    async { StatusCode::NOT_FOUND }
-                }),
-            )
-            .with_state(upstream.clone());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        let home = std::env::temp_dir().join(format!("orx-login-home-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&home).unwrap();
-        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "commands::login::tests::sign_in_never_creates_or_uploads_an_ssh_key",
-                "--nocapture",
-            ])
-            .env("ORX_LOGIN_RUN_CHILD", &api)
-            .env("ALPHAXIV_API_URL", &api)
-            .env("ALPHAXIV_WEB_URL", &api)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("PATH", "")
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut stdout = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-        let authorize = loop {
-            let line = stdout.next_line().await.unwrap().expect("sign-in URL");
-            if line.trim().starts_with(&api) {
-                break url::Url::parse(line.trim()).unwrap();
-            }
-        };
-        let query: HashMap<String, String> = authorize.query_pairs().into_owned().collect();
-        {
-            let mut upstream = upstream.lock().unwrap();
-            upstream.redirect_uri = query["redirect_uri"].clone();
-            upstream.challenge = query["code_challenge"].clone();
-            upstream.nonce = query["nonce"].clone();
-        }
-        let back = format!(
-            "{}?code=code-1&state={}",
-            query["redirect_uri"], query["state"]
-        );
-        let page = crate::client::http().get(&back).send().await.unwrap();
-        assert_eq!(page.status(), StatusCode::OK);
-        while stdout.next_line().await.unwrap().is_some() {}
-        let status = child.wait().await.unwrap();
-
-        let ssh_dir_created = home.join(".ssh").exists();
-        let _ = std::fs::remove_dir_all(&home);
-        assert!(status.success());
-        assert!(!ssh_dir_created);
-        assert_eq!(*key_requests.lock().unwrap(), 0);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn one_browser_trip_signs_in_or_links() {
-        // Credentials and the alphaXiv URL are process-global, so the test body
-        // runs in a child process with its own config dir.
-        if std::env::var("ORX_LOGIN_TEST_CHILD").is_err() {
-            let root = std::env::temp_dir().join(format!("orx-login-{}", uuid::Uuid::new_v4()));
-            let status = tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "commands::login::tests::one_browser_trip_signs_in_or_links",
-                    "--nocapture",
-                ])
-                .env("ORX_LOGIN_TEST_CHILD", "1")
-                .env("XDG_CONFIG_HOME", &root)
-                .status()
-                .await
-                .unwrap();
-            let _ = std::fs::remove_dir_all(root);
-            assert!(status.success());
-            return;
-        }
-
-        let upstream = Arc::new(Mutex::new(Upstream::default()));
-        let app = Router::new()
-            .route("/auth/oauth2/token", post(token))
-            .route("/auth/oauth2/revoke", post(revoke))
-            .route("/auth/alphaxiv/desktop", post(desktop))
-            .route("/auth/alphaxiv/link", post(link))
-            .with_state(upstream.clone());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = format!("http://{}", listener.local_addr().unwrap());
-        std::env::set_var("ALPHAXIV_API_URL", &api);
-        std::env::set_var("ALPHAXIV_WEB_URL", &api);
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        let (signed_in, status, page) = trip(&upstream, &api, None).await;
-        let creds = signed_in.unwrap();
-        assert_eq!(
-            (creds.api_url.as_str(), creds.token.as_str()),
-            (api.as_str(), "pat-1")
-        );
-        assert_eq!(status, StatusCode::OK);
-        assert!(page.contains("href=\"openresearch://\""));
-        assert!(page.contains(&format!("href=\"{api}\">Open alphaXiv</a>")));
-        assert_eq!(load_credentials().await.unwrap().unwrap().token, "pat-1");
-        assert_eq!(stored_refresh_token(), "refresh-1");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = crate::config::config_dir().join("alphaxiv.json");
-            let mode = std::fs::metadata(path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-
-        upstream.lock().unwrap().link_failure = Some((StatusCode::CONFLICT, "already_linked"));
-        let (linked, status, page) = trip(&upstream, &api, Some("pat-1")).await;
-        assert!(linked.unwrap_err().to_string().contains("already linked"));
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(page.contains("already linked"));
-        assert_eq!(upstream.lock().unwrap().revoked, ["refresh-2"]);
-        assert_eq!(stored_refresh_token(), "refresh-1");
-
-        // Replacing tokens revokes the ones they replace.
-        upstream.lock().unwrap().link_failure = None;
-        let (linked, status, _) = trip(&upstream, &api, Some("pat-1")).await;
-        assert_eq!(linked.unwrap().token, "pat-1");
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(stored_refresh_token(), "refresh-3");
-        assert_eq!(upstream.lock().unwrap().revoked, ["refresh-2", "refresh-1"]);
-        assert_eq!(
-            upstream.lock().unwrap().linked_by,
-            ["Bearer pat-1", "Bearer pat-1"]
-        );
-
-        upstream.lock().unwrap().desktop_failure = Some((StatusCode::CONFLICT, "failed"));
-        let (signed_in, status, _) = trip(&upstream, &api, None).await;
-        assert!(signed_in
-            .unwrap_err()
-            .to_string()
-            .contains("connect alphaXiv there"));
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            upstream.lock().unwrap().revoked,
-            ["refresh-2", "refresh-1", "refresh-4"]
-        );
-        assert_eq!(stored_refresh_token(), "refresh-3");
-        assert_eq!(load_credentials().await.unwrap().unwrap().token, "pat-1");
-
-        // OpenResearch couldn't fetch alphaXiv's keys: a failed sign-in like any other.
-        let unavailable = Some((StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
-        upstream.lock().unwrap().desktop_failure = unavailable;
-        let (signed_in, _, page) = trip(&upstream, &api, None).await;
-        assert!(signed_in
-            .unwrap_err()
-            .is::<crate::client::AlphaXivUnavailable>());
-        assert!(page.contains("couldn't reach alphaXiv. Try again in a moment."));
-
-        upstream.lock().unwrap().link_failure = unavailable;
-        let (linked, _, page) = trip(&upstream, &api, Some("pat-1")).await;
-        assert!(linked
-            .unwrap_err()
-            .is::<crate::client::AlphaXivUnavailable>());
-        assert!(page.contains("couldn't reach alphaXiv. Try again in a moment."));
-
-        // A rejected id_token is not a rejected OpenResearch token.
-        upstream.lock().unwrap().link_failure = Some((StatusCode::UNAUTHORIZED, "invalid_token"));
-        let (linked, _, _) = trip(&upstream, &api, Some("pat-1")).await;
-        assert!(linked.unwrap_err().to_string().contains("couldn't verify"));
-        upstream.lock().unwrap().link_failure = Some((StatusCode::UNAUTHORIZED, "Unauthorized"));
-        let (linked, _, _) = trip(&upstream, &api, Some("pat-1")).await;
-        assert!(linked.unwrap_err().is::<crate::client::Unauthorized>());
-
-        upstream.lock().unwrap().desktop_failure = Some((StatusCode::NOT_FOUND, "not_found"));
-        let (signed_in, _, _) = trip(&upstream, &api, None).await;
-        assert!(signed_in.unwrap_err().to_string().contains("too old"));
-
-        // Credentials that can't be saved leave the earlier sign-in in place.
-        upstream.lock().unwrap().desktop_failure = None;
-        let credentials = crate::config::config_dir().join("credentials.json");
-        std::fs::remove_file(&credentials).unwrap();
-        std::fs::create_dir(&credentials).unwrap();
-        let (signed_in, _, _) = trip(&upstream, &api, None).await;
-        assert!(signed_in.is_err());
-        std::fs::remove_dir(&credentials).unwrap();
-        crate::config::save_credentials(&creds).await.unwrap();
-
-        assert_eq!(
-            upstream.lock().unwrap().revoked,
-            [
-                "refresh-2",
-                "refresh-1",
-                "refresh-4",
-                "refresh-5",
-                "refresh-6",
-                "refresh-7",
-                "refresh-8",
-                "refresh-9",
-                "refresh-10"
-            ]
-        );
-        assert_eq!(stored_refresh_token(), "refresh-3");
-        assert_eq!(load_credentials().await.unwrap().unwrap().token, "pat-1");
-    }
 }

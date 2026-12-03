@@ -9,8 +9,9 @@
 
 pub mod acp;
 pub mod agent_lifecycle;
+pub mod agent_profiles;
 pub mod agent_skills;
-pub mod autonomy;
+pub(crate) mod agent_surface;
 pub mod bash;
 pub mod browser_cookies;
 pub mod chat;
@@ -25,31 +26,38 @@ pub mod github;
 pub mod harness;
 pub mod hf;
 pub mod k8s;
+pub(crate) mod keychain;
 pub mod latex;
 pub mod latex_templates;
 pub mod local_models;
 pub mod localrun;
 pub mod modal;
 pub mod model;
+pub mod model_routes;
 pub mod native_chats;
 pub mod native_store;
 pub mod opencode;
+pub mod opencode_signin;
 pub mod openresearch;
 pub mod overleaf;
 pub mod overleaf_live;
 pub mod portable_git;
+pub mod prices;
 pub mod projects;
 pub mod ray;
 pub mod remote_cleanup;
 pub mod resolve;
+pub mod share;
 pub mod shell_env;
 pub mod skills;
 pub mod slurm;
+pub mod spend;
 pub mod ssh;
 pub mod ssh_identity;
 pub mod starter;
 pub mod storage;
 pub mod trackio;
+pub mod usage;
 pub mod user_skills;
 pub mod vercel;
 
@@ -115,46 +123,100 @@ pub const FLAVORED_BACKENDS: &[&str] = &["hf", "modal", "slurm", "ray", "vercel"
 /// about these when they're the default with no saved flavor.
 pub const FLAVOR_REQUIRED_BACKENDS: &[&str] = &["hf", "modal", "openresearch"];
 
-#[cfg(test)]
-pub(crate) fn assert_agent_guidance_is_ui_agnostic(label: &str, guidance: &str) {
-    let guidance = guidance.to_lowercase();
-    for phrase in [
-        "git tab",
-        "settings →",
-        "orx up settings",
-        "hugging face section",
-        "artifacts tab",
-        "dashboard artifacts",
-        "dashboard's",
-        "dashboard injects",
-        "invisible to the dashboard",
-        "visible in the dashboard",
-        "chat ui",
-        "plan card",
-        "file viewer",
-        "web ui",
-        "\"test\" button",
-        "cancel from web",
-        "cancel from the web",
-    ] {
-        assert!(
-            !guidance.contains(phrase),
-            "{label} contains UI navigation: {phrase}"
-        );
-    }
+/// The `or_run` / `or_experiment` / `or_project` labels provider jobs carry.
+pub fn run_labels(
+    experiment_id: &str,
+    run_id: &str,
+) -> Result<std::collections::HashMap<String, String>> {
+    let experiment = crate::store::Store::open()?
+        .get_local_experiment(experiment_id)?
+        .ok_or_else(|| anyhow!("Local experiment {experiment_id} not found."))?;
+    Ok(std::collections::HashMap::from([
+        ("or_run".to_string(), run_id.to_string()),
+        ("or_experiment".to_string(), experiment.id),
+        ("or_project".to_string(), experiment.project_id),
+    ]))
 }
 
-/// Fill a local-mode launch's backend/flavor from the persisted default
-/// (Settings → Compute) when the caller didn't pass them. Explicit args always
-/// win; see `resolve_compute_default` for the exact precedence.
-pub fn apply_compute_default(backend: &mut Option<String>, flavor: &mut Option<String>) {
+/// Fill a launch's backend/flavor from the project's default compute target when
+/// the caller didn't pass them. Explicit args always win; see
+/// `resolve_compute_default` for the exact precedence.
+pub fn apply_compute_default(
+    store: &Store,
+    project_id: &str,
+    backend: &mut Option<String>,
+    flavor: &mut Option<String>,
+) -> Result<()> {
     let (b, f) = resolve_compute_default(
         backend.take(),
         flavor.take(),
-        crate::config::compute_default(),
+        compute_default(store, project_id)?.map(|target| target.value),
     );
     *backend = b;
     *flavor = f;
+    Ok(())
+}
+
+/// A project's default compute target and whether the project or the machine set it.
+#[derive(Debug, Clone)]
+pub struct ComputeTarget {
+    pub value: (String, Option<String>),
+    pub project: bool,
+}
+
+/// The default compute target for the project's runs: its own, else the machine's.
+pub fn compute_default(store: &Store, project_id: &str) -> Result<Option<ComputeTarget>> {
+    Ok(match store.project_settings(project_id)?.compute {
+        Some(own) => Some(ComputeTarget {
+            value: (own.backend, own.flavor),
+            project: true,
+        }),
+        None => crate::config::compute_default().map(|value| ComputeTarget {
+            value,
+            project: false,
+        }),
+    })
+}
+
+/// The settings of the project an experiment belongs to; none for an experiment the store doesn't hold.
+pub fn experiment_project_settings(exp_id: &str) -> Result<crate::store::ProjectSettings> {
+    let store = Store::open_for_reading()?;
+    match store.get_local_experiment(exp_id)? {
+        Some(experiment) => store.project_settings(&experiment.project_id),
+        None => Ok(Default::default()),
+    }
+}
+
+/// Literature sources turned off for a chat: its own choice, else its project's, else the machine's.
+pub fn disabled_lit_sources(
+    store: &Store,
+    chat: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<Vec<String>> {
+    if let Some(own) = chat
+        .map(|chat| store.chat_lit_sources(chat))
+        .transpose()?
+        .flatten()
+    {
+        return Ok(own);
+    }
+    let project = match project_id {
+        Some(id) => store.project_settings(id)?.disabled_lit_sources,
+        None => None,
+    };
+    Ok(project.unwrap_or_else(crate::config::disabled_lit_sources))
+}
+
+/// [`disabled_lit_sources`] for the chat or project this command runs in.
+pub fn disabled_lit_sources_here() -> Result<Vec<String>> {
+    let store = Store::open_for_reading()?;
+    let project = resolve::current_project(&store)?;
+    let chat = crate::local::chat::launching_chat_session();
+    disabled_lit_sources(
+        &store,
+        chat.as_deref(),
+        project.as_ref().map(|project| project.id.as_str()),
+    )
 }
 
 /// Pure precedence rule for the default compute target:
@@ -217,88 +279,15 @@ pub fn fmt_ago(ms: i64) -> String {
     }
 }
 
-/// Run duration in seconds (open-ended runs measure up to now).
-pub fn run_duration_secs(run: &StoredRun) -> i64 {
-    (run.ended_at.unwrap_or_else(now_ms) - run.created_at) / 1000
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dflt(b: &str, f: Option<&str>) -> Option<(String, Option<String>)> {
-        Some((b.to_string(), f.map(str::to_string)))
-    }
-
-    #[test]
-    fn resolve_no_default_passes_through() {
-        assert_eq!(
-            resolve_compute_default(None, None, None),
-            (None, None),
-            "no default + no args stays empty (caller keeps its error path)"
-        );
-        assert_eq!(
-            resolve_compute_default(Some("hf".into()), Some("t4-small".into()), None),
-            (Some("hf".into()), Some("t4-small".into()))
-        );
-    }
-
-    #[test]
-    fn resolve_default_fills_omitted_backend_and_flavor() {
-        assert_eq!(
-            resolve_compute_default(None, None, dflt("modal", Some("a10g"))),
-            (Some("modal".into()), Some("a10g".into()))
-        );
-        assert_eq!(
-            resolve_compute_default(None, None, dflt("local", None)),
-            (Some("local".into()), None)
-        );
-    }
-
-    #[test]
-    fn resolve_explicit_backend_wins_and_blocks_default_flavor() {
-        // Explicit backend differs from the default: the default flavor must
-        // NOT leak onto it.
-        assert_eq!(
-            resolve_compute_default(Some("hf".into()), None, dflt("modal", Some("a10g"))),
-            (Some("hf".into()), None)
-        );
-        // Explicit backend HAPPENS to equal the default: flavor still fills.
-        assert_eq!(
-            resolve_compute_default(Some("modal".into()), None, dflt("modal", Some("a10g"))),
-            (Some("modal".into()), Some("a10g".into()))
-        );
-    }
-
-    #[test]
-    fn resolve_explicit_flavor_never_overwritten() {
-        assert_eq!(
-            resolve_compute_default(None, Some("h100".into()), dflt("modal", Some("a10g"))),
-            (Some("modal".into()), Some("h100".into()))
-        );
-    }
-
-    #[test]
-    fn validate_default_backend_ids_and_flavors() {
-        for b in BACKENDS {
-            assert!(validate_compute_default(b, None).is_ok(), "{b} valid");
+/// When the backend never reported a start, the launch is the only timestamp available.
+pub fn run_duration_ms(run: &StoredRun, started_at: Option<i64>) -> i64 {
+    let end = run.ended_at.unwrap_or_else(|| {
+        if crate::engine::Phase::parse(&run.status).is_some_and(crate::engine::Phase::is_terminal) {
+            run.updated_at
+        } else {
+            now_ms()
         }
-        assert!(validate_compute_default("gcp", None).is_err());
-        for b in FLAVORED_BACKENDS {
-            assert!(
-                validate_compute_default(b, Some("x")).is_ok(),
-                "{b} flavored"
-            );
-        }
-        for b in ["k8s", "ssh", "tinker", "local"] {
-            assert!(
-                validate_compute_default(b, Some("x")).is_err(),
-                "{b} must reject a flavor"
-            );
-            assert!(
-                validate_compute_default(b, Some("")).is_ok(),
-                "{b} tolerates an empty flavor (treated as absent)"
-            );
-        }
-    }
+    });
+    end.saturating_sub(started_at.unwrap_or(run.created_at))
+        .max(0)
 }

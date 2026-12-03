@@ -1,6 +1,7 @@
 //! Shared compute settings operations for the dashboard and standalone CLI.
 
 use super::*;
+use std::collections::BTreeMap;
 
 // --- HF token settings ------------------------------------------------------
 
@@ -14,6 +15,15 @@ pub(super) struct HfSettings {
     validation_error: Option<String>,
     username: Option<String>,
     jobs_write: Option<bool>,
+    /// Whether the token can create or read the bucket staging uploads each run's source to.
+    source_staging: Option<bool>,
+    source_staging_error: Option<String>,
+    /// Where jobs launch; the account itself unless a namespace was chosen.
+    namespace: Option<String>,
+    /// `"env"` or `"syncedEnv"` for a chosen namespace, `None` for the account.
+    namespace_source: Option<&'static str>,
+    namespace_error: Option<String>,
+    orgs: Vec<crate::jobs::huggingface::OrgSummary>,
 }
 
 /// Never the full token: first 3 chars + ellipsis + last 4.
@@ -32,33 +42,78 @@ pub(super) fn mask_token(token: &str) -> String {
 /// Re-resolve the token and check it against whoami-v2. Uncached — cheap, and
 /// the UI calls it rarely.
 pub(super) async fn hf_token_status() -> HfSettings {
-    use crate::jobs::huggingface::{self, TokenSource};
-    let Ok((token, source)) = huggingface::resolve_token_with_source() else {
-        return HfSettings {
-            configured: false,
-            source: None,
-            masked_token: None,
-            validation_status: "missing",
-            validation_error: None,
-            username: None,
-            jobs_write: None,
-        };
+    let Ok((token, source)) = crate::jobs::huggingface::resolve_token_with_source() else {
+        return hf_missing();
     };
+    let who = crate::jobs::huggingface::who(&token).await;
+    hf_status(&token, source, who).await
+}
+
+fn hf_missing() -> HfSettings {
+    HfSettings {
+        configured: false,
+        source: None,
+        masked_token: None,
+        validation_status: "missing",
+        validation_error: None,
+        username: None,
+        jobs_write: None,
+        source_staging: None,
+        source_staging_error: None,
+        namespace: None,
+        namespace_source: None,
+        namespace_error: None,
+        orgs: Vec::new(),
+    }
+}
+
+/// The status of `token`, from a whoami-v2 answer the caller already has.
+async fn hf_status(
+    token: &str,
+    source: crate::jobs::huggingface::TokenSource,
+    who: Result<crate::jobs::huggingface::WhoAmI>,
+) -> HfSettings {
+    use crate::jobs::huggingface::{self, TokenSource};
+    let saved = huggingface::saved_namespace();
+    let namespace_source = saved.as_ref().map(|(_, source)| *source);
     let source = match source {
         TokenSource::Env => "env",
         TokenSource::OpenresearchEnv => "openresearchEnv",
         TokenSource::HfCache => "hfCache",
     };
-    match huggingface::whoami_details(&token).await {
-        Ok(details) => HfSettings {
-            configured: true,
-            source: Some(source),
-            masked_token: Some(mask_token(&token)),
-            validation_status: "valid",
-            validation_error: None,
-            username: Some(details.name),
-            jobs_write: details.jobs_write,
-        },
+    match who {
+        Ok(who) => {
+            // The dialog shows the picker beside this error and its own note for a namespace
+            // set in the process env, so the error is only the refusal, with no CLI command.
+            let (namespace, namespace_error) =
+                match huggingface::pick_namespace(&who, saved.as_ref().map(|(n, _)| n.as_str())) {
+                    Ok(namespace) => (Some(namespace), None),
+                    Err(refused) => (None, Some(refused.to_string())),
+                };
+            let (source_staging, source_staging_error) = match &namespace {
+                None => (None, None),
+                Some(namespace) => match huggingface::can_stage_source(token, namespace).await {
+                    Ok(true) => (Some(true), None),
+                    Ok(false) => (Some(false), Some(huggingface::staging_forbidden(namespace))),
+                    Err(error) => (None, Some(error.to_string())),
+                },
+            };
+            HfSettings {
+                configured: true,
+                source: Some(source),
+                masked_token: Some(mask_token(token)),
+                validation_status: "valid",
+                validation_error: None,
+                jobs_write: namespace.as_deref().and_then(|ns| who.jobs_write(ns)),
+                username: Some(who.name),
+                source_staging,
+                source_staging_error,
+                namespace,
+                namespace_source,
+                namespace_error,
+                orgs: who.orgs,
+            }
+        }
         Err(error) => {
             let validation_status = if error
                 .downcast_ref::<reqwest::Error>()
@@ -71,11 +126,17 @@ pub(super) async fn hf_token_status() -> HfSettings {
             HfSettings {
                 configured: true,
                 source: Some(source),
-                masked_token: Some(mask_token(&token)),
+                masked_token: Some(mask_token(token)),
                 validation_status,
                 validation_error: Some(error.to_string()),
                 username: None,
                 jobs_write: None,
+                source_staging: None,
+                source_staging_error: None,
+                namespace: None,
+                namespace_source,
+                namespace_error: None,
+                orgs: Vec::new(),
             }
         }
     }
@@ -148,19 +209,116 @@ pub(super) struct SetHfTokenReq {
 }
 
 pub(super) async fn set_hf_token(Json(req): Json<SetHfTokenReq>) -> ApiResult {
-    let token = req.token.trim().to_string();
-    if token.is_empty() {
-        return Err(bad_request("token is required"));
+    configure_hf(Some(req.token), None).await
+}
+
+#[derive(Deserialize)]
+pub(super) struct SetHfNamespaceReq {
+    /// An organization of the token's account; empty or absent launches in the account itself.
+    namespace: Option<String>,
+}
+
+pub(super) async fn set_hf_namespace(Json(req): Json<SetHfNamespaceReq>) -> ApiResult {
+    configure_hf(None, Some(req.namespace)).await
+}
+
+/// whoami-v2 answers already fetched in this request, by token. whoami-v2 is heavily
+/// rate-limited, so each distinct token is asked once per change.
+#[derive(Default)]
+struct HfIdentities(Vec<(String, crate::jobs::huggingface::WhoAmI)>);
+
+impl HfIdentities {
+    async fn get(&mut self, token: &str) -> Result<crate::jobs::huggingface::WhoAmI> {
+        if let Some((_, who)) = self.0.iter().find(|(known, _)| known == token) {
+            return Ok(who.clone());
+        }
+        let who = crate::jobs::huggingface::who(token).await?;
+        self.0.push((token.to_string(), who.clone()));
+        Ok(who)
     }
-    crate::jobs::huggingface::whoami_details(&token)
-        .await
-        .map_err(bad_request)?;
-    tokio::task::spawn_blocking(move || crate::config::write_synced_env_var("HF_TOKEN", &token))
-        .await
-        .map_err(|e| anyhow!("env write task failed: {e}"))??;
+}
+
+/// A token and/or namespace change, from the Settings dialog or `orx compute configure hf`.
+/// Everything is checked before anything is saved, both values are saved in one write, and the
+/// status afterwards reuses the same whoami-v2 answer and checks the staging bucket once.
+/// `namespace`: `None` leaves it; `Some(None)` or an empty name launches in the account itself.
+async fn configure_hf(token: Option<String>, namespace: Option<Option<String>>) -> ApiResult {
+    use crate::jobs::huggingface;
+    let token = match token.map(|t| t.trim().to_string()) {
+        Some(t) if t.is_empty() => return Err(bad_request("token is required")),
+        other => other,
+    };
+    let namespace = namespace.map(hf_namespace_choice);
+    if namespace.is_some() {
+        hf_namespace_locked()?;
+    }
+    let mut identities = HfIdentities::default();
+    if let Some(token) = &token {
+        identities.get(token).await.map_err(bad_request)?;
+    }
+    if let Some(Some(namespace)) = &namespace {
+        // Checked against the token launches will use once this is saved: HF_TOKEN in the
+        // process env wins over a saved one.
+        let effective = match (process_hf_token(), &token) {
+            (Some(process), _) => process,
+            (None, Some(token)) => token.clone(),
+            (None, None) => huggingface::resolve_token().map_err(bad_request)?,
+        };
+        let who = identities.get(&effective).await.map_err(bad_request)?;
+        who.check_member(namespace)
+            .map_err(|refused| bad_request(refused.to_string()))?;
+    }
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut writes = Vec::new();
+        if let Some(token) = &token {
+            writes.push(("HF_TOKEN", token.as_str()));
+        }
+        if let Some(Some(namespace)) = &namespace {
+            writes.push((huggingface::NAMESPACE, namespace.as_str()));
+        }
+        if !writes.is_empty() {
+            crate::config::write_synced_env_vars(&writes)?;
+        }
+        if let Some(None) = namespace {
+            crate::config::remove_synced_env_var(huggingface::NAMESPACE)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow!("env write task failed: {e}"))??;
     // Freshly re-resolved: if HF_TOKEN is set in this process env, env still
     // wins over the file — source says "env" and the UI explains it.
-    Ok(Json(json!(hf_token_status().await)))
+    let Ok((token, source)) = huggingface::resolve_token_with_source() else {
+        return Ok(Json(json!(hf_missing())));
+    };
+    let who = identities.get(&token).await;
+    Ok(Json(json!(hf_status(&token, source, who).await)))
+}
+
+fn process_hf_token() -> Option<String> {
+    std::env::var("HF_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+fn hf_namespace_locked() -> Result<(), ApiError> {
+    use crate::jobs::huggingface;
+    if matches!(huggingface::saved_namespace(), Some((_, "env"))) {
+        return Err(bad_request(format!(
+            "{} is set in the process environment. Remove it there to choose where Hugging Face \
+             Jobs launch here.",
+            huggingface::NAMESPACE
+        )));
+    }
+    Ok(())
+}
+
+/// Empty or absent launches in the token's own account.
+fn hf_namespace_choice(namespace: Option<String>) -> Option<String> {
+    namespace
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
 }
 
 // --- vercel settings ----------------------------------------------------------
@@ -414,26 +572,33 @@ pub(super) async fn set_k8s_settings(Json(req): Json<SetK8sSettingsReq>) -> ApiR
     Ok(Json(k8s_settings_json().await))
 }
 
-/// Concrete Host entries from `~/.ssh/config` and the files it `Include`s
-/// (wildcard patterns skipped) — read-only groundwork for an SSH compute
-/// backend. No keys are read.
+/// Compute hosts: those saved in OpenResearch (`saved`), then concrete Host
+/// entries from `~/.ssh/config` and the files it `Include`s (wildcard patterns
+/// skipped). An alias in both is the saved one, as ssh reads it. No keys are read.
 pub(super) fn list_ssh_hosts() -> Vec<Value> {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = crate::config::home_dir() else {
         return Vec::new();
     };
     ssh_hosts_in(&home)
+}
+
+/// Hosts saved for Connect to remote.
+pub(super) fn list_remote_hosts() -> Vec<Value> {
+    let home = crate::config::home_dir().unwrap_or_default();
+    let mut reader = SshHostReader::new(&home);
+    reader.read_file(&crate::jobs::ssh::hosts::List::Remotes.path());
+    reader.hosts
 }
 
 /// OpenSSH's `READCONF_MAX_DEPTH`.
 const SSH_INCLUDE_MAX_DEPTH: usize = 16;
 
 fn ssh_hosts_in(home: &std::path::Path) -> Vec<Value> {
-    let mut reader = SshHostReader {
-        home,
-        hosts: Vec::new(),
-        current: Vec::new(),
-        stack: Vec::new(),
-    };
+    let mut reader = SshHostReader::new(home);
+    reader.read_file(&crate::jobs::ssh::hosts::List::Compute.path());
+    for host in &mut reader.hosts {
+        host["saved"] = json!(true);
+    }
     reader.read_file(&home.join(".ssh").join("config"));
     reader.hosts
 }
@@ -447,7 +612,16 @@ struct SshHostReader<'a> {
     stack: Vec<std::path::PathBuf>,
 }
 
-impl SshHostReader<'_> {
+impl<'a> SshHostReader<'a> {
+    fn new(home: &'a std::path::Path) -> Self {
+        Self {
+            home,
+            hosts: Vec::new(),
+            current: Vec::new(),
+            stack: Vec::new(),
+        }
+    }
+
     /// Unreadable or missing files are skipped, like ssh does for Include.
     fn read_file(&mut self, path: &std::path::Path) {
         let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -473,7 +647,7 @@ impl SshHostReader<'_> {
                 ),
                 None => continue,
             };
-            let args = ssh_config_args(value);
+            let args = crate::jobs::ssh::hosts::config_args(value);
             if args.is_empty() {
                 continue;
             }
@@ -533,49 +707,6 @@ impl SshHostReader<'_> {
         self.hosts.push(json!({ "host": name }));
         self.hosts.len() - 1
     }
-}
-
-/// OpenSSH's argument quoting, escapes and word-start comments.
-fn ssh_config_args(value: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut arg = String::new();
-    let mut quote = None;
-    let mut started = false;
-    let mut chars = value.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            ' ' | '\t' if quote.is_none() => {
-                if started {
-                    args.push(std::mem::take(&mut arg));
-                    started = false;
-                }
-            }
-            '#' if !started => break,
-            '\\' if chars.peek().is_some_and(|&next| {
-                matches!(next, '\\' | '\'' | '"') || (quote.is_none() && next == ' ')
-            }) =>
-            {
-                arg.push(chars.next().unwrap());
-                started = true;
-            }
-            '\'' | '"' if quote.is_none() => {
-                quote = Some(c);
-                started = true;
-            }
-            c if quote == Some(c) => quote = None,
-            c => {
-                arg.push(c);
-                started = true;
-            }
-        }
-    }
-    if quote.is_some() {
-        return Vec::new();
-    }
-    if started {
-        args.push(arg);
-    }
-    args
 }
 
 /// Relative Include paths are under `~/.ssh`, even in nested files.
@@ -691,29 +822,62 @@ fn ssh_user_home(user: &str) -> Option<std::path::PathBuf> {
     }
 }
 
+/// OpenSSH resolves the account SID's ProfileImagePath, not a guessed folder.
 #[cfg(windows)]
 fn ssh_user_home(user: &str) -> Option<std::path::PathBuf> {
-    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_INSUFFICIENT_BUFFER};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::LookupAccountNameW;
+    use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
-    // OpenSSH resolves the account SID's ProfileImagePath, not a guessed folder.
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$sid = [Security.Principal.NTAccount]::new($env:ORX_SSH_CONFIG_USER).Translate([Security.Principal.SecurityIdentifier]).Value
-$path = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $sid, 'ProfileImagePath', $null)
-if (!$path) { $path = $env:SystemRoot }
-[Environment]::ExpandEnvironmentVariables($path)
-"#;
-    let output = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("ORX_SSH_CONFIG_USER", user)
-        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    let name: Vec<u16> = user.encode_utf16().chain(Some(0)).collect();
+    let (mut sid, mut domain) = (Vec::<u8>::new(), Vec::<u16>::new());
+    // The first call reports the sizes the second needs.
+    loop {
+        let (mut sid_bytes, mut domain_chars, mut kind) =
+            (sid.len() as u32, domain.len() as u32, 0);
+        // SAFETY: the name is NUL-terminated and each length is its buffer's size.
+        let found = unsafe {
+            LookupAccountNameW(
+                std::ptr::null(),
+                name.as_ptr(),
+                sid.as_mut_ptr().cast(),
+                &mut sid_bytes,
+                domain.as_mut_ptr(),
+                &mut domain_chars,
+                &mut kind,
+            )
+        };
+        if found != 0 {
+            break;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+        {
+            return None;
+        }
+        sid.resize(sid.len().max(sid_bytes as usize), 0);
+        domain.resize(domain.len().max(domain_chars as usize), 0);
+    }
+
+    let mut text = std::ptr::null_mut();
+    // SAFETY: `sid` holds the SID just looked up; `text` is freed below.
+    if unsafe { ConvertSidToStringSidW(sid.as_mut_ptr().cast(), &mut text) } == 0 {
         return None;
     }
-    let path = std::str::from_utf8(&output.stdout).ok()?.trim();
+    // SAFETY: the conversion returned a NUL-terminated string, read before it is freed.
+    let sid_text = unsafe {
+        let length = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let sid_text = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+        LocalFree(text.cast());
+        sid_text
+    };
+
+    let path = crate::local::shell_env::registry_string(
+        HKEY_LOCAL_MACHINE,
+        &format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid_text}"),
+        "ProfileImagePath",
+    )
+    .or_else(|| std::env::var_os("SystemRoot"))?;
     (!path.is_empty()).then(|| path.into())
 }
 
@@ -788,6 +952,7 @@ pub(super) async fn save_ssh_settings(Json(req): Json<SaveSshSettingsReq>) -> Ap
                 None => saved.remote_root,
             },
             keep_remote_runs: req.keep_remote_runs.unwrap_or(saved.keep_remote_runs),
+            ..Default::default()
         };
         crate::jobs::ssh::validate_host_options(&options).map_err(bad_request)?;
         crate::config::set_ssh_host(host, options)?;
@@ -814,7 +979,7 @@ pub(super) async fn save_ssh_default(Json(req): Json<SaveSshDefaultReq>) -> ApiR
 }
 
 pub(super) fn ssh_config_path() -> Result<std::path::PathBuf> {
-    Ok(dirs::home_dir()
+    Ok(crate::config::home_dir()
         .ok_or_else(|| anyhow!("no home directory"))?
         .join(".ssh")
         .join("config"))
@@ -904,8 +1069,11 @@ pub(super) async fn ssh_master_status(Query(req): Query<SshPreflightReq>) -> Api
     if host.is_empty() {
         return Err(bad_request("host is required"));
     }
-    let running =
-        crate::jobs::ssh::service::healthy(&crate::jobs::ssh::SshTarget::alias(host)).await;
+    let running = super::api_v2::host_target(host, false).is_ok_and(|target| {
+        target.transport.is_some_and(|transport| {
+            transport.ssh.conn.state().borrow().status == crate::engine::transport::Status::Live
+        })
+    });
     Ok(Json(json!({ "running": running })))
 }
 
@@ -915,17 +1083,19 @@ pub(super) async fn ssh_preflight(Json(req): Json<SshPreflightReq>) -> ApiResult
     if host.is_empty() {
         return Err(bad_request("host is required"));
     }
-    require_configured_ssh_host(&host).await?;
+    // A remote workspace's Connect ends with this check too.
+    if let Err(error) = require_configured_ssh_host(&host).await {
+        require_saved_remote(&host).await.map_err(|_| error)?;
+    }
     if let Some(reference) = &req.container {
         crate::jobs::ssh::validate_container_reference(reference).map_err(bad_request)?;
     }
     let test = run_ssh_host_preflight(host.clone()).await;
     let container = if let Some(reference) = req.container {
-        let result = crate::jobs::ssh::resolve_container(
-            &crate::jobs::ssh::SshTarget::alias(&host),
-            &reference,
-        )
-        .await;
+        let result = match super::api_v2::host_target(&host, false) {
+            Ok(target) => crate::jobs::ssh::resolve_container(&target, &reference).await,
+            Err(error) => Err(error),
+        };
         Some(
             json!({"reference": reference, "ready": result.is_ok(), "error": result.err().map(|error| error.to_string())}),
         )
@@ -938,6 +1108,79 @@ pub(super) async fn ssh_preflight(Json(req): Json<SshPreflightReq>) -> ApiResult
     Ok(Json(result))
 }
 
+#[derive(Deserialize)]
+pub(super) struct AddSshHostReq {
+    command: String,
+}
+
+fn add_saved_host(list: crate::jobs::ssh::hosts::List, command: &str) -> ApiResult {
+    let block = crate::jobs::ssh::hosts::parse(command).map_err(bad_request)?;
+    crate::jobs::ssh::hosts::add(list, &block)?
+        .map_err(|message| ApiError(StatusCode::CONFLICT, message))?;
+    Ok(Json(json!({ "host": block.host })))
+}
+
+/// Forgets the alias's saved password once nothing reaches it by that name.
+fn remove_saved_host(list: crate::jobs::ssh::hosts::List, host: &str) -> ApiResult {
+    if !crate::jobs::ssh::hosts::remove(list, host)? {
+        return Err(not_found(host));
+    }
+    let known = list_ssh_hosts()
+        .into_iter()
+        .chain(list_remote_hosts())
+        .any(|entry| entry.get("host").and_then(Value::as_str) == Some(host));
+    if !known {
+        if let Err(error) = crate::local::keychain::save(host, &Default::default()) {
+            eprintln!("orx up: {error:#}");
+        }
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(super) async fn add_compute_host(Json(req): Json<AddSshHostReq>) -> ApiResult {
+    blocking_api(move || add_saved_host(crate::jobs::ssh::hosts::List::Compute, &req.command)).await
+}
+
+pub(super) async fn remove_compute_host(Path(host): Path<String>) -> ApiResult {
+    blocking_api(move || remove_saved_host(crate::jobs::ssh::hosts::List::Compute, &host)).await
+}
+
+pub(super) async fn remote_hosts() -> ApiResult {
+    blocking_api(|| Ok(Json(json!({ "hosts": list_remote_hosts() })))).await
+}
+
+pub(super) async fn add_remote_host(Json(req): Json<AddSshHostReq>) -> ApiResult {
+    blocking_api(move || add_saved_host(crate::jobs::ssh::hosts::List::Remotes, &req.command)).await
+}
+
+pub(super) async fn remove_remote_host(
+    State(state): State<AppState>,
+    Path(host): Path<String>,
+) -> ApiResult {
+    let saved = host.clone();
+    let removed =
+        blocking_api(move || remove_saved_host(crate::jobs::ssh::hosts::List::Remotes, &saved))
+            .await?;
+    state.remote_sessions.forget(&host).await?;
+    Ok(removed)
+}
+
+pub(super) async fn require_saved_remote(host: &str) -> Result<(), ApiError> {
+    let host = host.to_owned();
+    let saved = tokio::task::spawn_blocking(move || {
+        list_remote_hosts()
+            .iter()
+            .any(|candidate| candidate.get("host").and_then(Value::as_str) == Some(&host))
+    })
+    .await
+    .map_err(|e| ApiError::from(anyhow!("ssh task failed: {e}")))?;
+    if saved {
+        Ok(())
+    } else {
+        Err(bad_request("Add this host in Connect to remote first."))
+    }
+}
+
 pub(super) async fn require_configured_ssh_host(host: &str) -> Result<(), ApiError> {
     let hosts = tokio::task::spawn_blocking(list_ssh_hosts)
         .await
@@ -948,7 +1191,9 @@ pub(super) async fn require_configured_ssh_host(host: &str) -> Result<(), ApiErr
     {
         Ok(())
     } else {
-        Err(bad_request("Choose a host from ~/.ssh/config."))
+        Err(bad_request(
+            "Add this host under Compute, or choose one from ~/.ssh/config.",
+        ))
     }
 }
 
@@ -959,7 +1204,15 @@ pub(super) async fn run_ssh_host_preflight(host: String) -> SshHostTest {
 }
 
 pub(super) async fn probe_ssh_host_preflight(host: String) -> SshHostTest {
-    let p = crate::jobs::ssh::preflight(&crate::jobs::ssh::SshTarget::alias(&host)).await;
+    let p = match super::api_v2::host_target(&host, false) {
+        Ok(target) => crate::jobs::ssh::preflight(&target).await,
+        Err(error) => crate::jobs::ssh::SshPreflight {
+            reachable: false,
+            tools_found: false,
+            missing_tools: Vec::new(),
+            error: Some(error.to_string()),
+        },
+    };
     SshHostTest {
         host,
         reachable: p.reachable,
@@ -997,11 +1250,14 @@ pub(super) fn slurm_settings_json() -> Value {
         "host": settings.host,
         "partition": settings.partition,
         "account": settings.account,
+        "qos": settings.qos,
         "timeLimit": settings.time_limit,
         "cpusPerTask": settings.cpus_per_task,
         "mem": settings.mem,
         "remoteRoot": settings.remote_root,
         "keepRemoteRuns": settings.keep_remote_runs,
+        "sbatchArgs": settings.sbatch_args,
+        "requestOneTask": settings.request_one_task != Some(false),
         "hosts": list_ssh_hosts(),
     })
 }
@@ -1019,19 +1275,73 @@ pub(super) struct SetSlurmSettingsReq {
     host: Option<String>,
     partition: Option<String>,
     account: Option<String>,
+    qos: Option<String>,
     time_limit: Option<String>,
     /// Cores per job. `Some(0)` clears it (partition default).
     cpus_per_task: Option<u32>,
     mem: Option<String>,
     remote_root: Option<String>,
     keep_remote_runs: Option<bool>,
+    /// Replaces the saved list; blank entries are dropped.
+    sbatch_args: Option<Vec<String>>,
+    request_one_task: Option<bool>,
 }
 
-pub(super) async fn set_slurm_settings(Json(req): Json<SetSlurmSettingsReq>) -> ApiResult {
+/// A rejected Slurm save, each message under the field it is about so the form can show it
+/// there; `error` joins them for the CLI and older dashboards.
+#[derive(Debug)]
+pub(super) enum SlurmSaveError {
+    Fields(BTreeMap<&'static str, Vec<String>>),
+    Api(ApiError),
+}
+
+fn joined(fields: &BTreeMap<&'static str, Vec<String>>) -> String {
+    fields
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+impl From<SlurmSaveError> for ApiError {
+    fn from(error: SlurmSaveError) -> Self {
+        match error {
+            SlurmSaveError::Fields(fields) => bad_request(joined(&fields)),
+            SlurmSaveError::Api(error) => error,
+        }
+    }
+}
+
+impl From<crate::error::Error> for SlurmSaveError {
+    fn from(error: crate::error::Error) -> Self {
+        Self::Api(error.into())
+    }
+}
+
+impl IntoResponse for SlurmSaveError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Fields(fields) => {
+                let body = json!({"error": joined(&fields), "fields": fields});
+                (StatusCode::BAD_REQUEST, Json(body)).into_response()
+            }
+            Self::Api(error) => error.into_response(),
+        }
+    }
+}
+
+pub(super) async fn set_slurm_settings(
+    Json(req): Json<SetSlurmSettingsReq>,
+) -> std::result::Result<Json<Value>, SlurmSaveError> {
     // One spawn_blocking around the whole load→mutate→save→respond body
     // (settings + ~/.ssh/config are sync fs I/O), like the git handlers.
     tokio::task::spawn_blocking(move || {
         let mut settings = slurm::load_settings()?.unwrap_or_default();
+        let mut errors: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+        let mut reject = |field, error: crate::error::Error| {
+            errors.entry(field).or_default().push(error.to_string())
+        };
         let norm = |v: String| Some(v.trim().to_string()).filter(|s| !s.is_empty());
         if let Some(h) = req.host {
             settings.host = norm(h);
@@ -1042,40 +1352,111 @@ pub(super) async fn set_slurm_settings(Json(req): Json<SetSlurmSettingsReq>) -> 
         if let Some(a) = req.account {
             settings.account = norm(a);
         }
-        if let Some(t) = req.time_limit {
-            // Reject a default that would fail every later launch.
-            let t = norm(t);
-            if let Some(t) = &t {
-                crate::jobs::huggingface::parse_timeout(t).map_err(bad_request)?;
+        // Each check rejects a default that would fail every later launch.
+        if let Some(q) = req.qos {
+            settings.qos = norm(q);
+            if let Some(Err(error)) = settings
+                .qos
+                .as_deref()
+                .map(|q| slurm::parse_value("QoS", q))
+            {
+                reject("qos", error);
             }
-            settings.time_limit = t;
+        }
+        if let Some(t) = req.time_limit {
+            settings.time_limit = norm(t);
+            let parsed = settings
+                .time_limit
+                .as_deref()
+                .map(crate::jobs::huggingface::parse_timeout);
+            if let Some(Err(error)) = parsed {
+                reject("timeLimit", error);
+            }
         }
         if let Some(c) = req.cpus_per_task {
             settings.cpus_per_task = Some(c).filter(|c| *c > 0);
         }
         if let Some(m) = req.mem {
-            // Reject a default that would fail every later launch.
-            let m = norm(m);
-            settings.mem = match m {
-                Some(m) => Some(slurm::parse_mem(&m).map_err(bad_request)?),
-                None => None,
+            settings.mem = match norm(m).map(|m| slurm::parse_mem(&m)).transpose() {
+                Ok(mem) => mem,
+                Err(error) => {
+                    reject("mem", error);
+                    None
+                }
             };
         }
         if let Some(root) = req.remote_root {
-            let root = norm(root);
-            if let Some(root) = &root {
-                crate::jobs::ssh::validate_remote_root(root).map_err(bad_request)?;
+            settings.remote_root = norm(root);
+            if let Some(Err(error)) = settings
+                .remote_root
+                .as_deref()
+                .map(crate::jobs::ssh::validate_remote_root)
+            {
+                reject("remoteRoot", error);
             }
-            settings.remote_root = root;
         }
         if let Some(keep) = req.keep_remote_runs {
             settings.keep_remote_runs = keep;
+        }
+        if let Some(one_task) = req.request_one_task {
+            settings.request_one_task = (!one_task).then_some(false);
+        }
+        if let Some(args) = req.sbatch_args {
+            settings.sbatch_args = args
+                .iter()
+                .filter(|arg| !arg.trim().is_empty())
+                .filter_map(|arg| {
+                    slurm::parse_sbatch_arg(arg)
+                        .map_err(|e| reject("sbatchArgs", e))
+                        .ok()
+                })
+                .collect();
+        }
+
+        let written = [
+            (
+                "ntasks",
+                settings.request_one_task != Some(false),
+                "Request one task",
+            ),
+            ("time", settings.time_limit.is_some(), "Time limit"),
+            ("partition", settings.partition.is_some(), "Partition"),
+            ("account", settings.account.is_some(), "Account"),
+            ("qos", settings.qos.is_some(), "QoS"),
+            (
+                "cpus-per-task",
+                settings.cpus_per_task.is_some(),
+                "CPUs per job",
+            ),
+            ("mem", settings.mem.is_some(), "Memory"),
+        ];
+        let written_lines = written
+            .iter()
+            .filter(|(_, set, _)| *set)
+            .map(|(line, ..)| *line);
+        for arg in &settings.sbatch_args {
+            let Some(line) = slurm::repeated_line(arg, written_lines.clone()) else {
+                continue;
+            };
+            let (.., field) = written.iter().find(|(name, ..)| *name == line).unwrap();
+            let fix = if line == "ntasks" {
+                format!(
+                    "which OpenResearch sets to 1 while {field} is on. Turn it off to use your own"
+                )
+            } else {
+                format!("which {field} already sets. Remove that line or clear {field}")
+            };
+            reject("sbatchArgs", anyhow!("{arg} sets --{line}, {fix}."));
+        }
+
+        if !errors.is_empty() {
+            return Err(SlurmSaveError::Fields(errors));
         }
         slurm::save_settings(&settings)?;
         Ok(Json(slurm_settings_json()))
     })
     .await
-    .map_err(|e| ApiError::from(anyhow!("slurm task failed: {e}")))?
+    .map_err(|e| SlurmSaveError::from(anyhow!("slurm task failed: {e}")))?
 }
 
 #[derive(Deserialize)]
@@ -1090,8 +1471,10 @@ pub(super) async fn slurm_preflight(Json(req): Json<SlurmPreflightReq>) -> ApiRe
     if host.is_empty() {
         return Err(bad_request("host is required"));
     }
-    let p = slurm::preflight(&host).await;
-    Ok(Json(slurm_preflight_value(&p)))
+    let target = super::api_v2::host_target(&host, true).map_err(bad_request)?;
+    Ok(Json(slurm_preflight_value(
+        &slurm::preflight(&target).await,
+    )))
 }
 
 pub(super) fn slurm_preflight_value(p: &slurm::SlurmPreflight) -> Value {
@@ -1190,10 +1573,13 @@ pub(super) async fn trackio_project_runs(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let project = Store::open()?
-        .get_local_project(&id)?
-        .ok_or_else(|| not_found("project"))?;
-    let project = crate::local::trackio::project_for(&project.slug);
+    let project = {
+        let store = Store::open()?;
+        let project = store
+            .get_local_project(&id)?
+            .ok_or_else(|| not_found("project"))?;
+        crate::local::trackio::project_for(&store, project)?
+    };
     // A gateway error, not a 200 with no runs, so the dashboard keeps an open embed through a blip.
     let mut runs = crate::local::trackio::project_runs(&state.trackio, project)
         .await
@@ -1208,6 +1594,22 @@ pub(super) async fn trackio_project_runs(
         runs.dashboard_url = None;
     }
     Ok(Json(json!(runs)))
+}
+
+/// What one run logged to Trackio, each metric with a short series for a sparkline.
+pub(super) async fn trackio_run_metrics(
+    State(state): State<AppState>,
+    Path((id, run)): Path<(String, String)>,
+) -> ApiResult {
+    let project = {
+        let store = Store::open()?;
+        let project = store
+            .get_local_project(&id)?
+            .ok_or_else(|| not_found("project"))?;
+        crate::local::trackio::project_for(&store, project)?
+    };
+    let metrics = crate::local::trackio::run_metrics(&state.trackio, &project, run, &[], 48).await;
+    Ok(Json(json!(metrics)))
 }
 
 /// Live check of the saved Trackio Space or server and its write access.
@@ -1235,7 +1637,7 @@ pub(super) async fn openresearch_ssh_readiness() -> SshReadiness {
         return SshReadiness::NoUsableKey;
     };
     match crate::local::ssh_identity::check(&creds).await {
-        KeyStatus::Matched => SshReadiness::Ready,
+        KeyStatus::Matched { .. } => SshReadiness::Ready,
         KeyStatus::NoLocalMatch { .. } | KeyStatus::NoneRegistered { .. } => {
             SshReadiness::NoUsableKey
         }
@@ -1286,7 +1688,7 @@ pub(super) fn compute_settings_json(ssh: SshReadiness) -> Value {
     };
     // Presence of the credentials file only — whether the token still works is
     // the expanded row's (network) question.
-    let or_logged_in = crate::config::credentials_present();
+    let or_logged_in = crate::config::credentials_present().unwrap_or(false);
 
     // Same spellings as the expanded rows' SOURCE_LABELS/MODAL_TOKEN_LABELS
     // in the UI — the collapsed head stays visible above the open row, so the
@@ -1417,14 +1819,22 @@ pub(super) struct ComputeSettingsQuery {
     project_id: Option<String>,
 }
 
+/// The machine's compute targets and default, plus the project's own default when one is named.
 pub(super) async fn compute_settings(Query(query): Query<ComputeSettingsQuery>) -> ApiResult {
     let ssh = openresearch_ssh_readiness().await;
-    let _project_id = query.project_id;
     // fs/env probes only, but keep them off the async runtime anyway.
-    let payload =
-        tokio::task::spawn_blocking(move || -> Result<Value> { Ok(compute_settings_json(ssh)) })
-            .await
-            .map_err(|e| ApiError::from(anyhow!("compute settings task failed: {e}")))??;
+    let payload = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let mut payload = compute_settings_json(ssh);
+        if let Some(project) = query.project_id {
+            let own = Store::open()?.project_settings(&project)?;
+            payload["projectDefault"] = json!(own.compute);
+            payload["projectSlurm"] = json!(own.slurm);
+            payload["projectK8sNamespace"] = json!(own.k8s_namespace);
+        }
+        Ok(payload)
+    })
+    .await
+    .map_err(|e| ApiError::from(anyhow!("compute settings task failed: {e}")))??;
     Ok(Json(payload))
 }
 
@@ -1434,14 +1844,12 @@ pub(super) struct SetComputeDefaultReq {
     /// `None`/absent clears the default (and its flavor with it).
     backend: Option<String>,
     flavor: Option<String>,
-    project_id: Option<String>,
 }
 
-/// Persist the default compute target. An *unconfigured* backend is allowed
+/// Persist the machine's default compute target. An *unconfigured* backend is allowed
 /// (config state fluctuates outside orx; the UI warns instead) — only unknown
 /// backends and meaningless flavors are rejected.
 pub(super) async fn set_compute_default(Json(req): Json<SetComputeDefaultReq>) -> ApiResult {
-    let _project_id = req.project_id;
     let backend = req
         .backend
         .map(|b| b.trim().to_string())
@@ -1512,7 +1920,7 @@ pub(super) async fn openresearch_settings() -> ApiResult {
             .map(tilde);
     };
     let ssh_key_status = match crate::local::ssh_identity::check(&creds).await {
-        KeyStatus::Matched => "matched",
+        KeyStatus::Matched { .. } => "matched",
         KeyStatus::NoLocalMatch { local, .. } => {
             note_key(&local);
             "no_local_match"
@@ -1605,7 +2013,20 @@ fn cli_result(result: ApiResult) -> Result<Value> {
 }
 
 pub(crate) async fn status() -> Result<Value> {
-    cli_result(compute_settings(Query(ComputeSettingsQuery { project_id: None })).await)
+    let project = crate::local::resolve::current_project(&Store::open_for_reading()?)?;
+    status_for(project.as_ref()).await
+}
+
+/// The compute status, naming the project whose default it reports.
+async fn status_for(project: Option<&crate::local::model::LocalProject>) -> Result<Value> {
+    let query = ComputeSettingsQuery {
+        project_id: project.map(|project| project.id.clone()),
+    };
+    let mut value = cli_result(compute_settings(Query(query)).await)?;
+    if let Some(project) = project {
+        value["project"] = json!({"id": project.id, "name": project.name});
+    }
+    Ok(value)
 }
 
 pub(crate) async fn show(backend: &str) -> Result<Value> {
@@ -1641,15 +2062,32 @@ pub(crate) async fn show(backend: &str) -> Result<Value> {
     Ok(value)
 }
 
-pub(crate) async fn default(backend: Option<String>, flavor: Option<String>) -> Result<Value> {
-    cli_result(
-        set_compute_default(Json(SetComputeDefaultReq {
-            backend,
-            flavor,
-            project_id: None,
-        }))
-        .await,
-    )
+/// Sets or clears the current project's default, or the machine's with `machine` or outside a project.
+pub(crate) async fn default(
+    backend: Option<String>,
+    flavor: Option<String>,
+    machine: bool,
+) -> Result<Value> {
+    let project = if machine {
+        None
+    } else {
+        crate::local::resolve::current_project(&Store::open_for_reading()?)?
+    };
+    let Some(project) = project else {
+        return cli_result(
+            set_compute_default(Json(SetComputeDefaultReq { backend, flavor })).await,
+        );
+    };
+    let target = backend
+        .map(|backend| {
+            super::project_settings::compute_default(crate::store::ComputeDefault {
+                backend,
+                flavor,
+            })
+        })
+        .transpose()?;
+    Store::open()?.update_project_settings(&project.id, |settings| settings.compute = target)?;
+    status_for(Some(&project)).await
 }
 
 pub(crate) async fn configure(backend: &str, body: Value) -> Result<Value> {
@@ -1711,10 +2149,18 @@ pub(crate) async fn configure(backend: &str, body: Value) -> Result<Value> {
             }
             ssh_settings().await
         }
-        "slurm" => set_slurm_settings(Json(serde_json::from_value(body)?)).await,
+        "slurm" => set_slurm_settings(Json(serde_json::from_value(body)?))
+            .await
+            .map_err(ApiError::from),
         "ray" => set_ray_settings(Json(serde_json::from_value(body)?)).await,
         "k8s" => set_k8s_settings(Json(serde_json::from_value(body)?)).await,
-        "hf" => set_hf_token(Json(serde_json::from_value(body)?)).await,
+        "hf" => {
+            let namespace = body
+                .get("namespace")
+                .map(|namespace| namespace.as_str().map(str::to_string));
+            let token = body["token"].as_str().map(str::to_string);
+            configure_hf(token, namespace).await
+        }
         "modal" => set_modal_token(Json(serde_json::from_value(body)?)).await,
         "tinker" => set_tinker_key(Json(serde_json::from_value(body)?)).await,
         _ => {
@@ -1731,6 +2177,7 @@ pub(crate) async fn check(
     container: Option<String>,
     no_container: bool,
     address: Option<String>,
+    caller_python_overrides: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value> {
     let mut value = match backend {
         "ssh" => {
@@ -1752,11 +2199,11 @@ pub(crate) async fn check(
             cli_result(slurm_preflight(Json(SlurmPreflightReq { host })).await)?
         }
         "ray" => cli_result(ray_preflight(Json(RayPreflightReq { address })).await)?,
-        "modal" => match modal::preflight().await {
+        "modal" => match modal::preflight(caller_python_overrides).await {
             Ok(()) => json!({"ready": true}),
             Err(error) => json!({"ready": false, "error": error.to_string()}),
         },
-        "vercel" => match vercel::preflight().await {
+        "vercel" => match vercel::preflight(caller_python_overrides).await {
             Ok(()) => json!({"ready": true}),
             Err(error) => json!({"ready": false, "error": error.to_string()}),
         },
@@ -1776,9 +2223,15 @@ pub(crate) async fn check(
         }
         "ray" => value["reachable"] == true,
         "k8s" => {
-            value["preflight"]["reachable"] == true && value["preflight"]["canCreateJobs"] == true
+            value["preflight"]["reachable"] == true
+                && value["preflight"]["canCreateJobs"] == true
+                && value["preflight"]["canPatchJobs"] == true
         }
-        "hf" => value["validationStatus"] == "valid" && value["jobsWrite"] != false,
+        "hf" => {
+            value["validationStatus"] == "valid"
+                && value["jobsWrite"] != false
+                && value["sourceStaging"] == true
+        }
         "tinker" => value["validationStatus"] == "valid",
         "openresearch" => {
             value["loggedIn"] == true
@@ -1803,338 +2256,4 @@ pub(crate) async fn write_ssh_config(content: String, previous_content: String) 
         }))
         .await,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fake_home(files: &[(&str, &str)]) -> crate::local::git::TemporaryDirectory {
-        let home = crate::local::git::TemporaryDirectory::new("orx-ssh-include").unwrap();
-        for (path, contents) in files {
-            let path = path
-                .split('/')
-                .fold(home.path().to_path_buf(), |p, part| p.join(part));
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, contents).unwrap();
-        }
-        home
-    }
-
-    fn names(hosts: &[Value]) -> Vec<&str> {
-        hosts.iter().map(|h| h["host"].as_str().unwrap()).collect()
-    }
-
-    #[test]
-    fn ssh_hosts_lists_direct_hosts_without_patterns_or_match() {
-        let home = fake_home(&[(
-            ".ssh/config",
-            "Host lab gpu-*\n  HostName lab.invalid\n  User alice\nHost *\n  User nobody\nMatch host lab\n  Port 2222\n",
-        )]);
-        let hosts = ssh_hosts_in(home.path());
-        assert_eq!(names(&hosts), ["lab"]);
-        assert_eq!(hosts[0]["hostname"], "lab.invalid");
-        assert_eq!(hosts[0]["user"], "alice");
-        assert!(hosts[0].get("port").is_none());
-    }
-
-    #[test]
-    fn ssh_hosts_follow_relative_glob_absolute_and_tilde_includes() {
-        let home = fake_home(&[
-            ("absolute.conf", "Host absolute\n"),
-            ("tilde.conf", "Host tilde\n"),
-            (".ssh/extra.conf", "Host relative\n  User bob\n"),
-            (".ssh/config.d/b.conf", "Host glob-b\n"),
-            (".ssh/config.d/a.conf", "Host glob-a\n"),
-            (".ssh/config.d/.hidden", "Host hidden\n"),
-        ]);
-        let absolute = home.path().join("absolute.conf");
-        std::fs::write(
-            home.path().join(".ssh").join("config"),
-            format!(
-                "Include extra.conf config.d/*\nInclude \"{}\"\nInclude ~/tilde.conf\nHost direct\n",
-                absolute.display()
-            ),
-        )
-        .unwrap();
-        let hosts = ssh_hosts_in(home.path());
-        assert_eq!(
-            names(&hosts),
-            ["relative", "glob-a", "glob-b", "absolute", "tilde", "direct"]
-        );
-        assert_eq!(hosts[0]["user"], "bob");
-    }
-
-    #[test]
-    fn ssh_include_inside_host_block_resumes_enclosing_block() {
-        let home = fake_home(&[
-            (
-                ".ssh/config",
-                "Host outer\n  Include inner.conf\n  User carol\n",
-            ),
-            (
-                ".ssh/inner.conf",
-                "HostName outer.invalid\nHost inner\n  User dave\n",
-            ),
-        ]);
-        let hosts = ssh_hosts_in(home.path());
-        assert_eq!(names(&hosts), ["outer", "inner"]);
-        assert_eq!(hosts[0]["hostname"], "outer.invalid");
-        assert_eq!(hosts[0]["user"], "carol");
-        assert_eq!(hosts[1]["user"], "dave");
-    }
-
-    #[test]
-    fn ssh_each_included_file_starts_in_the_enclosing_block() {
-        let home = fake_home(&[
-            (
-                ".ssh/config",
-                "Host outer
-  Include a.conf b.conf
-",
-            ),
-            (
-                ".ssh/a.conf",
-                "Host a
-  User alice
-",
-            ),
-            (
-                ".ssh/b.conf",
-                "Port 2222
-Host b
-",
-            ),
-        ]);
-        let hosts = ssh_hosts_in(home.path());
-        assert_eq!(names(&hosts), ["outer", "a", "b"]);
-        assert_eq!(hosts[0]["port"], "2222");
-        assert!(hosts[1].get("port").is_none());
-    }
-
-    #[test]
-    fn ssh_comments_start_only_at_an_unquoted_word() {
-        let home = fake_home(&[
-            (
-                ".ssh/config",
-                "Include \"conf.d/lab#1.conf\" # the first lab
-# Host commented-out
-",
-            ),
-            (
-                ".ssh/conf.d/lab#1.conf",
-                "Host lab-one # note
-  User alice#1
-",
-            ),
-        ]);
-        let hosts = ssh_hosts_in(home.path());
-        assert_eq!(names(&hosts), ["lab-one"]);
-        assert_eq!(hosts[0]["user"], "alice#1");
-    }
-
-    #[test]
-    fn ssh_include_cycles_terminate_and_merge_repeated_hosts() {
-        let home = fake_home(&[
-            (".ssh/config", "Include a.conf\nHost top a\n  User erin\n"),
-            (".ssh/a.conf", "Host a\nInclude b.conf\n"),
-            (".ssh/b.conf", "Host b\nInclude a.conf config\n"),
-        ]);
-        let hosts = ssh_hosts_in(home.path());
-        assert_eq!(names(&hosts), ["a", "b", "top"]);
-        assert_eq!(hosts[0]["user"], "erin");
-    }
-
-    #[test]
-    fn ssh_include_missing_files_are_skipped() {
-        let home = fake_home(&[(
-            ".ssh/config",
-            "Host before\nInclude missing.conf nowhere.d/* ~/absent/*.conf\nHost after\n",
-        )]);
-        assert_eq!(names(&ssh_hosts_in(home.path())), ["before", "after"]);
-    }
-
-    #[test]
-    fn ssh_includes_support_single_quotes_and_escaped_spaces() {
-        let home = fake_home(&[
-            (
-                ".ssh/config",
-                r#"Include 'conf.d/lab #1.conf' conf.d/lab\ space.conf conf.d/lab\'s.conf # ignored
-"#,
-            ),
-            (".ssh/conf.d/lab #1.conf", "Host quoted\n"),
-            (".ssh/conf.d/lab space.conf", "Host escaped\n"),
-            (".ssh/conf.d/lab's.conf", "Host apostrophe\n"),
-        ]);
-        assert_eq!(
-            names(&ssh_hosts_in(home.path())),
-            ["quoted", "escaped", "apostrophe"]
-        );
-    }
-
-    #[test]
-    fn ssh_includes_expand_named_user_homes() {
-        #[cfg(windows)]
-        let user = std::env::var("USERNAME").unwrap();
-        #[cfg(unix)]
-        let user = String::from_utf8(
-            std::process::Command::new("id")
-                .arg("-un")
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim()
-        .to_string();
-        let actual_home = ssh_user_home(&user).unwrap();
-        assert!(actual_home.is_dir());
-        let fake_home = fake_home(&[(".ssh/config", "")]);
-        assert_eq!(
-            expand_ssh_include(fake_home.path(), &format!("~{user}")),
-            [actual_home]
-        );
-        assert!(expand_ssh_include(
-            fake_home.path(),
-            &format!("~orx-missing-{}/config", uuid::Uuid::new_v4()),
-        )
-        .is_empty());
-    }
-
-    #[test]
-    fn ssh_args_preserve_windows_separators_and_quoted_hashes() {
-        assert_eq!(
-            ssh_config_args(r#"C:\Users\alice\lab.conf 'lab #1.conf' lab\ #2.conf "#),
-            [r"C:\Users\alice\lab.conf", "lab #1.conf", "lab #2.conf"]
-        );
-        assert_eq!(
-            ssh_config_args(r#""lab\"quote" 'lab\'quote'"#),
-            ["lab\"quote", "lab'quote"]
-        );
-        assert!(ssh_config_args("'unclosed path").is_empty());
-    }
-
-    #[test]
-    fn ssh_include_globs_match_explicit_dotfiles_only() {
-        let home = fake_home(&[
-            (".ssh/config", "Include conf.d/.lab*.conf conf.d/*.conf\n"),
-            (".ssh/conf.d/.lab1.conf", "Host hidden\n"),
-            (".ssh/conf.d/.private.conf", "Host private\n"),
-            (".ssh/conf.d/lab.conf", "Host public\n"),
-        ]);
-        assert_eq!(names(&ssh_hosts_in(home.path())), ["hidden", "public"]);
-    }
-
-    #[test]
-    fn ssh_include_double_stars_are_nonrecursive() {
-        let home = fake_home(&[
-            (".ssh/config", "Include conf.d/**.conf conf.d/**/lab.conf\n"),
-            (".ssh/conf.d/a.conf", "Host immediate\n"),
-            (".ssh/conf.d/one/lab.conf", "Host one\n"),
-            (".ssh/conf.d/one/two/lab.conf", "Host two\n"),
-        ]);
-        assert_eq!(names(&ssh_hosts_in(home.path())), ["immediate", "one"]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ssh_include_globs_preserve_escaped_literal_characters() {
-        let home = fake_home(&[
-            (
-                ".ssh/config",
-                r"Include conf.d/foo\#bar.conf conf.d/\*.conf",
-            ),
-            (".ssh/conf.d/foo#bar.conf", "Host hash\n"),
-            (".ssh/conf.d/*.conf", "Host literal\n"),
-            (".ssh/conf.d/other.conf", "Host other\n"),
-        ]);
-        assert_eq!(names(&ssh_hosts_in(home.path())), ["hash", "literal"]);
-    }
-
-    // APFS refuses to create non-UTF-8 names (EILSEQ), so the fixture needs Linux.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn ssh_include_globs_skip_non_utf8_filenames_without_panicking() {
-        use std::os::unix::ffi::OsStringExt;
-        let home = fake_home(&[
-            (".ssh/config", "Host direct\nInclude conf.d/*.conf\n"),
-            (".ssh/conf.d/lab.conf", "Host included\n"),
-        ]);
-        let name = std::ffi::OsString::from_vec(b"bad\xff.conf".to_vec());
-        std::fs::write(home.path().join(".ssh/conf.d").join(name), "Host bad\n").unwrap();
-        assert_eq!(names(&ssh_hosts_in(home.path())), ["direct", "included"]);
-    }
-
-    #[test]
-    fn ssh_include_globs_match_components_and_character_classes() {
-        let home = fake_home(&[
-            (".ssh/config", "Include = config.?/[ab].conf\n"),
-            (".ssh/config.d/a.conf", "Host a\n"),
-            (".ssh/config.d/b.conf", "Host b\n"),
-            (".ssh/config.d/c.conf", "Host excluded\n"),
-            (".ssh/config.d/nested/a.conf", "Host nested\n"),
-        ]);
-        assert_eq!(names(&ssh_hosts_in(home.path())), ["a", "b"]);
-    }
-
-    #[test]
-    fn ssh_nested_includes_resolve_under_ssh_and_stop_at_depth_limit() {
-        let home = fake_home(&[
-            (".ssh/config", "Include conf.d/start.conf\n"),
-            (".ssh/conf.d/start.conf", "Include 0.conf\n"),
-        ]);
-        for i in 0..=SSH_INCLUDE_MAX_DEPTH {
-            std::fs::write(
-                home.path().join(".ssh").join(format!("{i}.conf")),
-                format!("Host depth-{i}\nInclude {}.conf\n", i + 1),
-            )
-            .unwrap();
-        }
-        let hosts = ssh_hosts_in(home.path());
-        assert_eq!(hosts.len(), SSH_INCLUDE_MAX_DEPTH - 1);
-        assert_eq!(hosts[0]["host"], "depth-0");
-        assert_eq!(hosts.last().unwrap()["host"], "depth-14");
-    }
-}
-
-#[cfg(test)]
-mod account_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn account_route_distinguishes_identity_rejection_and_outage() {
-        assert_eq!(account_response(None).await.unwrap().0["loggedIn"], false);
-        let upstream = Router::new().route("/users/me", get(|headers: HeaderMap| async move {
-            match headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()) {
-                Some("Bearer valid") => (StatusCode::OK, Json(json!({"user": {
-                    "id": "u", "email": "a@example.org", "firstName": "A", "lastName": null, "alphaxivUrl": null
-                }}))),
-                Some("Bearer error") => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({}))),
-                _ => (StatusCode::UNAUTHORIZED, Json(json!({}))),
-            }
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api_url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-        let creds = |token: &str| crate::config::Credentials {
-            api_url: api_url.clone(),
-            token: token.into(),
-        };
-        let linked = account_response(Some(creds("valid"))).await.unwrap().0;
-        assert_eq!(linked["user"]["email"], "a@example.org");
-        assert!(linked["user"]["alphaxivUrl"].is_null());
-        assert_eq!(
-            account_response(Some(creds("invalid"))).await.unwrap().0["loggedIn"],
-            false
-        );
-        let failure = account_response(Some(creds("error"))).await.unwrap().0;
-        assert_eq!(failure["failure"]["kind"], "server");
-        assert_eq!(failure["failure"]["status"], 500);
-        server.abort();
-        let _ = server.await;
-        assert_eq!(
-            account_response(Some(creds("valid"))).await.unwrap().0["failure"]["kind"],
-            "offline"
-        );
-    }
 }

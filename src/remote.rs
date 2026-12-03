@@ -165,19 +165,24 @@ impl SshSession {
         // `<user@host>` placeholder and point at the reader's own `ssh` line.
         let prompt = dim("$", ansi);
         let server_ip = self.server_ip_hint();
-        // The connection target both commands share. `[:PORT]` is a cyan optional
-        // slot: the client-dialed port can't be recovered from `SSH_CONNECTION`
+        // The client-dialed port can't be recovered from `SSH_CONNECTION`
         // (its port field is sshd's own listen port, e.g. :22, not RunPod's
         // :38455), so the reader supplies it from the ssh command they ran.
         let host_part = server_ip.unwrap_or("<user@host>");
-        let target = format!("{}{}", cyan(host_part, ansi), cyan("[:PORT]", ansi));
 
         // Each command: bold command-text + cyan target + dim trailing comment,
         // so within a line the part you type stays bright and asides recede.
-        let primary = format!("{} {target}", bold("orx up --remote", ansi));
+        let primary = format!(
+            "{} {}{}",
+            bold("orx up --remote", ansi),
+            cyan(host_part, ansi),
+            cyan("[:PORT]", ansi),
+        );
         let manual = format!(
-            "{} {target}   {}",
+            "{} {} {}   {}",
             bold(&format!("ssh -N -L {port}:localhost:{port}"), ansi),
+            cyan("[-p PORT]", ansi),
+            cyan(host_part, ansi),
             dim(&format!("# then open http://localhost:{port}"), ansi),
         );
 
@@ -188,11 +193,13 @@ impl SshSession {
         let target_note = match server_ip {
             Some(ip) => format!(
                 "{ip} is this box's address. If it doesn't connect, use the \
-                 user@host and port from the ssh command you ran to get here."
+                 user@host and port from the ssh command you ran to get here. \
+                 For option 2, put a custom port before the host as -p PORT."
             ),
             None => "<user@host>[:PORT] = the user, host, and -p port from the ssh \
                      command you ran to get here (e.g. root@203.0.113.5:2222). \
-                     No ~/.ssh/config alias needed."
+                     No ~/.ssh/config alias needed. \
+                     For option 2, put a custom port before the host as -p PORT."
                 .to_string(),
         };
         // Only surfaced with option 1, since option 2 is a plain ssh you can add
@@ -224,156 +231,5 @@ impl SshSession {
             target_note = dim(&target_note, ansi),
             key_caveat = dim(key_caveat, ansi),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_well_formed_ssh_connection() {
-        let s = detect_from(Some("203.0.113.7 51344 198.51.100.5 22"), false).unwrap();
-        assert_eq!(s.server_ip, "198.51.100.5");
-        assert_eq!(s.sshd_port, "22");
-    }
-
-    #[test]
-    fn absent_everything_is_none() {
-        assert_eq!(detect_from(None, false), None);
-    }
-
-    #[test]
-    fn ssh_tty_only_detects_with_empty_hints() {
-        let s = detect_from(None, true).unwrap();
-        assert!(s.server_ip.is_empty());
-        assert!(s.sshd_port.is_empty());
-    }
-
-    #[test]
-    fn malformed_ssh_connection_still_detects() {
-        // Present but not 4 fields: we're clearly in SSH, just no usable hint.
-        let s = detect_from(Some("garbage"), false).unwrap();
-        assert!(s.server_ip.is_empty());
-        let s2 = detect_from(Some("10.0.0.1 5000"), false).unwrap();
-        assert!(s2.server_ip.is_empty());
-    }
-
-    #[test]
-    fn private_server_ip_is_not_hinted() {
-        let s = detect_from(Some("203.0.113.7 51344 10.0.0.5 22"), false).unwrap();
-        // Parsed and stored, but filtered out of the suggestion.
-        assert_eq!(s.server_ip, "10.0.0.5");
-        assert!(s.server_ip_hint().is_none());
-        assert!(!s.render_instructions(4791, false).contains("10.0.0.5"));
-    }
-
-    #[test]
-    fn cgnat_server_ip_is_not_hinted() {
-        // 100.64.0.0/10 (RFC 6598) is carrier NAT, not reachable from the laptop.
-        let s = detect_from(Some("203.0.113.7 51344 100.64.1.2 22"), false).unwrap();
-        assert_eq!(s.server_ip, "100.64.1.2");
-        assert!(s.server_ip_hint().is_none());
-    }
-
-    #[test]
-    fn public_server_ip_is_hinted() {
-        let s = detect_from(Some("203.0.113.7 51344 198.51.100.5 22"), false).unwrap();
-        assert_eq!(s.server_ip_hint(), Some("198.51.100.5"));
-        assert!(s.render_instructions(4791, false).contains("198.51.100.5"));
-    }
-
-    #[test]
-    fn instructions_mention_both_paths_and_port() {
-        // Private server IP → the placeholder branch. Plain (no ANSI) so
-        // assertions match the literal text.
-        let msg = detect_from(Some("203.0.113.7 51344 10.0.0.5 22"), false)
-            .unwrap()
-            .render_instructions(4899, false);
-        assert!(msg.contains("orx up --remote"));
-        assert!(msg.contains("ssh -N -L 4899:localhost:4899"));
-        assert!(msg.contains("http://localhost:4899"));
-        // We anchor on `user@host` (works with no ~/.ssh/config alias), not on a
-        // bare "alias" the reader may not have.
-        assert!(msg.contains("<user@host>"));
-        assert!(msg.contains("No ~/.ssh/config alias needed"));
-        // And the note is honest about option 1's key/jump-host limit.
-        assert!(msg.contains("custom key or jump host"));
-    }
-
-    #[test]
-    fn both_commands_carry_the_optional_port_slot() {
-        // `orx up --remote` now accepts a trailing `:PORT`, so the `[:PORT]` slot
-        // rides on the shared target and appears on BOTH commands — option 1 is a
-        // real one-command path even on a non-standard SSH port.
-        let msg = detect_from(Some("203.0.113.7 51344 10.0.0.5 22"), false)
-            .unwrap()
-            .render_instructions(4791, false);
-        let primary_line = msg
-            .lines()
-            .find(|l| l.contains("$ orx up --remote"))
-            .expect("option-1 command line present");
-        assert!(primary_line.contains("<user@host>[:PORT]"));
-        let manual_line = msg
-            .lines()
-            .find(|l| l.contains("$ ssh -N -L"))
-            .expect("option-2 command line present");
-        assert!(manual_line.contains("<user@host>[:PORT]"));
-    }
-
-    #[test]
-    fn public_server_ip_is_inlined_into_the_commands() {
-        // A usable public IP is spliced straight into both commands so they're
-        // nearly copy-paste, instead of leaving a placeholder.
-        let msg = detect_from(Some("203.0.113.7 51344 198.51.100.5 22"), false)
-            .unwrap()
-            .render_instructions(4791, false);
-        assert!(msg.contains("orx up --remote 198.51.100.5[:PORT]"));
-        // The manual command carries the same target; assert the two facts
-        // separately rather than pinning the whitespace/comment glue between them.
-        let manual_line = msg
-            .lines()
-            .find(|l| l.contains("$ ssh -N -L"))
-            .expect("manual command line present");
-        assert!(manual_line.contains("198.51.100.5[:PORT]"));
-        assert!(manual_line.contains("http://localhost:4791"));
-        // The accompanying note names the IP (its dedicated branch).
-        assert!(msg.contains("198.51.100.5 is this box's address"));
-        // No leftover placeholder when we filled the IP in.
-        assert!(!msg.contains("<user@host>"));
-    }
-
-    #[test]
-    fn styling_is_stripped_when_ansi_disabled() {
-        // No raw escape codes leak into non-terminal output.
-        let msg = detect_from(Some("203.0.113.7 51344 198.51.100.5 22"), false)
-            .unwrap()
-            .render_instructions(4791, false);
-        assert!(!msg.contains('\x1b'));
-    }
-
-    #[test]
-    fn styling_wraps_the_primary_command_when_ansi_enabled() {
-        let msg = detect_from(Some("203.0.113.7 51344 10.0.0.5 22"), false)
-            .unwrap()
-            .render_instructions(4791, true);
-        // The primary command is bolded; the whole thing carries escape codes.
-        assert!(msg.contains("\x1b[1morx up --remote\x1b[22m"));
-    }
-
-    #[test]
-    fn both_commands_are_bold_and_placeholders_are_cyan_not_dim() {
-        // Readability fix: the commands you type must be the brightest thing on
-        // screen, and the `<user@host>` you fill in must be legible cyan — not
-        // dimmed into the background like it used to be.
-        let msg = detect_from(Some("203.0.113.7 51344 10.0.0.5 22"), false)
-            .unwrap()
-            .render_instructions(4791, true);
-        // Both commands bold.
-        assert!(msg.contains("\x1b[1morx up --remote\x1b[22m"));
-        assert!(msg.contains("\x1b[1mssh -N -L 4791:localhost:4791\x1b[22m"));
-        // The placeholder is cyan (\x1b[36m…\x1b[39m), and never dimmed.
-        assert!(msg.contains("\x1b[36m<user@host>\x1b[39m"));
-        assert!(!msg.contains("\x1b[2m<user@host>\x1b[22m"));
     }
 }

@@ -1,3 +1,12 @@
+import {
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { WorkspaceDomContext } from "../WorkspaceDom";
 import { EscapeScope } from "./EscapeScope";
 import { m } from "../paraglide/messages.js";
 // The shape follows what Overleaf allows: syncing needs a Git authentication
@@ -6,7 +15,6 @@ import { m } from "../paraglide/messages.js";
 // project and works on any account — is offered in every state, not only after
 // a refusal.
 
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CloudUpload, ExternalLink, X } from "lucide-react";
 import type { OverleafLiveStatus } from "../api";
@@ -17,6 +25,8 @@ import { Button, ButtonLink, IconButton, Input, showAlert, Spinner } from "./ui"
 import { usePopover } from "./ModelPicker";
 
 export function OverleafButton({ overleaf }: { overleaf: OverleafSync }) {
+  const { portalContainer } = useContext(WorkspaceDomContext);
+
   const triggerRef = useRef<HTMLButtonElement>(null);
   const { open, setOpen, ref } = usePopover(triggerRef);
   const id = useId();
@@ -86,7 +96,7 @@ export function OverleafButton({ overleaf }: { overleaf: OverleafSync }) {
             <IconButton size="small" aria-label={m.file_viewer_dismiss_overleaf_message()} onClick={() => { setOpen(false); triggerRef.current?.focus(); }}><X size={14} /></IconButton>
           </div>
           <OverleafPanel overleaf={overleaf} />
-        </div>, document.body,
+        </div>, portalContainer ?? document.body,
       )}
       <EscapeScope enabled={open} onEscape={() => { setOpen(false); triggerRef.current?.focus(); }} />
     </>
@@ -102,7 +112,7 @@ function status(overleaf: OverleafSync): string {
   if (overleaf.error) return m.overleaf_last_sync_failed();
   if (overleaf.syncing) return m.overleaf_syncing();
   if (overleaf.blocked) return m.overleaf_save_to_sync();
-  const last = overleaf.last;
+  const { last } = overleaf;
   if (!last) return m.overleaf_paper_stays_in_sync();
   if (last.pulled.length && last.pushed.length) return m.overleaf_pulled_and_pushed({ pulled: list(last.pulled), pushed: list(last.pushed) });
   if (last.pulled.length) return m.overleaf_pulled({ paths: list(last.pulled) });
@@ -195,7 +205,7 @@ function SessionForm({ overleaf, replacing }: { overleaf: OverleafSync; replacin
  * simply up is one quiet line; the rest carry a way back in. */
 function LiveSection({ overleaf }: { overleaf: OverleafSync }) {
   if (!overleaf.hasSession) return <SessionForm overleaf={overleaf} />;
-  const live = overleaf.live;
+  const { live } = overleaf;
   if (!live) return <p className="text-sm text-subtext">{m.overleaf_live_waiting()}</p>;
   // The cookie is the problem (expired, or for another site): the way back in
   // is a fresh one, not a retry with the same.
@@ -348,7 +358,7 @@ export function OverleafPanel({ overleaf }: { overleaf: OverleafSync }) {
   }
 
   return (
-    <form className="flex flex-col gap-1.5" onSubmit={submit}>
+    <form className="flex flex-col gap-1.5" onSubmit={(event) => { void submit(event); }}>
       <div className="pe-8 text-sm text-subtext">
         {needsToken
           ? m.overleaf_token_instructions()

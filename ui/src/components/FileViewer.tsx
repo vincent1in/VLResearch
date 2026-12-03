@@ -1,13 +1,11 @@
-import {
-  setScopedQueryData,
-  queryClient,
-} from "../queries/client";
+import { useWorkspace } from "../workspace";
+
 import { useQuery } from "@tanstack/react-query";
 import { useFileManagerLabel } from "./useFileManagerLabel";
-import { resolvedFileQuery, refreshFile, type LoadedFile } from "../queries/files";
+import { mutSaveProjectFile, type LoadedFile } from "../queries/files";
 
 import { m } from "../paraglide/messages.js";
-import { ltr } from "../i18n";
+import { fmtBytes, ltr } from "../i18n";
 // Mirror of openresearch.sh's AgentFileView: one file from the project —
 // a branch's committed copy when the tab carries a ref, else the chat
 // session's worktree, else the hub clone, else the project's artifacts, with
@@ -29,16 +27,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { formatForDisplay, useHotkey } from "@tanstack/react-hotkeys";
-import {
-  absoluteFileUrl,
-  artifactUrl,
-  FileChangedError,
-  openFileInEditor,
-  projectFileUrl,
-  revealFileInManager,
-  saveProjectFile,
-  type ArtifactEntry,
-} from "../api";
+import { FILE_PREVIEW_BYTES, FileChangedError, type ArtifactEntry } from "../api";
 import { useFileVersion } from "../useFileVersion";
 import {
   conflictAfterRefresh,
@@ -214,13 +203,21 @@ export function FileViewer({
   showSource?: boolean;
   onShowSourceChange?: (showSource: boolean) => void;
 }) {
-  const fileOptions = resolvedFileQuery(projectId, path, source ?? "repo", sessionId, gitRef);
+  const { resolvedFileQuery, refreshFile } = useWorkspace().queries;
+  const workspace = useWorkspace();
+  const { queryClient } = workspace;
+  const {
+    absoluteFileUrl,
+    artifactUrl,
+    projectFileUrl,
+    openFileInEditor,
+    revealFileInManager,
+  } = useWorkspace().api;
+
+  const fileOptions = resolvedFileQuery(projectId, path, source, sessionId, gitRef);
   const fileQuery = useQuery({ ...fileOptions, enabled: !bufferSession.saving });
   const loaded = fileQuery.data ?? null;
   const error = fileQuery.error?.message ?? null;
-  const setLoaded = (value: React.SetStateAction<LoadedFile | null>) => {
-    setScopedQueryData(fileOptions.queryKey, (current) => (typeof value === "function" ? value(current ?? null) : value) ?? undefined);
-  };
   const [nonce, setNonce] = useState(0);
   const isArtifacts = source === "artifacts";
   const isAbsolute = source === "abs";
@@ -245,11 +242,11 @@ export function FileViewer({
   useSyncExternalStore(bufferSession.subscribe, bufferSession.getRevision);
   const editState = bufferSession.getSnapshot();
   const updateEditState = bufferSession.set;
-  const saving = bufferSession.saving;
-  const setSaving = bufferSession.setSaving;
-  const saveRevision = bufferSession.saveRevision;
-  const saveError = bufferSession.saveError;
-  const setSaveError = bufferSession.setSaveError;
+  const { saving } = bufferSession;
+  const { setSaving } = bufferSession;
+  const { saveRevision } = bufferSession;
+  const { saveError } = bufferSession;
+  const { setSaveError } = bufferSession;
   const bodyRef = useRef<HTMLDivElement>(null);
   const selectableContentRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -280,7 +277,7 @@ export function FileViewer({
         : artifactsMode
           ? artifactUrl(projectId, target)
           : projectFileUrl(projectId, target, { sessionId, ref: gitRef }),
-    [artifactsMode, gitRef, isAbsolute, projectId, sessionId],
+    [artifactsMode, gitRef, isAbsolute, projectId, sessionId, absoluteFileUrl, artifactUrl, projectFileUrl],
   );
   const resolveAssetSrc = useCallback(
     (src: string) => {
@@ -303,6 +300,7 @@ export function FileViewer({
           const asset = target && documentAssetTarget(target.path, child, isAbsolute);
           return asset ? rawFileUrl(asset.path) + asset.hash : null;
         },
+        resolveLink: (href) => (target && documentAssetTarget(target.path, href, isAbsolute)?.path) ?? null,
       }];
     },
     [isAbsolute, parentFolder, rawFileUrl, resolveAssetSrc],
@@ -320,6 +318,13 @@ export function FileViewer({
     ) => onOpenFileRef.current?.(path, sessionId, gitRef, intent),
     [gitRef, sessionId],
   );
+  const openHtmlLink = useCallback(
+    (href: string) => {
+      const target = resolveMarkdownFilePath(href);
+      if (target) onOpenFileRef.current?.(artifactsMode ? `artifacts/${target}` : target, sessionId, gitRef, "preview");
+    },
+    [artifactsMode, gitRef, resolveMarkdownFilePath, sessionId],
+  );
   const mediaKind = mediaPreviewKind(data?.presentation);
   const viaArtifacts = loaded?.source === "artifact" && !isArtifacts;
   const viaCheckout = isArtifacts && loaded?.source === "checkout";
@@ -332,7 +337,6 @@ export function FileViewer({
     sessionId != null && loaded?.source === "checkout" && loaded.file.root === "clone";
   const editableText =
     onDisk &&
-    data != null &&
     !data.binary &&
     !data.truncated &&
     !mediaKind &&
@@ -371,18 +375,11 @@ export function FileViewer({
     setSaveError(null);
     try {
       await queryClient.cancelQueries(fileOptions);
-      const result = await saveProjectFile(projectId, filePath, content, {
-        sessionId,
-        expectedVersion: expectedVersion ?? savingState.version,
-      });
-      const current = bufferSession.getSnapshot();
-      if (!current) return false;
-      bufferSession.saved(savedDraft, result.version);
-      setLoaded((prev) =>
-        prev && prev.source === "checkout"
-          ? { source: "checkout", file: { ...prev.file, content, version: result.version } }
-          : prev,
+      const result = await mutSaveProjectFile.runAsHeadlessPromise(
+        workspace, projectId, sessionId, filePath, content, expectedVersion ?? savingState.version, {},
       );
+      if (!bufferSession.getSnapshot()) return false;
+      bufferSession.saved(savedDraft, result.version);
       return true;
     } catch (e) {
       if (e instanceof FileChangedError) {
@@ -565,7 +562,7 @@ export function FileViewer({
       if (
         conflict &&
         (conflict.currentVersion !== current.conflict?.currentVersion ||
-          conflict.exists !== current.conflict?.exists)
+          conflict.exists !== current.conflict.exists)
       ) {
         updateEditState({ ...current, conflict });
       }
@@ -580,7 +577,7 @@ export function FileViewer({
       updateEditState(createFileBuffer(next.file.path, next.file.content, next.file.version));
       setSaveError(null);
     }
-  }, [loaded, bufferSession, sessionId, saving, saveRevision, editState]);
+  }, [loaded, bufferSession, sessionId, saving, saveRevision, editState, updateEditState, setSaveError]);
   const sourceKey = JSON.stringify(fileOptions.queryKey);
   const previousVersion = useRef({ sourceKey, nonce, artifactVersion, diskVersion });
   useEffect(() => {
@@ -589,9 +586,9 @@ export function FileViewer({
     if (previous.sourceKey !== sourceKey) return;
     if (previous.nonce !== nonce || (previous.diskVersion !== null && previous.diskVersion !== diskVersion)
       || (previous.artifactVersion != null && previous.artifactVersion !== artifactVersion)) {
-      void refreshFile(projectId, path, source ?? "repo", sessionId, gitRef);
+      void refreshFile(projectId, path, source, sessionId, gitRef);
     }
-  }, [sourceKey, nonce, artifactVersion, diskVersion, projectId, path, source, sessionId, gitRef]);
+  }, [sourceKey, nonce, artifactVersion, diskVersion, projectId, path, source, sessionId, gitRef, refreshFile]);
 
   // Stays a layout effect: the code views scroll to a `file:line` target in
   // passive effects, which run after this and so win over the restore.
@@ -747,7 +744,7 @@ export function FileViewer({
       </div>
       {/* Outside the scroll body, unlike its siblings: this state can be
           editable, and the editor's `h-full` would push it out of view. */}
-      {!error && viaCheckout && loaded?.source === "checkout" && (
+      {!error && viaCheckout && (
         <div className="file-view-note py-2.5 px-4 text-sm text-muted border-b border-b-border-variant shrink-0">
           {m.file_viewer_not_in_artifacts_showing_root({ root: loaded.file.root === "worktree" ? m.file_viewer_session_worktree() : m.file_viewer_project_clone() })}
         </div>
@@ -771,7 +768,7 @@ export function FileViewer({
               ? m.file_viewer_changed_on_disk()
               : m.file_viewer_deleted_on_disk()}
           </span>
-          {editState?.conflict?.exists && editState.conflict.currentVersion && (
+          {editState.conflict.exists && editState.conflict.currentVersion && (
             <Button
               disabled={saving}
               onPointerDown={(event) => event.preventDefault()}
@@ -878,7 +875,7 @@ export function FileViewer({
             value={draft}
             onChange={(next) => {
               const current = bufferSession.getSnapshot() ?? (
-                data && typeof data.version === "string"
+                typeof data.version === "string"
                   ? createFileBuffer(data.path, data.content, data.version)
                   : null
               );
@@ -950,6 +947,7 @@ export function FileViewer({
             url={rawUrl}
             name={filePath}
             resolveSrc={resolveAssetSrc}
+            onOpenLink={onOpenFile && openHtmlLink}
           />
         ) : isCsv && !showSource ? (
           <CsvTable
@@ -974,7 +972,7 @@ export function FileViewer({
               />
             </div>
             {data.truncated && (
-              <div className="file-view-note py-2.5 px-4 text-sm text-muted">{m.file_viewer_file_truncated_showing_the_first_512_kb()}</div>
+              <div className="file-view-note py-2.5 px-4 text-sm text-muted">{m.file_viewer_file_truncated({ size: fmtBytes(FILE_PREVIEW_BYTES) })}</div>
             )}
           </>
         )}

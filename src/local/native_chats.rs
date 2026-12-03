@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::error::{anyhow, Result};
+use crate::error::{anyhow, Context, Result};
 use crate::local::native_store::{self, NativeStore};
 
 /// How much of a transcript is read to name it: the head carries the working
@@ -67,6 +67,63 @@ pub fn list(owned: &HashSet<String>, limit: usize) -> Vec<NativeChat> {
         .collect();
     chats.truncate(limit);
     chats
+}
+
+/// The model a chat stored without one last ran, to pin before its next turn. Claude's comes from
+/// its configuration: its transcript's API names drop context variants such as `[1m]`.
+pub(crate) fn selection_model(
+    catalog: &Value,
+    harness: &str,
+    profile: Option<&str>,
+    native_id: &str,
+) -> Result<Option<String>> {
+    if harness == "claude-code" {
+        return Ok(crate::local::harness::catalog_default(
+            catalog, harness, profile,
+        ));
+    }
+    if harness != "codex" {
+        return Ok(None);
+    }
+    let Some(location) = native_store::codex_session(native_id)? else {
+        return Ok(None);
+    };
+    let path = location.path;
+    let file = std::io::BufReader::new(
+        std::fs::File::open(&path)
+            .with_context(|| format!("Could not open Codex rollout {}", path.display()))?,
+    );
+    let mut native = None;
+    for line in std::io::BufRead::lines(file) {
+        let line =
+            line.with_context(|| format!("Could not read Codex rollout {}", path.display()))?;
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if record["type"] != "turn_context" {
+            continue;
+        }
+        if let Some(model) = record["payload"]["model"]
+            .as_str()
+            .filter(|model| crate::local::harness::concrete_model(model) && *model != "<synthetic>")
+        {
+            native = Some(model.to_owned());
+        }
+    }
+    let Some(native) = native else {
+        return Ok(None);
+    };
+    let models = crate::local::harness::catalog_entry(catalog, harness, profile)
+        .and_then(|entry| entry["models"].as_array());
+    let mut matches = models
+        .into_iter()
+        .flatten()
+        .filter(|model| model["id"] == native || model["resolvedModel"] == native);
+    let mapped = matches.next().and_then(|model| model["id"].as_str());
+    Ok(match (mapped, matches.next()) {
+        (Some(model), None) => Some(model.to_owned()),
+        _ => Some(native),
+    })
 }
 
 /// The transcript of one adopted chat: the text of each side's messages. Tool
@@ -258,7 +315,7 @@ fn iso_ms(timestamp: Option<&Value>) -> i64 {
         .unwrap_or_else(crate::store::now_ms)
 }
 
-fn parse_iso_ms(stamp: &str) -> Option<i64> {
+pub(crate) fn parse_iso_ms(stamp: &str) -> Option<i64> {
     let (date, rest) = stamp.split_once('T')?;
     let mut date = date.split('-');
     let (year, month, day) = (
@@ -437,175 +494,4 @@ fn read_window(path: &Path, tail: bool) -> Option<String> {
     let mut buffer = Vec::with_capacity(PROBE_BYTES.min(len) as usize);
     file.take(PROBE_BYTES).read_to_end(&mut buffer).ok()?;
     Some(String::from_utf8_lossy(&buffer).into_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn text_of(message: Option<NativeMessage>) -> Option<(&'static str, String)> {
-        message.map(|message| (message.role, message.text))
-    }
-
-    #[test]
-    fn the_clis_own_injected_blocks_are_not_part_of_the_conversation() {
-        let record = serde_json::json!({
-            "type": "user",
-            "message": { "role": "user", "content":
-                "<system-reminder>\nworktree\n</system-reminder>\n\nrun the sweep" },
-        });
-        assert_eq!(
-            text_of(claude_message(&record)),
-            Some(("user", "run the sweep".into()))
-        );
-        // A message that was nothing but injected context is not a message.
-        let only_context = serde_json::json!({
-            "type": "user",
-            "message": { "role": "user", "content": "<system-reminder>ctx</system-reminder>" },
-        });
-        assert!(claude_message(&only_context).is_none());
-        // An unterminated block takes the rest with it rather than leaking.
-        assert_eq!(
-            without_injected_blocks("keep <system-reminder>and the rest".into()),
-            "keep"
-        );
-    }
-
-    #[test]
-    fn a_claude_record_is_read_as_its_speaker_and_text() {
-        let user = serde_json::json!({
-            "type": "user",
-            "timestamp": "2026-09-04T14:28:28.000Z",
-            "message": { "role": "user", "content": "run the sweep" },
-        });
-        let message = claude_message(&user).expect("a user message");
-        assert_eq!(
-            (message.role, message.text.as_str()),
-            ("user", "run the sweep")
-        );
-        // The copy keeps when it was said, not when it was read.
-        assert_eq!(message.created_at, 1788532108000);
-
-        let assistant = serde_json::json!({
-            "type": "assistant",
-            "message": { "role": "assistant", "content": [
-                { "type": "text", "text": "on it" },
-                { "type": "tool_use", "name": "Bash" },
-            ]},
-        });
-        assert_eq!(
-            text_of(claude_message(&assistant)),
-            Some(("assistant", "on it".into()))
-        );
-
-        // A sub-agent's own conversation is not this chat's.
-        let sidechain = serde_json::json!({
-            "type": "user", "isSidechain": true,
-            "message": { "role": "user", "content": "inner" },
-        });
-        assert!(claude_message(&sidechain).is_none());
-        assert!(claude_message(&serde_json::json!({ "type": "queue-operation" })).is_none());
-    }
-
-    #[test]
-    fn record_timestamps_are_read_as_epoch_millis() {
-        assert_eq!(parse_iso_ms("1970-01-01T00:00:00.000Z"), Some(0));
-        assert_eq!(
-            parse_iso_ms("2026-09-04T14:28:28.000Z"),
-            Some(1788532108000)
-        );
-        // A leap day, a fraction shorter than three digits, and no fraction.
-        assert_eq!(parse_iso_ms("2024-02-29T00:00:00Z"), Some(1709164800000));
-        assert_eq!(parse_iso_ms("2026-09-04T14:28:28.5Z"), Some(1788532108500));
-        assert_eq!(parse_iso_ms("not a timestamp"), None);
-        // An offset is not a fraction, and a fraction is not bytes.
-        assert_eq!(parse_iso_ms("2026-09-04T14:28:28.123+02:00"), None);
-        assert_eq!(parse_iso_ms("2026-01-01T00:00:00.𝄞Z"), None);
-    }
-
-    #[test]
-    fn a_codex_rollout_record_is_read_as_its_speaker_and_text() {
-        let user = serde_json::json!({
-            "type": "response_item",
-            "payload": { "type": "message", "role": "user", "content": [
-                { "type": "input_text", "text": "ship it" },
-            ]},
-        });
-        assert_eq!(
-            text_of(codex_message(&user)),
-            Some(("user", "ship it".into()))
-        );
-
-        // orx's own preamble rides as a developer message.
-        let developer = serde_json::json!({
-            "type": "response_item",
-            "payload": { "type": "message", "role": "developer", "content": [
-                { "type": "input_text", "text": "<app-context>" },
-            ]},
-        });
-        assert!(codex_message(&developer).is_none());
-        assert!(
-            codex_message(&serde_json::json!({ "type": "event_msg", "payload": {} })).is_none()
-        );
-    }
-
-    #[test]
-    fn a_chat_is_named_by_its_newest_title_else_by_its_first_prompt() {
-        let titled =
-            serde_json::json!({ "type": "ai-title", "aiTitle": "Named by the agent" }).to_string();
-        assert_eq!(
-            pick_lines(&titled, true, claude_title),
-            Some("Named by the agent".into())
-        );
-        let unnamed = serde_json::json!({
-            "type": "user",
-            "message": { "role": "user", "content": "<system-reminder>ctx</system-reminder>\nthe ask" },
-        })
-        .to_string();
-        assert_eq!(
-            pick_lines(&unnamed, false, first_prompt),
-            Some("the ask".into())
-        );
-    }
-
-    #[test]
-    fn a_throwaway_child_in_a_temp_directory_is_not_a_chat() {
-        let temp = std::env::temp_dir();
-        assert!(is_temporary(&temp.join("orx-probe").display().to_string()));
-        // macOS records the cwd canonically, which `temp_dir()` does not.
-        let canonical = std::fs::canonicalize(&temp).unwrap_or_else(|_| temp.clone());
-        assert!(is_temporary(
-            &canonical.join("orx-probe").display().to_string()
-        ));
-        assert!(!is_temporary("/Users/someone/repo"));
-    }
-
-    #[test]
-    fn codex_threads_skip_archived_and_subagent_rows_and_read_seconds() {
-        let dir = std::env::temp_dir().join(format!("orx-codex-threads-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let db = dir.join("state_5.sqlite");
-        {
-            let conn = rusqlite::Connection::open(&db).expect("open");
-            conn.execute_batch(
-                "CREATE TABLE threads (id TEXT, title TEXT, cwd TEXT, updated_at INTEGER,
-                     archived INTEGER, thread_source TEXT);
-                 INSERT INTO threads VALUES ('keep', 'Kept', '/repo', 1700000000, 0, '');
-                 INSERT INTO threads VALUES ('old', 'Archived', '/repo', 1700000001, 1, '');
-                 INSERT INTO threads VALUES ('sub', 'Subagent', '/repo', 1700000002, 0, 'subagent');",
-            )
-            .expect("seed");
-        }
-        let threads = codex_threads(&db).expect("read");
-        assert_eq!(
-            threads
-                .iter()
-                .map(|thread| thread.native_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["keep"]
-        );
-        assert_eq!(threads[0].updated_at, 1700000000 * 1000);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

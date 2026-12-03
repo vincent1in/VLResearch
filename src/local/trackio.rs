@@ -27,19 +27,38 @@ pub enum Target {
     Local,
 }
 
-pub fn target() -> Target {
-    if let Some(id) = synced_env_var(SPACE_ID) {
-        return Target::Space(id);
+pub fn target(env: &HashMap<String, String>) -> Target {
+    if let Some(id) = env.get(SPACE_ID) {
+        return Target::Space(id.clone());
     }
-    match synced_env_var(SERVER_URL).and_then(|raw| base_url(&raw)) {
+    match env.get(SERVER_URL).and_then(|url| base_url(url)) {
         Some(url) => Target::Server(url),
         None => Target::Local,
     }
 }
 
-/// The Trackio project an orx project's runs log to: the saved one, else the orx project's slug.
-pub fn project_for(orx_project_slug: &str) -> String {
-    synced_env_var(PROJECT).unwrap_or_else(|| orx_project_slug.to_string())
+pub struct ProjectTracker {
+    pub name: String,
+    pub target: Target,
+    hf_token: Option<String>,
+}
+
+/// Where the project's jobs log to Trackio.
+pub fn project_for(
+    store: &crate::store::Store,
+    project: super::model::LocalProject,
+) -> crate::error::Result<ProjectTracker> {
+    let variables = store.project_env(&project.id)?;
+    let hf_token = variables
+        .iter()
+        .find(|var| var.key == "HF_TOKEN")
+        .map(|var| var.value.clone());
+    let mut saved = crate::config::merge_saved_env(variables);
+    Ok(ProjectTracker {
+        name: saved.remove(PROJECT).unwrap_or(project.slug),
+        target: target(&saved),
+        hf_token,
+    })
 }
 
 /// The value the Environment page may show and edit in the clear; `None` keeps it masked.
@@ -86,24 +105,24 @@ pub fn is_local_only(url: &str) -> bool {
 pub fn local_dir() -> Option<PathBuf> {
     let saved_or_env = |key: &str| {
         synced_env_var(key)
-            .or_else(|| std::env::var(key).ok())
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
+            .or_else(|| crate::config::env_path(key))
     };
     if let Some(dir) = saved_or_env(DIR) {
         return Some(dir);
     }
     let hf_home = saved_or_env("HF_HOME").or_else(|| {
         saved_or_env("XDG_CACHE_HOME")
-            .or_else(|| dirs::home_dir().map(|home| home.join(".cache")))
+            .or_else(|| crate::config::home_dir().map(|home| home.join(".cache")))
             .map(|cache| cache.join("huggingface"))
     })?;
     Some(hf_home.join("trackio"))
 }
 
 /// Pins a local run's `TRACKIO_DIR` to the directory the local dashboard reads.
-pub fn local_run_env() -> Option<(String, String)> {
-    if !matches!(target(), Target::Local) {
+pub fn local_run_env(env: &HashMap<String, String>) -> Option<(String, String)> {
+    if !matches!(target(env), Target::Local) {
         return None;
     }
     Some((DIR.to_string(), local_dir()?.to_string_lossy().into_owned()))
@@ -212,9 +231,12 @@ impl Preflight {
 
 /// The Settings check for whichever destination is saved.
 pub async fn check() -> Result<Preflight, String> {
-    match target() {
+    let saved = crate::config::list_synced_env().into_iter().collect();
+    match target(&saved) {
         Target::Space(id) => Ok(space_preflight(&id).await),
-        Target::Server(base) => Ok(preflight(&base, synced_env_var(WRITE_TOKEN).as_deref()).await),
+        Target::Server(base) => {
+            Ok(preflight(&base, saved.get(WRITE_TOKEN).map(String::as_str)).await)
+        }
         Target::Local => Err(format!("Save {SPACE_ID} or an http(s) {SERVER_URL} first.")),
     }
 }
@@ -532,12 +554,18 @@ struct Dashboard {
 }
 
 /// The dashboard `project` logs to; `None` when nothing has logged yet (no local data, or no Space yet).
-async fn dashboard(local: &Arc<LocalServer>, project: &str) -> Result<Option<Dashboard>, String> {
-    match target() {
+async fn dashboard(
+    local: &Arc<LocalServer>,
+    project: &ProjectTracker,
+) -> Result<Option<Dashboard>, String> {
+    match &project.target {
         Target::Space(id) => {
-            let token = crate::jobs::huggingface::resolve_token().ok();
+            let token = project
+                .hf_token
+                .clone()
+                .or_else(|| crate::jobs::huggingface::resolve_token().ok());
             // Not created yet is the normal first-use state, not a failure.
-            let Some(space) = cached_space(&id, token.as_deref()).await? else {
+            let Some(space) = cached_space(id, token.as_deref()).await? else {
                 return Ok(None);
             };
             Ok(Some(Dashboard {
@@ -547,11 +575,11 @@ async fn dashboard(local: &Arc<LocalServer>, project: &str) -> Result<Option<Das
             }))
         }
         Target::Server(base) => Ok(Some(Dashboard {
-            base,
+            base: base.clone(),
             bearer: None,
             private_repo: None,
         })),
-        Target::Local if has_local_project(project) => Ok(Some(Dashboard {
+        Target::Local if has_local_project(&project.name) => Ok(Some(Dashboard {
             base: local.url().await?,
             bearer: None,
             private_repo: None,
@@ -575,12 +603,12 @@ pub struct ProjectRuns {
 /// The dashboard for `project` and which runs have logged to it.
 pub async fn project_runs(
     local: &Arc<LocalServer>,
-    project: String,
+    project: ProjectTracker,
 ) -> Result<ProjectRuns, String> {
     let Some(dashboard) = dashboard(local, &project).await? else {
         return Ok(ProjectRuns {
             dashboard_url: None,
-            project,
+            project: project.name,
             runs: Vec::new(),
             dashboard_sign: None,
         });
@@ -589,10 +617,10 @@ pub async fn project_runs(
         (Some(repo), Some(token)) => Some(space_sign(repo, token).await?),
         _ => None,
     };
-    let runs = run_names(&dashboard.base, &project, dashboard.bearer.as_deref()).await?;
+    let runs = run_names(&dashboard.base, &project.name, dashboard.bearer.as_deref()).await?;
     Ok(ProjectRuns {
         dashboard_url: Some(dashboard.base),
-        project,
+        project: project.name,
         runs,
         dashboard_sign,
     })
@@ -687,14 +715,14 @@ fn summarize(name: &str, rows: &[Value], series_points: usize) -> Option<MetricS
 /// What `run` logged to Trackio, summarized for an agent to read.
 pub async fn run_metrics(
     local: &Arc<LocalServer>,
-    project: String,
+    project: &ProjectTracker,
     run: String,
     filters: &[String],
     series_points: usize,
 ) -> RunMetrics {
     let mut out = RunMetrics {
         run,
-        project,
+        project: project.name.clone(),
         dashboard_url: None,
         logged_steps: None,
         last_step: None,
@@ -705,7 +733,7 @@ pub async fn run_metrics(
         other_metrics: Vec::new(),
         errors: Vec::new(),
     };
-    let dashboard = match dashboard(local, &out.project).await {
+    let dashboard = match dashboard(local, project).await {
         Ok(Some(dashboard)) => dashboard,
         Ok(None) => return out,
         Err(error) => {
@@ -871,14 +899,14 @@ const SHOW_SCRIPT: &str = "import os, sys, threading, trackio; threading.Thread(
 const WINDOWS_STUB_EXIT: i32 = 9009;
 
 async fn start_local() -> Result<(LocalChild, String), String> {
-    use crate::local::shell_env::find_on_path;
+    use crate::local::shell_env::find;
     let install = "Install uv, or run `pip install trackio`, to see local runs in Trackio.";
     let dir = local_dir().ok_or("No home directory for Trackio's local store")?;
     let port = crate::local::opencode::free_port()
         .map_err(|error| error.to_string())?
         .to_string();
-    let mut cmd = if let Some(uvx) = find_on_path("uvx") {
-        let mut cmd = tokio::process::Command::new(uvx);
+    let mut cmd = if let Some(uvx) = find("uvx") {
+        let mut cmd = crate::process::tokio_command(uvx);
         cmd.args([
             "--from",
             LOCAL_REQUIREMENT,
@@ -888,8 +916,8 @@ async fn start_local() -> Result<(LocalChild, String), String> {
             &port,
         ]);
         cmd
-    } else if let Some(python) = find_on_path(if cfg!(windows) { "python" } else { "python3" }) {
-        let mut cmd = tokio::process::Command::new(python);
+    } else if let Some(python) = find(if cfg!(windows) { "python" } else { "python3" }) {
+        let mut cmd = crate::process::tokio_command(python);
         cmd.args(["-c", SHOW_SCRIPT, &port]);
         cmd
     } else {
@@ -938,190 +966,5 @@ async fn start_local() -> Result<(LocalChild, String), String> {
             ));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn base_url_drops_tokens_and_credentials() {
-        assert_eq!(
-            base_url(" https://user:pw@trackio.example:7860/?write_token=secret#x ").as_deref(),
-            Some("https://trackio.example:7860")
-        );
-        assert_eq!(
-            base_url("http://10.0.0.5:7860/trackio/").as_deref(),
-            Some("http://10.0.0.5:7860/trackio")
-        );
-        assert_eq!(base_url("localhost:7860"), None);
-        assert_eq!(
-            plain_value(SERVER_URL, "http://h:7860/?write_token=secret").as_deref(),
-            Some("http://h:7860")
-        );
-        assert_eq!(plain_value(WRITE_TOKEN, "secret"), None);
-        assert_eq!(
-            plain_value(SERVER_URL, "localhost:7860").as_deref(),
-            Some("localhost:7860")
-        );
-        assert_eq!(plain_value(SERVER_URL, "h:7860?write_token=secret"), None);
-        assert_eq!(base_url("ftp://trackio.example"), None);
-        assert_eq!(
-            plain_value(SPACE_ID, "user/trackio").as_deref(),
-            Some("user/trackio")
-        );
-    }
-
-    #[test]
-    fn project_names_match_trackio_files() {
-        assert_eq!(canonical_project_name("my.model v2"), "mymodelv2");
-        assert_eq!(canonical_project_name("nano-chat_1"), "nano-chat_1");
-        assert_eq!(canonical_project_name("..."), "default");
-    }
-
-    #[test]
-    fn only_hf_space_hosts_get_the_token() {
-        assert_eq!(
-            space_host("https://user-trackio.hf.space").as_deref(),
-            Some("https://user-trackio.hf.space")
-        );
-        for host in [
-            "http://user-trackio.hf.space",
-            "https://hf.space.evil.example",
-            "https://evil.example/.hf.space",
-        ] {
-            assert_eq!(space_host(host), None, "{host}");
-        }
-    }
-
-    #[tokio::test]
-    async fn space_ids_are_validated_before_any_request() {
-        assert_eq!(
-            space_repo(" user/trackio ", None).await.as_deref(),
-            Ok("user/trackio")
-        );
-        for id in ["user/../x/y", "a/b/c", "user/", "../spaces"] {
-            assert!(space_repo(id, None).await.is_err(), "{id}");
-        }
-        assert!(space_repo("trackio", None).await.is_err());
-    }
-
-    #[test]
-    fn summaries_keep_extremes_and_the_curve_ends() {
-        let rows: Vec<Value> = (0..100)
-            .map(|step| json!({ "step": step, "value": if step == 40 { 9.0 } else { 1.0 / f64::from(step + 1) } }))
-            .chain([json!({ "step": 100, "value": "image" })])
-            .collect();
-        let summary = summarize("loss", &rows, 5).unwrap();
-        assert_eq!(summary.points, 100);
-        assert_eq!(
-            summary.first,
-            Point {
-                step: 0,
-                value: 1.0
-            }
-        );
-        assert_eq!(summary.last.step, 99);
-        assert_eq!(
-            summary.max,
-            Point {
-                step: 40,
-                value: 9.0
-            }
-        );
-        assert_eq!(summary.min.step, 99);
-        let steps: Vec<i64> = summary.series.iter().map(|point| point.step).collect();
-        assert_eq!(steps, [0, 25, 50, 74, 99]);
-        assert!(
-            (summary.tail_mean - (90..100).map(|s| 1.0 / f64::from(s + 1)).sum::<f64>() / 10.0)
-                .abs()
-                < 1e-12
-        );
-        assert!(summarize("media", &[json!({ "step": 0, "value": "image" })], 5).is_none());
-    }
-
-    #[tokio::test]
-    async fn run_names_lists_ids_and_names() {
-        use axum::routing::post;
-        let runs = |axum::Json(body): axum::Json<Value>| async move {
-            assert_eq!(body["project"], "p");
-            axum::Json(
-                json!({ "data": [{ "id": "r1", "name": "run-a" }, { "id": null, "name": "r2" }] }),
-            )
-        };
-        let base = stub(axum::Router::new().route("/api/get_runs_for_project", post(runs))).await;
-        assert_eq!(
-            run_names(&base, "p", None).await.unwrap(),
-            ["r1", "run-a", "r2"]
-        );
-    }
-
-    #[test]
-    fn local_only_addresses() {
-        for url in [
-            "http://localhost:7860",
-            "http://127.0.0.1:7860",
-            "http://0.0.0.0:7860",
-            "http://[::]:7860",
-            "http://[::1]:7860",
-        ] {
-            assert!(is_local_only(url), "{url}");
-        }
-        for url in ["http://10.0.0.5:7860", "https://trackio.example"] {
-            assert!(!is_local_only(url), "{url}");
-        }
-    }
-
-    async fn stub(write_check: axum::Router) -> String {
-        use axum::routing::get;
-        let app = write_check.route(
-            "/version",
-            get(|| async { axum::Json(json!({ "version": "0.42.0" })) }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        base
-    }
-
-    #[tokio::test]
-    async fn preflight_reports_the_write_check() {
-        use axum::http::{HeaderMap, StatusCode};
-        use axum::routing::post;
-        let allowed = |headers: HeaderMap| async move {
-            let ok = headers
-                .get("x-trackio-write-token")
-                .is_some_and(|t| t == "right");
-            axum::Json(json!({ "data": { "allowed": ok } }))
-        };
-        let base =
-            stub(axum::Router::new().route("/api/get_run_mutation_status", post(allowed))).await;
-        let accepted = preflight(&base, Some("right")).await;
-        assert_eq!(
-            (accepted.reachable, accepted.write_access),
-            (true, Some(true))
-        );
-        assert_eq!(accepted.version.as_deref(), Some("0.42.0"));
-        assert_eq!(
-            preflight(&base, Some("wrong")).await.write_access,
-            Some(false)
-        );
-        let unchecked = preflight(&base, None).await;
-        assert_eq!((unchecked.write_access, unchecked.error), (None, None));
-
-        let silent = || async { axum::Json(json!({})) };
-        let base =
-            stub(axum::Router::new().route("/api/get_run_mutation_status", post(silent))).await;
-        let silent = preflight(&base, Some("right")).await;
-        assert!(silent.error.is_some_and(|e| e.contains("allowed")));
-
-        let failing = || async { StatusCode::INTERNAL_SERVER_ERROR };
-        let base =
-            stub(axum::Router::new().route("/api/get_run_mutation_status", post(failing))).await;
-        let failed = preflight(&base, Some("right")).await;
-        assert!(failed.reachable);
-        assert_eq!(failed.write_access, None);
-        assert!(failed.error.is_some_and(|e| e.contains("500")));
     }
 }

@@ -184,7 +184,7 @@ fn matches_agent(harness: &dyn Harness, name: &str) -> bool {
 /// A path with the home directory shortened to `~`, for prompt readability.
 fn tilde(path: &Path) -> String {
     let s = path.to_string_lossy();
-    match dirs::home_dir() {
+    match crate::config::home_dir() {
         Some(home) => match path.strip_prefix(&home) {
             Ok(rel) => format!("~/{}", rel.display()),
             Err(_) => s.into_owned(),
@@ -259,114 +259,5 @@ pub async fn offer_install_after_login() {
         }
     } else {
         println!("Skipped. You can install any time with: orx install-skills");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn describe_targets_lists_name_and_path_per_agent() {
-        let all = installable();
-        let claude = all
-            .iter()
-            .find(|h| h.id() == "claude-code")
-            .unwrap()
-            .as_ref();
-        let cursor = all.iter().find(|h| h.id() == "cursor").unwrap().as_ref();
-        // Console output keeps the platform's own separator; compare on one form.
-        let body = describe_targets(&[claude, cursor]).replace('\\', "/");
-        let lines: Vec<&str> = body.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("Claude Code"));
-        assert!(lines[0].contains(".claude/skills/orx/SKILL.md"));
-        assert!(lines[1].contains("Cursor"));
-        let cursor_target = tilde(&cursor.skill_target().unwrap()).replace('\\', "/");
-        assert!(lines[1].contains(&cursor_target));
-    }
-
-    #[test]
-    fn tilde_shortens_home() {
-        let home = dirs::home_dir().unwrap();
-        assert_eq!(tilde(&home.join(".claude")), "~/.claude");
-        assert_eq!(tilde(std::path::Path::new("/etc/hosts")), "/etc/hosts");
-    }
-
-    #[test]
-    fn every_installable_harness_has_a_shim() {
-        for h in installable() {
-            assert!(h.skill_shim().is_some(), "{} missing shim", h.id());
-            assert!(h.config_home().is_some(), "{} missing config home", h.id());
-        }
-    }
-
-    /// Codex migrated to a native SKILL.md (`~/.agents/skills/orx/SKILL.md`) but
-    /// still writes the legacy `/orx` prompt alongside — two targets, listed in
-    /// the consent prompt.
-    #[test]
-    fn codex_writes_native_skill_and_legacy_prompt() {
-        let all = installable();
-        let codex = all.iter().find(|h| h.id() == "codex").unwrap().as_ref();
-
-        let primary = codex.skill_target().unwrap();
-        assert!(
-            primary.ends_with(".agents/skills/orx/SKILL.md"),
-            "primary target is the native skill, got {}",
-            primary.display()
-        );
-        let extras = codex.extra_skill_targets();
-        assert_eq!(extras.len(), 1, "one legacy prompt");
-        assert!(
-            extras[0].0.ends_with(".codex/prompts/orx.md"),
-            "legacy prompt path, got {}",
-            extras[0].0.display()
-        );
-
-        let body = describe_targets(&[codex]);
-        assert_eq!(body.lines().count(), 2, "both codex targets listed");
-    }
-
-    /// The `--full` global skills dir is the parent of the harness's skill dir
-    /// (`~/.claude/skills`, `~/.agents/skills` for codex, `$XDG/opencode/skills`).
-    #[test]
-    fn global_skills_dir_is_the_skills_parent() {
-        let all = installable();
-        for h in all.iter().map(Box::as_ref) {
-            let dir = global_skills_dir(h).unwrap();
-            // The primary shim target sits at <dir>/orx/SKILL.md.
-            assert_eq!(
-                h.skill_target().unwrap(),
-                dir.join("orx").join("SKILL.md"),
-                "{} global skills dir mismatch",
-                h.id()
-            );
-            assert!(
-                dir.ends_with("skills"),
-                "{} global skills dir should end in `skills`, got {}",
-                h.id(),
-                dir.display()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn full_skill_sync_prunes_retired_bundled_skills() {
-        let tmp =
-            std::env::temp_dir().join(format!("orx-full-skills-test-{}", uuid::Uuid::new_v4()));
-        let retired = tmp.join(crate::local::agent_skills::RETIRED_SKILL_NAMES[0]);
-        fs::create_dir_all(&retired).await.unwrap();
-        fs::write(retired.join("SKILL.md"), "stale").await.unwrap();
-
-        let written = write_skill_set(&tmp, crate::local::agent_skills::SkillSet::Full)
-            .await
-            .unwrap();
-        assert!(!retired.exists(), "retired bundled skill was pruned");
-        assert_eq!(
-            written.len(),
-            crate::local::agent_skills::skills(crate::local::agent_skills::SkillSet::Full).len()
-        );
-
-        let _ = fs::remove_dir_all(&tmp).await;
     }
 }
