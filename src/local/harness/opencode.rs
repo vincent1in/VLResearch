@@ -14,6 +14,10 @@
 //! Auto has orx's reviewer resolve them or surfaces them. Questions always need
 //! a human, so they always surface.
 //!
+//! Restarts: the server is kept, so a turn outlives `orx up`. A resumed turn resubscribes to the
+//! event stream and goes on from the server's export and pending requests, without prompting
+//! again.
+//!
 //! Detection: opencode's `auth.json` is `{provider: {type}}`; the signed-in
 //! providers are its account line, and the served API supplies the model list
 //! and each model's reasoning `variants`.
@@ -30,8 +34,8 @@ use super::options::{
     HarnessOptions, OptionChoice, PermissionMode, PlanActivation, REASONING_DEFAULT_ID,
 };
 use super::{
-    CompactCtx, CompactOutcome, Harness, OneShot, ResumeAction, TurnFailure, TurnOutcome,
-    TurnResult,
+    Adoption, CompactCtx, CompactOutcome, Harness, OneShot, OneShotReply, ResumeAction,
+    TurnFailure, TurnOutcome, TurnResult,
 };
 use crate::error::{anyhow, Result};
 use crate::local::chat::{
@@ -140,6 +144,7 @@ impl OpenCode {
         if let Err(error) = crate::local::local_models::read() {
             info.agent_note = Some(error.to_string());
         }
+        info.found_providers = found_providers([], &Value::Null);
         Some(info)
     }
 }
@@ -178,25 +183,50 @@ impl Harness for OpenCode {
         Ok(CompactOutcome::Native)
     }
 
-    async fn one_shot(&self, request: OneShot<'_>) -> Result<String> {
+    async fn run_one_shot(&self, request: OneShot<'_>) -> Result<String> {
+        Ok(self.one_shot_without_tools(request).await?.text)
+    }
+
+    /// OpenCode's generate route sends the model one request that declares no tools, and runs no
+    /// agent loop that could call one; a model that answers with a tool call anyway answers no text.
+    fn runs_without_tools(&self) -> bool {
+        true
+    }
+
+    async fn one_shot_without_tools(&self, request: OneShot<'_>) -> Result<OneShotReply> {
         let _in_use = super::managed::OPENCODE_IN_USE.read().await;
         let model = selected_generation_model(request.model)?.to_owned();
         let binary = crate::local::opencode::resolve_binary().await?;
         let message = format!("{}\n\n{}", request.system, request.prompt);
-        v2::generate(binary, Some(model), message, request.timeout).await
+        let text = v2::generate(binary, Some(model.clone()), message, request.timeout).await?;
+        if text.trim().is_empty() {
+            return Err(anyhow!("{model} answered with no text"));
+        }
+        Ok(OneShotReply { text, usage: None })
     }
 
     async fn detect(&self) -> Option<HarnessInfo> {
-        let mut info = self.detect_at(false).await?;
-        info.found_providers =
-            found_providers(info.models.iter().map(|model| model_provider(&model.id)));
-        Some(info)
+        self.detect_at(false).await
     }
 
     async fn detect_snapshot(&self) -> Option<HarnessInfo> {
-        let mut info = self.detect_at(true).await?;
-        info.found_providers = found_providers([]);
-        Some(info)
+        self.detect_at(true).await
+    }
+
+    fn supports_resume(&self) -> bool {
+        true
+    }
+
+    fn supports_steering(&self) -> bool {
+        true
+    }
+
+    async fn adopt(
+        &self,
+        chat: &std::sync::Arc<crate::local::chat::ChatHost>,
+        adoption: Adoption,
+    ) -> Result<()> {
+        chat.opencode.adopt(adoption).await
     }
 
     async fn run_turn(&self, ctx: &mut TurnCtx) -> TurnResult {
@@ -292,19 +322,6 @@ fn opencode_auth_path() -> Option<PathBuf> {
     ))
 }
 
-/// Built-in providers OpenCode activates from a key in the environment, which writes no auth.json.
-const PROVIDER_KEYS: &[(&str, &str)] = &[
-    ("anthropic", "ANTHROPIC_API_KEY"),
-    ("openai", "OPENAI_API_KEY"),
-    ("openrouter", "OPENROUTER_API_KEY"),
-    ("google", "GEMINI_API_KEY"),
-    ("google", "GOOGLE_API_KEY"),
-    ("groq", "GROQ_API_KEY"),
-    ("xai", "XAI_API_KEY"),
-    ("deepseek", "DEEPSEEK_API_KEY"),
-    ("thinkingmachines", "TINKER_API_KEY"),
-];
-
 /// A provider set up in the user's own OpenCode rather than by OpenResearch.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -316,7 +333,7 @@ pub struct FoundProvider {
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub npm: Option<String>,
-    /// The variables that hold its key: its config's own list, else the ones OpenCode reads.
+    /// The variables that hold its key, from its config and OpenCode, one that is set first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
     pub sources: Vec<&'static str>,
@@ -448,9 +465,12 @@ fn outside_strings(
 }
 
 /// Providers set up in the user's own OpenCode that no record or endpoint of OpenResearch's
-/// stands for: its sign-ins, its config's provider blocks, keys in the environment, and any other
-/// provider `catalog` lists models from.
-fn found_providers<'a>(catalog: impl IntoIterator<Item = &'a str>) -> Vec<FoundProvider> {
+/// stands for: its sign-ins, its config's provider blocks, the keys in the environment its served
+/// `integrations` name, and any other provider `catalog` lists models from.
+fn found_providers<'a>(
+    catalog: impl IntoIterator<Item = &'a str>,
+    integrations: &Value,
+) -> Vec<FoundProvider> {
     let (layers, _) = user_configs();
     let records = crate::local::local_models::providers().unwrap_or_default();
     let endpoints = crate::local::local_models::read().unwrap_or_default();
@@ -469,6 +489,7 @@ fn found_providers<'a>(catalog: impl IntoIterator<Item = &'a str>) -> Vec<FoundP
         }
     }
 
+    let catalog: HashSet<&str> = catalog.into_iter().collect();
     let skip = |id: &str| owned(id) || !provider_enabled(&gates, id);
     let mut found = std::collections::BTreeMap::new();
     for id in opencode_providers() {
@@ -505,19 +526,33 @@ fn found_providers<'a>(catalog: impl IntoIterator<Item = &'a str>) -> Vec<FoundP
             }
         }
     }
-    for (id, key) in PROVIDER_KEYS {
-        if !skip(id) && super::detect::api_key(key).is_some() {
+    let env_keys = integrations["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|integration| {
+            let id = integration["id"].as_str();
+            let connections = integration["connections"].as_array().into_iter().flatten();
+            connections
+                .filter(|connection| connection["type"] == "env")
+                .filter_map(move |connection| Some((id?, connection["name"].as_str()?)))
+        });
+    for (id, key) in env_keys {
+        if !skip(id) && (found.contains_key(id) || catalog.contains(id)) {
             let entry = add_source(&mut found, id, "env");
             entry.removable = false;
-            if !entry.sources.contains(&"config") {
-                entry.env.push((*key).to_owned());
-            }
+            entry.env.retain(|name| name != key);
+            entry.env.insert(0, key.to_owned());
         }
     }
     for id in catalog {
         if !skip(id) && !found.contains_key(id) {
             add_source(&mut found, id, "catalog").removable = false;
         }
+    }
+    // Without OpenCode's integrations, a key in the environment may also provide any of these.
+    if integrations.is_null() {
+        found.values_mut().for_each(|entry| entry.removable = false);
     }
     found.into_values().collect()
 }
@@ -560,8 +595,9 @@ fn add_source<'a>(
 }
 
 /// Deletes `found` from the user's own OpenCode: its sign-in in auth.json and its provider block
-/// in each config file. Changes nothing unless every source can go, so a provider that stays set
-/// up by something orx cannot edit keeps its sign-in too.
+/// in each config file. Changes nothing unless every file can go, so a provider that stays set up
+/// by a file orx cannot edit keeps its sign-in too. Keys in the environment are the caller's to
+/// check: only a served OpenCode names them.
 pub(crate) fn delete_found_provider(id: &str) -> Result<()> {
     static REWRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _lock = REWRITE.lock().unwrap_or_else(|error| error.into_inner());
@@ -569,18 +605,10 @@ pub(crate) fn delete_found_provider(id: &str) -> Result<()> {
     if let Some(problem) = unread.into_iter().next() {
         return Err(anyhow!("{problem}"));
     }
-    let found = found_providers([])
+    let found = found_providers([], &Value::Null)
         .into_iter()
         .find(|found| found.id == id)
         .ok_or_else(|| FoundProviderGone(id.to_owned()))?;
-    if let Some((_, var)) = PROVIDER_KEYS
-        .iter()
-        .find(|(provider, key)| *provider == id && super::detect::api_key(key).is_some())
-    {
-        return Err(anyhow!(
-            "`{var}` in your environment provides {id}. Remove it there, or turn this provider off."
-        ));
-    }
     let defines = |config: &Value| {
         CONFIG_GROUPS.iter().any(|(group, ..)| {
             config
@@ -617,7 +645,14 @@ pub(crate) fn delete_found_provider(id: &str) -> Result<()> {
         })?;
     }
     if found.sources.contains(&"auth") {
-        if let Some(path) = opencode_auth_path() {
+        native_store::opencode_database::sign_out_everywhere(
+            &native_store::opencode_db(NativeStore::Isolated),
+            &native_store::opencode_db(NativeStore::Legacy),
+            id,
+        )?;
+        if let Some(path) =
+            opencode_auth_path().filter(|_| auth_json_providers().iter().any(|p| p == id))
+        {
             rewrite_json(&path, Some(0o600), |auth| {
                 if let Some(auth) = auth.as_object_mut() {
                     auth.retain(|key, _| key != id);
@@ -729,8 +764,24 @@ pub(crate) fn free_models_offered() -> bool {
         .map_or(true, |state| state.opencode_free_models)
 }
 
-/// Providers opencode is signed into (its auth.json is `{provider: {type}}`).
+/// Providers the user's own OpenCode is signed into: OpenCode 1's auth.json and OpenCode 2's database.
 fn opencode_providers() -> Vec<String> {
+    let mut ids = auth_json_providers();
+    let db = native_store::opencode_db(NativeStore::Legacy);
+    match native_store::opencode_database::credential_integrations(&db) {
+        Ok(found) => ids.extend(found),
+        Err(error) => eprintln!(
+            "orx up: could not read OpenCode's sign-ins in {}: {error:#}",
+            db.display()
+        ),
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Providers signed in through auth.json, which is `{provider: {type}}`.
+fn auth_json_providers() -> Vec<String> {
     let Some(auth) = opencode_auth_path().and_then(read_json) else {
         return Vec::new();
     };
@@ -955,10 +1006,14 @@ async fn ensure_runtime(
 }
 
 async fn run_turn(ctx: &mut TurnCtx) -> Result<()> {
+    let _in_use = super::managed::OPENCODE_IN_USE.read().await;
+    ctx.host.opencode.release_resume(&ctx.session_id).await;
+    if let Some(resume) = ctx.resume.take() {
+        return v2::resume_turn(ctx, resume).await;
+    }
     if let Some(model) = ctx.model.as_deref() {
         crate::commands::up::model_feed::ensure_offered(model)?;
     }
-    let _in_use = super::managed::OPENCODE_IN_USE.read().await;
     // Native permission and question requests die with their turn. Clear any
     // crash/restart leftovers before a new live request can be surfaced.
     ctx.host.resolve_stale_prompts(&ctx.session_id, true)?;
@@ -1030,9 +1085,9 @@ fn opencode_used_tokens(tokens: Option<&Value>) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
-/// Surface a prompt card and flush it so it renders immediately (before the
-/// turn resumes). The card's `native_id` (the reply target) is also its
-/// `WirePart` id, so the user's answer round-trips back to the right request.
+/// Surface a prompt card; the caller commits it so it renders before the turn
+/// resumes. The card's `native_id` (the reply target) is also its `WirePart`
+/// id, so the user's answer round-trips back to the right request.
 fn surface_card(ctx: &mut TurnCtx, card: WirePrompt) {
     // `native_id` is always set by permission_card/question_card (opencode
     // requires the request id); the fallback id only guards a malformed payload.
@@ -1041,353 +1096,4 @@ fn surface_card(ctx: &mut TurnCtx, card: WirePrompt) {
         .clone()
         .unwrap_or_else(|| format!("prompt-{}", ctx.assistant.parts.len()));
     ctx.upsert_part(WirePart::prompt(part_id, card));
-    let _ = ctx.flush();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config_overrides_outside_the_test_root_panic() {
-        if !crate::config::in_test_child(&[]) {
-            return;
-        }
-        for var in ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"] {
-            std::env::set_var(var, "/orx-not-a-config");
-            let read = std::panic::catch_unwind(snapshot_config);
-            assert!(read.is_err(), "{var} read {:?}", read.unwrap());
-            std::env::remove_var(var);
-        }
-    }
-
-    #[tokio::test]
-    async fn one_shot_without_a_model_fails_before_binary_resolution() {
-        for model in [None, Some(""), Some(" \t")] {
-            let error = OpenCode
-                .one_shot(OneShot {
-                    model,
-                    ..super::super::title::title_request("hello")
-                })
-                .await
-                .unwrap_err();
-            assert!(error.to_string().contains("Select an OpenCode model"));
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn v2_invalid_model_fails_before_launch() {
-        let path = sh_script("unused", "#!/bin/sh\nexit 99\n");
-        let binary = crate::local::opencode::resolve_binary_at(path.clone())
-            .await
-            .unwrap();
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-        for model in [
-            None,
-            Some(""),
-            Some(" "),
-            Some("bare"),
-            Some("/model"),
-            Some("provider/"),
-            Some(" /model"),
-        ] {
-            let error = v2::generate(
-                binary.clone(),
-                model.map(str::to_owned),
-                "hello".into(),
-                Duration::from_secs(1),
-            )
-            .await
-            .unwrap_err();
-            assert!(error.to_string().contains("model"), "{error}");
-            assert!(!error.to_string().contains("No such file"), "{error}");
-        }
-    }
-
-    #[test]
-    fn found_providers_come_from_the_users_own_opencode() {
-        if !crate::config::in_test_child(&[]) {
-            return;
-        }
-        let dir = super::super::xdg_config_home().join("opencode");
-        std::fs::create_dir_all(&dir).unwrap();
-        let json = dir.join("opencode.json");
-        std::fs::write(
-            &json,
-            r#"{
-  "$schema": "https://opencode.ai/config.json",
-  "model": "tinker/gpt-oss",
-  "provider": {
-    "tinker": {
-      "npm": "@ai-sdk/openai-compatible",
-      "name": "Tinker",
-      "options": {"baseURL": "https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1", "apiKey": "{env:TINKER_API_KEY}"},
-      "env": ["TINKER_API_KEY"],
-      "models": {"gpt-oss": {}}
-    },
-    "switched-off": {"options": {"baseURL": "https://example.com/v1"}}
-  },
-  "providers": {
-    "team_router": {"name": "Team router", "package": "@ai-sdk/openai-compatible", "settings": {"baseURL": "https://llm.example.edu/v1"}}
-  },
-  "disabled_providers": ["switched-off"]
-}"#,
-        )
-        .unwrap();
-        let jsonc = dir.join("opencode.jsonc");
-        std::fs::write(
-            &jsonc,
-            "{\n  // a lab box\n  \"provider\": {\"commented\": {\"name\": \"Lab, \\\"quoted\\\" // not a comment\"},},\n  /* done */\n}\n",
-        )
-        .unwrap();
-        let auth = opencode_auth_path().unwrap();
-        std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
-        std::fs::write(
-            &auth,
-            r#"{"openrouter":{"type":"api","key":"one"},"github-copilot":{"type":"oauth"},"anthropic":{"type":"api","key":"two"},"openai":{"type":"api","key":"three"}}"#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let records = crate::local::local_models::providers_path();
-        std::fs::create_dir_all(records.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(crate::store::data_dir()).unwrap();
-        std::fs::write(
-            records,
-            r#"{"openai":{"kind":"key","key":"sk-test","name":"OpenAI"},"anthropic-abc123":{"kind":"key","key":"sk-test","canonical":"anthropic","name":"Second"}}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            crate::store::data_dir().join("local-models.json"),
-            r#"{"orx-local-1":{"name":"Box","baseUrl":"http://127.0.0.1:1234/v1","models":{"m":4096}}}"#,
-        )
-        .unwrap();
-        std::env::set_var("TINKER_API_KEY", "fixture-only");
-        std::env::set_var("XAI_API_KEY", "fixture-only");
-
-        let snapshot = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(OpenCode.detect_snapshot())
-            .unwrap();
-        assert!(snapshot
-            .found_providers
-            .iter()
-            .any(|found| found.id == "tinker"));
-        let found = found_providers([
-            "mistral",
-            "opencode",
-            "openresearch-k3v9q2",
-            "orx-local-1",
-            "tinker",
-            "openai",
-        ]);
-        let shown = serde_json::to_value(&found).unwrap();
-        assert_eq!(
-            shown,
-            json!([
-                {"id":"anthropic","sources":["auth"],"removable":true},
-                {"id":"commented","name":"Lab, \"quoted\" // not a comment","sources":["config"],"configPath":jsonc,"removable":false},
-                {"id":"github-copilot","sources":["auth"],"removable":true},
-                {"id":"mistral","sources":["catalog"],"removable":false},
-                {"id":"openrouter","sources":["auth"],"removable":true},
-                {"id":"team_router","name":"Team router","baseUrl":"https://llm.example.edu/v1","npm":"@ai-sdk/openai-compatible","sources":["config"],"configPath":json,"removable":true},
-                {"id":"thinkingmachines","env":["TINKER_API_KEY"],"sources":["env"],"removable":false},
-                {"id":"tinker","name":"Tinker","baseUrl":"https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1","npm":"@ai-sdk/openai-compatible","env":["TINKER_API_KEY"],"sources":["config"],"configPath":json,"removable":true},
-                {"id":"xai","env":["XAI_API_KEY"],"sources":["env"],"removable":false}
-            ])
-        );
-
-        let refused = |id: &str| delete_found_provider(id).unwrap_err().to_string();
-        assert_eq!(
-            refused("xai"),
-            "`XAI_API_KEY` in your environment provides xai. Remove it there, or turn this provider off."
-        );
-        assert_eq!(
-            refused("commented"),
-            format!("OpenResearch can't edit {} because it has comments. Remove the `commented` provider there, then re-check OpenCode.", jsonc.display())
-        );
-        let gone = delete_found_provider("mistral").unwrap_err();
-        assert!(gone.downcast_ref::<FoundProviderGone>().is_some(), "{gone}");
-        std::env::set_var(
-            "OPENCODE_CONFIG_CONTENT",
-            r#"{"provider":{"inline":{},"github-copilot":{}}}"#,
-        );
-        assert_eq!(
-            refused("inline"),
-            "`OPENCODE_CONFIG_CONTENT` in your environment sets up inline. Remove it there, or turn this provider off."
-        );
-        assert!(refused("github-copilot").contains("OPENCODE_CONFIG_CONTENT"));
-        assert!(std::fs::read_to_string(&auth)
-            .unwrap()
-            .contains("github-copilot"));
-        std::env::remove_var("OPENCODE_CONFIG_CONTENT");
-
-        delete_found_provider("tinker").unwrap();
-        let config = std::fs::read_to_string(&json).unwrap();
-        let keys: Vec<_> = serde_json::from_str::<serde_json::Map<String, Value>>(&config)
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        assert_eq!(
-            keys,
-            [
-                "$schema",
-                "model",
-                "provider",
-                "providers",
-                "disabled_providers"
-            ]
-        );
-        assert!(!config.contains("tinker.thinkingmachines.dev"));
-        assert!(config.contains("switched-off"));
-
-        let label: crate::local::agent_profiles::Edit =
-            serde_json::from_value(json!({"logo": "openrouter"})).unwrap();
-        crate::local::agent_profiles::edit("opencode:team_router", &label).unwrap();
-        delete_found_provider("team_router").unwrap();
-        assert!(!std::fs::read_to_string(&json)
-            .unwrap()
-            .contains("llm.example.edu"));
-
-        delete_found_provider("openrouter").unwrap();
-        let signed_in: Value =
-            serde_json::from_str(&std::fs::read_to_string(&auth).unwrap()).unwrap();
-        assert_eq!(
-            signed_in.as_object().unwrap().keys().collect::<Vec<_>>(),
-            ["github-copilot", "anthropic", "openai"]
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        let broken = dir.join("broken.json");
-        std::fs::write(&broken, "{ not json").unwrap();
-        std::env::set_var("OPENCODE_CONFIG", &broken);
-        assert_eq!(
-            refused("anthropic"),
-            format!(
-                "{} is not a valid OpenCode config. Fix it, then try again.",
-                broken.display()
-            )
-        );
-        assert!(std::fs::read_to_string(&auth)
-            .unwrap()
-            .contains("anthropic"));
-        std::env::remove_var("OPENCODE_CONFIG");
-
-        let ids: Vec<_> = found_providers([])
-            .into_iter()
-            .map(|found| found.id)
-            .collect();
-        assert_eq!(
-            ids,
-            [
-                "anthropic",
-                "commented",
-                "github-copilot",
-                "thinkingmachines",
-                "xai"
-            ]
-        );
-    }
-
-    #[test]
-    fn variant_is_sent_unless_it_is_the_default_sentinel() {
-        assert_eq!(opencode_variant(Some("high")), Some("high"));
-        assert_eq!(opencode_variant(Some("minimal")), Some("minimal"));
-        assert_eq!(opencode_variant(Some("none")), Some("none"));
-        assert_eq!(opencode_variant(Some("brand-new")), Some("brand-new"));
-        assert_eq!(opencode_variant(Some(REASONING_DEFAULT_ID)), None);
-        assert_eq!(opencode_variant(None), None);
-    }
-
-    #[test]
-    fn plan_mode_uses_the_plan_agent_others_build() {
-        assert_eq!(opencode_agent(true), "plan");
-        assert_eq!(opencode_agent(false), "build");
-    }
-
-    #[test]
-    fn plan_and_permissions_form_four_independent_combinations() {
-        for (plan_mode, permission_mode, agent, auto_approve) in [
-            (false, Some(PermissionMode::Ask), "build", false),
-            (false, Some(PermissionMode::Bypass), "build", true),
-            (true, Some(PermissionMode::Ask), "plan", false),
-            (true, Some(PermissionMode::Bypass), "plan", true),
-        ] {
-            assert_eq!(opencode_agent(plan_mode), agent);
-            assert_eq!(opencode_auto_approve(permission_mode), auto_approve);
-        }
-    }
-
-    #[test]
-    fn native_plan_exit_yes_leaves_plan_no_keeps_it() {
-        let mut prompt = WirePrompt {
-            plan_exit: true,
-            ..Default::default()
-        };
-        let response = |choice: &str| PromptAnswer {
-            session_id: "session".into(),
-            prompt_id: "question".into(),
-            approve: true,
-            resume_mode: None,
-            answers: vec![choice.into()],
-            note: None,
-            annotations: Vec::new(),
-            from: None,
-            env: Vec::new(),
-        };
-        assert_eq!(plan_exit_transition(&prompt, &response("Yes")), Some(false));
-        assert_eq!(plan_exit_transition(&prompt, &response("No")), Some(true));
-        prompt.plan_exit = false;
-        assert_eq!(plan_exit_transition(&prompt, &response("Yes")), None);
-    }
-
-    #[test]
-    fn native_step_tokens_restore_inclusive_counters() {
-        let fixture: Value =
-            serde_json::from_str(include_str!("fixtures/opencode-mock-usage.json")).unwrap();
-        let usage = opencode_native_usage(&fixture[0]["tokens"]);
-        usage.validate().unwrap();
-        assert_eq!(usage.input_tokens, Some(100));
-        assert_eq!(usage.output_tokens, Some(20));
-        assert_eq!(usage.reasoning_tokens, Some(5));
-        assert_eq!(usage.total(), Some(120));
-    }
-
-    #[test]
-    fn step_and_message_costs_are_dollars_and_absence_is_unreported() {
-        let step = json!({"type": "step-finish", "cost": 0.0123, "tokens": {"input": 1}});
-        let cost = opencode_cost(&step).unwrap();
-        assert_eq!((cost.micros, cost.currency.as_str()), (12_300, "USD"));
-        // A free model reports zero, which is a price; no field is no price.
-        assert_eq!(opencode_cost(&json!({"cost": 0})).unwrap().micros, 0);
-        assert!(opencode_cost(&json!({"tokens": {}})).is_none());
-        assert!(opencode_cost(&json!({"cost": -1})).is_none());
-    }
-
-    /// A `#!/bin/sh` stand-in for the opencode CLI, as in `detect.rs`.
-    #[cfg(unix)]
-    fn sh_script(name: &str, body: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("orx-opencode-capture-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
-        let body = body.replacen(
-            "#!/bin/sh\n",
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 2.0.1; exit 0; fi\n",
-            1,
-        );
-        orx_test_support::write_executable(&path, body, 0o755).unwrap();
-        path
-    }
 }

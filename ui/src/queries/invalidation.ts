@@ -1,8 +1,14 @@
 import type { WorkspaceClient } from "./client";
-import type { Query, QueryFilters } from "@tanstack/react-query";
-import type { ChatSession, Experiment, Run } from "../api";
+import type { InfiniteData, Query, QueryClient, QueryFilters, QueryKey } from "@tanstack/react-query";
+import type { ChatSession, Experiment, Run, SidebarChatPage } from "../api";
 
 import { markLiveUpdate } from "./live";
+
+/** Whether this workspace's server streams sidebar cards, judged by the `totals` its pages carry. */
+export function streamsSidebarRows(client: QueryClient, scope: QueryKey) {
+  return client.getQueriesData<InfiniteData<SidebarChatPage>>({ queryKey: [...scope, "listSidebarChatSessions"] })
+    .some(([, data]) => data?.pages[0]?.totals !== undefined);
+}
 
 export const isCommit = (ref: unknown) => typeof ref === "string" && /^[0-9a-f]{40}$/i.test(ref);
 
@@ -21,7 +27,7 @@ export function isImmutableQuery(query: Query) {
 const fileBodies = ["resolvedFile", "getProjectFile", "getArtifactFileText", "getArtifactFileMetadata"];
 
 export const artifactFamilies = ["getArtifacts", "getArtifactFileText", "getArtifactFileMetadata"];
-export const liveFamilies = ["getSessionExperiments", "getSubagentTranscript", "listChatShownRuns", "getRunMonitor", "listProjects", "listProjectActivity", "listSidebarChatSessions", "listExperiments", "listRuns", "listChatSessions", "getChatMessages", "getHarnesses", "getUpdateStatus", "getUsage", ...artifactFamilies, ...fileBodies, "getAbsoluteFile", "fileVersion", "getCodeTree", "getSessionWorktree", "getRunDiff", "getExperimentDiff", "listEngineHosts"];
+export const liveFamilies = ["getSessionExperiments", "getSubagentTranscript", "listChatShownRuns", "getChatReport", "getRunMonitor", "listProjects", "listProjectActivity", "listSidebarChatSessions", "listExperiments", "listRuns", "listChatSessions", "getChatMessages", "getHarnesses", "getUpdateStatus", "getUsage", ...artifactFamilies, ...fileBodies, "getAbsoluteFile", "fileVersion", "getCodeTree", "getSessionWorktree", "getRunDiff", "getExperimentDiff", "listEngineHosts"];
 
 const settingsFamilies: Record<string, readonly string[]> = {
   hf: ["getHfSettings", "getComputeSettings", "getEnvVars", "getTrackioRuns"],
@@ -61,23 +67,26 @@ export function createInvalidation(client: WorkspaceClient) {
         // Keep cold-read callers alive, then repair their pre-gap snapshot once it lands.
         repairAgain = queryClient.getQueryCache().findAll({ queryKey: scope, type: "active" }).some((query) =>
           liveFamilies.includes(String(query.queryKey[2])) && !isImmutableQuery(query) && query.state.data === undefined && query.state.fetchStatus === "fetching");
-        await invalidateFamilies(liveFamilies, scope);
+        await queryClient.invalidateQueries(familyFilters(liveFamilies, scope));
       }
     })().finally(() => { repairing = undefined; });
     return repairing;
   }
 
+  const familyFilters = (families: readonly string[], scope = workspaceScope(), predicate?: QueryFilters["predicate"]) => ({
+    queryKey: scope,
+    predicate: (query: Query) => families.includes(String(query.queryKey[2])) && !isImmutableQuery(query) && (!predicate || predicate(query)),
+  });
+
+  // Neither call rejects: a failed refetch lands on its query, where the view that reads it reports it.
   function invalidateFamilies(families: readonly string[], scope = workspaceScope(), predicate?: QueryFilters["predicate"], cancelReads = false) {
     if (!isCurrentScope(scope)) return;
-    const filters = {
-      queryKey: scope,
-      predicate: (query: Query) => families.includes(String(query.queryKey[2])) && !isImmutableQuery(query) && (!predicate || predicate(query)),
-    };
+    const filters = familyFilters(families, scope, predicate);
     if (cancelReads) {
       void queryClient.cancelQueries(filters).then(() => {
         if (isCurrentScope(scope)) void queryClient.invalidateQueries(filters);
       });
-    } else return queryClient.invalidateQueries(filters);
+    } else void queryClient.invalidateQueries(filters);
   }
 
   function invalidateProjectFiles(
@@ -123,7 +132,7 @@ export function createInvalidation(client: WorkspaceClient) {
     deletedSessionIds.add(sessionId);
     markLiveUpdate(queryClient, [...scope, "listChatSessions"], sessionId);
     queryClient.setQueriesData<ChatSession[]>({ queryKey: [...scope, "listChatSessions"] }, (rows) => rows?.filter((row) => row.id !== sessionId));
-    for (const family of ["getChatMessages", "getSessionWorktree", "getSessionExperiments"]) void cancelAndRemove({ queryKey: [...scope, family, sessionId] });
+    for (const family of ["getChatMessages", "getChatReport", "getSessionWorktree", "getSessionExperiments"]) void cancelAndRemove({ queryKey: [...scope, family, sessionId] });
   }
 
   function removeProject(projectId: string) {
@@ -152,8 +161,9 @@ export function createInvalidation(client: WorkspaceClient) {
       invalidate(["listRemoteSessions", "getRuntime"], scope);
       return;
     }
+    if (/^\/api\/chat\/sessions\/[^/]+\/report\//.test(path)) return;
     if (path.startsWith("/api/chat/")) {
-      invalidate(["listSidebarChatSessions"], scope);
+      if (!streamsSidebarRows(queryClient, scope)) invalidate(["listSidebarChatSessions"], scope);
       // An env card's answer saves variables.
       if (path.endsWith("/respond")) invalidate(["getEnvVars"], scope);
       if (path === "/api/chat/sessions") invalidate(["getProjectStarterPrompts", "listProjectActivity"], scope);

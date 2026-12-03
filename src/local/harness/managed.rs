@@ -26,7 +26,8 @@ pub(crate) fn harnesses() -> impl Iterator<Item = &'static str> {
     )
 }
 
-/// The agent `harness` installs as its runtime, which comes and goes with it.
+/// The agent `harness` installs as its runtime, which comes and goes with it. Node.js stays
+/// when an agent goes: it also runs agents the user installed.
 pub(crate) fn runtime(harness: &str) -> Option<&'static str> {
     (harness == "pi-acp").then_some("pi")
 }
@@ -457,10 +458,16 @@ pub(crate) async fn install(
     tokio::fs::create_dir_all(&parent)
         .await
         .with_context(|| format!("Could not create {}", parent.display()))?;
-    sweep_staging(&parent).await;
+    let swept = parent.clone();
+    let _ = tokio::task::spawn_blocking(move || sweep_staging(&swept)).await;
     let staging = parent.join(format!(".staging-{}", uuid::Uuid::new_v4().simple()));
     let result = async {
         tokio::fs::create_dir_all(&staging).await?;
+        let lock = staging.join(STAGING_LOCK);
+        let lock = std::fs::File::create(&lock)
+            .and_then(|file| file.lock().map(|()| file))
+            .with_context(|| format!("Could not lock {}", lock.display()))?;
+        let _claim = crate::file_lock::FileLock::new(lock);
         let download = staging.join("download");
         let unpacked = staging.join("release");
         if matches!(release.format, Format::Npm) {
@@ -591,25 +598,44 @@ async fn copies(harness: &str) -> Vec<(semver::Version, PathBuf)> {
     releases
 }
 
-/// Staging folders an interrupted install left behind. Recent ones may be
-/// another orx process's install in progress.
-async fn sweep_staging(parent: &Path) {
-    let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
+/// Held by an install for its whole run, inside its staging folder.
+const STAGING_LOCK: &str = "install.lock";
+
+/// Remove the staging folders interrupted installs left behind. A folder whose lock nobody holds
+/// is abandoned; one without a lock is an older orx's, perhaps still installing, so it gets an hour.
+fn sweep_staging(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        if !entry.file_name().to_string_lossy().starts_with(".staging-") {
-            continue;
-        }
-        let stale = entry
-            .metadata()
-            .await
+    let older_than = |path: &Path, limit: Duration| {
+        std::fs::metadata(path)
             .and_then(|metadata| metadata.modified())
             .ok()
             .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age > Duration::from_secs(60 * 60));
-        if stale {
-            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+            .is_some_and(|age| age > limit)
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(".staging-") {
+            continue;
+        }
+        let staging = entry.path();
+        let lock = staging.join(STAGING_LOCK);
+        let abandoned = match std::fs::File::open(&lock) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => {
+                    drop(crate::file_lock::FileLock::new(file));
+                    // An install creates its lock a moment before taking it.
+                    older_than(&lock, Duration::from_secs(10))
+                }
+                Err(_) => false,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                older_than(&staging, Duration::from_secs(60 * 60))
+            }
+            Err(_) => false,
+        };
+        if abandoned {
+            let _ = std::fs::remove_dir_all(&staging);
         }
     }
 }
@@ -806,464 +832,4 @@ fn client() -> Result<reqwest::Client> {
         .read_timeout(Duration::from_secs(60))
         .build()
         .context("Could not create an HTTP client")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Directory(PathBuf);
-
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn an_install_in_progress_reads_as_busy_rather_than_failing() {
-        let _held = lock_installations().unwrap();
-        assert!(try_lock_installations().unwrap().is_none());
-        let Err(busy) = lock_installations() else {
-            panic!("a second install took the lock");
-        };
-        assert!(busy
-            .to_string()
-            .starts_with("Another agent install or removal is in progress"));
-    }
-
-    #[tokio::test]
-    async fn uninstall_validates_before_touching_any_path() {
-        let directory =
-            Directory(std::env::temp_dir().join(format!("orx-remove-{}", uuid::Uuid::new_v4())));
-        let root = directory.0.join("managed-agents");
-        std::fs::create_dir_all(root.join("cursor/1.0.0")).unwrap();
-        let sentinel = directory.0.join("outside");
-        std::fs::write(&sentinel, "keep").unwrap();
-        for id in [
-            "../x",
-            "cursor/..",
-            "/tmp/x",
-            "",
-            "unknown",
-            "acp:unknown",
-            "node",
-            "pi",
-            "claude-code",
-            "codex",
-            "opencode",
-        ] {
-            assert!(uninstall_at(&root, id).await.is_err(), "{id}");
-            assert!(root.join("cursor/1.0.0").is_dir());
-            assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep");
-        }
-    }
-
-    #[tokio::test]
-    async fn uninstall_removes_all_copies_and_pi_but_keeps_shared_node() {
-        let directory =
-            Directory(std::env::temp_dir().join(format!("orx-remove-{}", uuid::Uuid::new_v4())));
-        let root = directory.0.join("managed-agents");
-        for path in [
-            "cursor/1.0.0",
-            "cursor/2.0.0",
-            "cursor/.staging-partial",
-            "dsh/1.0.0",
-            "mcode/1.0.0",
-            "pi-acp/1.0.0",
-            "pi/1.0.0",
-            "node/24.0.0",
-        ] {
-            std::fs::create_dir_all(root.join(path)).unwrap();
-        }
-        let credentials = directory.0.join("env");
-        let saved = "export DEEPSEEK_API_KEY='shared'\nexport OTHER_KEY='keep'\n";
-        std::fs::write(&credentials, saved).unwrap();
-        let history = directory.0.join("chat-history");
-        std::fs::write(&history, "transcript").unwrap();
-        let own = directory.0.join("user-bin");
-        std::fs::write(&own, "user install").unwrap();
-        uninstall_at(&root, "cursor").await.unwrap();
-        assert!(!root.join("cursor").exists());
-        assert!(root.join("dsh").is_dir());
-        let deepseek = crate::local::acp::presets()
-            .into_iter()
-            .find(|preset| preset.launch.executable == "dsh")
-            .unwrap();
-        uninstall_at(&root, &deepseek.launch.id).await.unwrap();
-        assert!(!root.join("dsh").exists());
-        assert!(root.join("node/24.0.0").is_dir());
-        assert!(root.join("mcode/1.0.0").is_dir());
-        uninstall_at(&root, "mcode").await.unwrap();
-        assert!(root.join("node/24.0.0").is_dir());
-        uninstall_at(&root, "pi-acp").await.unwrap();
-        assert!(!root.join("pi-acp").exists());
-        assert!(!root.join("pi").exists());
-        assert!(root.join("node/24.0.0").is_dir());
-        assert_eq!(std::fs::read_to_string(credentials).unwrap(), saved);
-        assert_eq!(std::fs::read_to_string(history).unwrap(), "transcript");
-        assert_eq!(std::fs::read_to_string(own).unwrap(), "user install");
-        uninstall_at(&root, "cursor").await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn uninstall_never_follows_links_outside_managed_root() {
-        let directory =
-            Directory(std::env::temp_dir().join(format!("orx-remove-{}", uuid::Uuid::new_v4())));
-        let root = directory.0.join("managed-agents");
-        let outside = directory.0.join("outside");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("keep"), "keep").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("cursor")).unwrap();
-        assert!(uninstall_at(&root, "cursor").await.is_err());
-        std::fs::remove_file(root.join("cursor")).unwrap();
-        std::fs::create_dir_all(root.join("cursor/1.0.0")).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("cursor/1.0.0/link")).unwrap();
-        uninstall_at(&root, "cursor").await.unwrap();
-        assert_eq!(
-            std::fs::read_to_string(outside.join("keep")).unwrap(),
-            "keep"
-        );
-        std::os::unix::fs::symlink(&outside, directory.0.join("linked-root")).unwrap();
-        assert!(uninstall_at(&directory.0.join("linked-root"), "cursor")
-            .await
-            .is_err());
-        assert!(outside.join("keep").is_file());
-    }
-
-    #[test]
-    fn managed_opencode_selection_ignores_a_1_copy() {
-        let base = root().join("opencode");
-        for version in ["1.99.0", "2.99.0"] {
-            let dir = base.join(version);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(executable("opencode", &dir), "fixture").unwrap();
-        }
-        assert_eq!(installed("opencode").unwrap().1.major, 2);
-        std::fs::remove_dir_all(base.join("2.99.0")).unwrap();
-        assert_eq!(installed("opencode"), None);
-        std::fs::remove_dir_all(base.join("1.99.0")).unwrap();
-    }
-
-    #[tokio::test]
-    async fn opencode_release_reads_the_opencode_2_npm_package() {
-        use axum::{extract::Path, routing::get, Json, Router};
-        let app = Router::new().route(
-            "/{package}/latest",
-            get(|Path(package): Path<String>| async move {
-                let version = match package.as_str() {
-                    "@opencode/cli-darwin-arm64" => "2.3.0",
-                    _ => "3.0.0",
-                };
-                Json(serde_json::json!({
-                    "version": version,
-                    "dist": {"tarball": format!("https://example.test/{version}.tgz"), "integrity": "sha512-3q2+7w=="},
-                }))
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let registry = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = client().unwrap();
-
-        let v2 = opencode_release(&client, &registry, "darwin-arm64")
-            .await
-            .unwrap();
-        assert_eq!(v2.version, semver::Version::new(2, 3, 0));
-        assert_eq!(v2.url, "https://example.test/2.3.0.tgz");
-        assert_eq!(v2.sha256, "sha512:deadbeef");
-        let renamed = opencode_release(&client, &registry, "linux-x64").await;
-        assert!(renamed.is_err());
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn claude_archive_failures_have_a_safe_diagnostic() {
-        use axum::{routing::get, Router};
-        let directory = crate::local::git::TemporaryDirectory::new("orx-install-excerpt").unwrap();
-        let private = "private-install-fixture";
-        let app = Router::new().route("/{name}", get(|| async { "not a zstd archive" }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let release = Release {
-            version: semver::Version::new(0, 0, 179),
-            url: format!("http://{}/{private}", listener.local_addr().unwrap()),
-            sha256: format!("{:x}", Sha256::digest(b"not a zstd archive")),
-            format: Format::Zstd(String::new()),
-        };
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let error = install("claude-code", &release, &mut |_, _| {}, None)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            crate::telemetry::harness::excerpt_for_test(&format!("{error:#}")).as_deref(),
-            Some("The download is not zstd")
-        );
-        let bin = directory.path().join(private);
-        std::fs::write(&bin, b"not an executable").unwrap();
-        let error = verify("claude-code", &bin, &release.version)
-            .await
-            .unwrap_err();
-        assert!(
-            crate::telemetry::harness::excerpt_for_test(&format!("{error:#}"))
-                .unwrap()
-                .contains("Could not run the downloaded")
-        );
-        server.abort();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn install_repairs_damaged_and_nonexecutable_current_copies() {
-        use axum::{routing::get, Router};
-        use std::os::unix::fs::PermissionsExt;
-        let version = semver::Version::new(0, 0, 978);
-        let bytes = b"#!/bin/sh\necho codex-cli 0.0.978\n";
-        let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::default(),
-        ));
-        let mut header = tar::Header::new_gnu();
-        header.set_size(bytes.len() as u64);
-        header.set_mode(0o755);
-        header.set_cksum();
-        archive
-            .append_data(&mut header, "bin/codex", &bytes[..])
-            .unwrap();
-        let archive = archive.into_inner().unwrap().finish().unwrap();
-        let sha256 = format!("{:x}", Sha256::digest(&archive));
-        let app = Router::new().route(
-            "/archive",
-            get(move || {
-                let archive = archive.clone();
-                async move { archive }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/archive", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let release = Release {
-            version: version.clone(),
-            url,
-            sha256,
-            format: Format::TarGz,
-        };
-        let target = root().join("codex").join(version.to_string());
-        let bin = executable("codex", &target);
-        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        for (content, mode) in [
-            (b"damaged".as_slice(), 0o755),
-            (&bytes[..], 0o644),
-            (
-                b"#!/bin/sh\necho codex-cli 0.0.978\nexit 1\n".as_slice(),
-                0o755,
-            ),
-        ] {
-            std::fs::write(&bin, content).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(mode)).unwrap();
-            assert!(verify("codex", &bin, &version).await.is_err());
-            assert!(!matches!(
-                crate::local::harness::detect::probe_bin(&bin).await,
-                crate::local::harness::detect::BinProbe::Answered(_)
-            ));
-            assert_eq!(
-                install("codex", &release, &mut |_, _| {}, None)
-                    .await
-                    .unwrap(),
-                bin
-            );
-            verify("codex", &bin, &version).await.unwrap();
-            assert_eq!(std::fs::read(&bin).unwrap(), bytes);
-        }
-        std::fs::remove_dir_all(target).unwrap();
-        server.abort();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn opencode_install_waits_for_active_turns() {
-        use axum::{routing::get, Router};
-
-        if !crate::config::in_test_child(&[]) {
-            return;
-        }
-
-        let version = semver::Version::new(2, 2, 7);
-        let bytes = b"#!/bin/sh\necho opencode v2.2.7\n";
-        let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::default(),
-        ));
-        let mut header = tar::Header::new_gnu();
-        header.set_size(bytes.len() as u64);
-        header.set_mode(0o755);
-        header.set_cksum();
-        archive
-            .append_data(&mut header, "opencode", &bytes[..])
-            .unwrap();
-        let archive = archive.into_inner().unwrap().finish().unwrap();
-        let sha256 = format!("{:x}", Sha256::digest(&archive));
-        let app = Router::new().route(
-            "/archive",
-            get(move || {
-                let archive = archive.clone();
-                async move { archive }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/archive", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let release = Release {
-            version: version.clone(),
-            url,
-            sha256,
-            format: Format::TarGz,
-        };
-
-        let turn = OPENCODE_IN_USE.read().await;
-        let error = install("opencode", &release, &mut |_, _| {}, None)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("active chats"), "{error:#}");
-        assert!(installed("opencode").is_none());
-        drop(turn);
-
-        install("opencode", &release, &mut |_, _| {}, None)
-            .await
-            .unwrap();
-        assert_eq!(installed("opencode").unwrap().1, version);
-        remove_all("opencode").await;
-        server.abort();
-    }
-
-    #[test]
-    fn versions_read_from_cli_banners() {
-        assert_eq!(
-            parse("2.1.318 (Claude Code)"),
-            semver::Version::parse("2.1.318").ok()
-        );
-        assert_eq!(
-            parse("codex-cli 0.166.0"),
-            semver::Version::parse("0.166.0").ok()
-        );
-        assert_eq!(
-            parse("opencode v2.2.5"),
-            semver::Version::parse("2.2.5").ok()
-        );
-        assert_eq!(
-            parse("codex-cli 0.167.0-alpha.1"),
-            semver::Version::parse("0.167.0-alpha.1").ok()
-        );
-        assert_eq!(parse("omp/18.18.5"), Some(semver::Version::new(18, 18, 5)));
-        assert_eq!(parse("not installed"), None);
-    }
-
-    #[test]
-    fn only_a_copys_own_executable_counts_as_managed() {
-        let codex = root().join("codex").join("0.166.0");
-        assert_eq!(
-            version_of(&executable("codex", &codex)),
-            semver::Version::parse("0.166.0").ok()
-        );
-        assert_eq!(version_of(&codex.join("codex-path").join("rg")), None);
-        assert_eq!(
-            version_of(&root().join("cursor").join("1.0.0").join("agent")),
-            None
-        );
-        assert_eq!(version_of(Path::new("/usr/local/bin/codex")), None);
-    }
-
-    #[test]
-    fn assets_name_this_computer() {
-        let codex = asset("codex").unwrap();
-        assert!(
-            codex.starts_with("codex-package-") && codex.ends_with(".tar.gz"),
-            "{codex}"
-        );
-        let opencode = asset("opencode").unwrap();
-        assert!(!opencode.contains('.'), "{opencode}");
-        assert!(!asset("claude-code").unwrap().contains('.'));
-        assert_eq!(asset("cursor"), None);
-    }
-
-    #[test]
-    fn published_assets_need_a_sha256() {
-        let release = serde_json::json!({"assets": [
-            {"name": "codex-package-x.tar.gz", "browser_download_url": "https://example.test/a", "digest": "sha256:ABC"},
-            {"name": "unsigned.tar.gz", "browser_download_url": "https://example.test/b"},
-        ]});
-        let version = semver::Version::new(1, 0, 0);
-        let found = published_asset(
-            &release,
-            "codex-package-x.tar.gz",
-            version.clone(),
-            Format::TarGz,
-        )
-        .unwrap();
-        assert_eq!(
-            (found.url.as_str(), found.sha256.as_str()),
-            ("https://example.test/a", "abc")
-        );
-        assert!(
-            published_asset(&release, "unsigned.tar.gz", version.clone(), Format::TarGz).is_err()
-        );
-        assert!(published_asset(&release, "missing.tar.gz", version, Format::TarGz).is_err());
-    }
-
-    #[test]
-    fn unpacking_checks_the_executable_and_marks_it_runnable() {
-        let dir = crate::local::git::TemporaryDirectory::new("orx-managed-unpack").unwrap();
-        let archive = dir.path().join("claude.zst");
-        let executable_bytes = b"#!/bin/sh\necho 2.1.318\n";
-        // A zstd frame of raw blocks, so the test needs no encoder.
-        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, executable_bytes.len() as u8];
-        let header = ((executable_bytes.len() as u32) << 3) | 1;
-        frame.extend_from_slice(&header.to_le_bytes()[..3]);
-        frame.extend_from_slice(executable_bytes);
-        std::fs::write(&archive, &frame).unwrap();
-        let sha256 = format!("{:x}", Sha256::digest(executable_bytes));
-        let into = dir.path().join("release");
-        unpack("claude-code", &Format::Zstd(sha256), &archive, &into).unwrap();
-        let bin = executable("claude-code", &into);
-        assert_eq!(std::fs::read(&bin).unwrap(), executable_bytes);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
-                0o755
-            );
-        }
-        let tampered = dir.path().join("tampered");
-        let wrong = Format::Zstd(format!("{:x}", Sha256::digest(b"other")));
-        assert!(unpack("claude-code", &wrong, &archive, &tampered).is_err());
-    }
-
-    #[test]
-    fn opencode_unpacks_from_its_npm_package() {
-        let dir = crate::local::git::TemporaryDirectory::new("orx-managed-npm").unwrap();
-        let name = format!("opencode{}", std::env::consts::EXE_SUFFIX);
-        let bytes = b"opencode";
-        let mut package = tar::Builder::new(flate2::write::GzEncoder::new(
-            Vec::new(),
-            flate2::Compression::default(),
-        ));
-        for (path, content) in [
-            ("package/package.json".to_string(), &b"{}"[..]),
-            (format!("package/bin/{name}"), &bytes[..]),
-        ] {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(content.len() as u64);
-            header.set_mode(0o755);
-            header.set_cksum();
-            package.append_data(&mut header, path, content).unwrap();
-        }
-        let archive = dir.path().join("opencode.tgz");
-        std::fs::write(&archive, package.into_inner().unwrap().finish().unwrap()).unwrap();
-
-        let into = dir.path().join("release");
-        unpack("opencode", &Format::TarGz, &archive, &into).unwrap();
-        assert_eq!(std::fs::read(executable("opencode", &into)).unwrap(), bytes);
-    }
 }

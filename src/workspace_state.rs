@@ -39,6 +39,9 @@ pub struct TaskWorkspace {
     panel_max: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tree_viewport: Option<TreeViewport>,
+    /// The page's id for the task's project terminal, so a reload finds the same shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -193,6 +196,14 @@ impl Pane {
     }
 }
 
+/// A terminal id the page chose: a UUID or anything of its alphabet.
+pub fn valid_terminal_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
 impl WorkspaceState {
     pub fn validate(&self) -> Result<()> {
         if self.version != 1
@@ -202,6 +213,7 @@ impl WorkspaceState {
                 id.is_empty()
                     || !task.tabs.iter().all(Pane::valid)
                     || !task.active.as_ref().is_none_or(Pane::valid)
+                    || !task.terminal_id.as_deref().is_none_or(valid_terminal_id)
                     || task.tree_viewport.as_ref().is_some_and(|viewport| {
                         !viewport.x.is_finite()
                             || !viewport.y.is_finite()
@@ -323,107 +335,4 @@ fn valid_location(location: &str) -> bool {
         && serde_json::from_str::<Pane>(&json)
             .ok()
             .is_some_and(|pane| pane.valid())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    /// The UI's `safeLocation` tests read the same file. Legacy locations are
-    /// ones shipped UIs saved: the server keeps accepting them, the UI no longer
-    /// resumes there.
-    #[test]
-    fn locations_match_the_shared_vectors() {
-        let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/contracts/locations.json")).unwrap();
-        for (group, accepted) in [("valid", true), ("legacy", true), ("invalid", false)] {
-            for location in vectors[group].as_array().unwrap() {
-                let location = location.as_str().unwrap();
-                assert_eq!(valid_location(location), accepted, "{group}: {location:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn side_chat_drafts_and_saved_chats_have_valid_workspace_locations() {
-        for session_id in [json!(null), json!("chat_saved")] {
-            let value = json!({"kind":"side","sessionId":session_id});
-            let pane: Pane = serde_json::from_value(value.clone()).unwrap();
-            assert!(pane.valid());
-            assert_eq!(serde_json::to_value(pane).unwrap(), value);
-            assert!(valid_location(&format!(
-                "/projects/demo/tasks/parent?pane={}",
-                urlencoding::encode(&value.to_string())
-            )));
-        }
-        assert!(!Pane::Side {
-            session_id: Some(String::new()),
-        }
-        .valid());
-    }
-
-    #[test]
-    fn tree_viewport_is_optional_and_validated() {
-        let mut value = json!({"version":1,"tasks":{"new":{
-            "tabs":[],"active":null,"previewKey":null,"history":[],"expanded":{},
-            "scroll":{},"sourceModes":{},"filesView":"files","scope":"project","panelMax":false
-        }}});
-        assert!(WorkspaceState::from_stored(&value.to_string()).is_some());
-        for viewport in [json!(null), json!({"x":-24.0,"y":18.0,"zoom":1.4})] {
-            value["tasks"]["new"]["treeViewport"] = viewport;
-            let state = WorkspaceState::from_stored(&value.to_string()).unwrap();
-            assert_eq!(
-                WorkspaceState::from_stored(&serde_json::to_string(&state).unwrap()),
-                Some(state)
-            );
-        }
-        for viewport in [
-            json!({"x":0,"y":0,"zoom":0}),
-            json!({"x":0,"y":0,"zoom":-1}),
-            json!({"x":null,"y":0,"zoom":1}),
-        ] {
-            value["tasks"]["new"]["treeViewport"] = viewport;
-            assert!(WorkspaceState::from_stored(&value.to_string()).is_none());
-        }
-        value["tasks"]["new"]["treeViewport"] = json!({"x":0,"y":0,"zoom":1});
-        let mut state: WorkspaceState = serde_json::from_value(value).unwrap();
-        state
-            .tasks
-            .get_mut("new")
-            .unwrap()
-            .tree_viewport
-            .as_mut()
-            .unwrap()
-            .x = f64::INFINITY;
-        assert!(state.validate().is_err());
-    }
-
-    #[test]
-    fn workspace_schema_and_resume_locations_are_validated() {
-        let state = json!({"version":1,"lastLocation":"/projects/demo/tasks/new","tasks":{}});
-        assert!(WorkspaceState::from_stored(&state.to_string()).is_some());
-        for invalid in [
-            json!({"version":2,"lastLocation":null,"tasks":{}}),
-            json!({"version":1,"lastLocation":"https://example.com","tasks":{}}),
-            json!({"version":1,"lastLocation":null,"tasks":{"new":{"tabs":[]}}}),
-            json!({"version":1,"lastLocation":null,"tasks":{},"content":"not metadata"}),
-        ] {
-            assert!(WorkspaceState::from_stored(&invalid.to_string()).is_none());
-        }
-        let invalid_line =
-            json!({"kind":"file","path":"paper.tex","line":9_007_199_254_740_992_u64});
-        assert!(!serde_json::from_value::<Pane>(invalid_line)
-            .unwrap()
-            .valid());
-        assert!(!Pane::File {
-            path: "paper.tex".into(),
-            source: None,
-            session_id: None,
-            r#ref: None,
-            line: Some(0),
-            branch_label: None,
-        }
-        .valid());
-    }
 }

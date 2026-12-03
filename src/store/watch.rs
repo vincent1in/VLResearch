@@ -251,7 +251,7 @@ impl Store {
     /// Looks a stopped `orx up` left behind. Each sent one is recorded as interrupted, since its
     /// model may have answered and is never asked again; the prepared ones are returned, to take.
     pub(crate) fn recover_watch_looks(&self, now: i64) -> Result<Vec<WatchLook>> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_immediate()?;
         tx.execute(
             "UPDATE watch_look_runs SET result = 'interrupted'
              WHERE result IS NULL AND look_id IN (SELECT id FROM watch_looks WHERE state = 'sent')",
@@ -397,6 +397,28 @@ impl Store {
             "INSERT INTO watch_auth_refusals (harness, profile, revision) VALUES (?1, ?2, ?3)
              ON CONFLICT(harness, profile) DO UPDATE SET revision = excluded.revision",
             params![harness, profile.unwrap_or_default(), revision],
+        )?;
+        Ok(())
+    }
+
+    /// The model the user picked to watch the chat with: None for no pick, `Some(None)` for the
+    /// chat's own model, else a route's id.
+    pub(crate) fn chat_watch_route(&self, chat: &str) -> Result<Option<Option<String>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT route FROM chat_watch_models WHERE chat_session_id = ?1",
+                [chat],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_chat_watch_route(&self, chat: &str, route: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO chat_watch_models (chat_session_id, route) VALUES (?1, ?2)
+             ON CONFLICT(chat_session_id) DO UPDATE SET route = excluded.route",
+            params![chat, route],
         )?;
         Ok(())
     }

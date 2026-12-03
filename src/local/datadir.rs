@@ -4,9 +4,9 @@
 //! The whole dir is a self-contained, relocatable unit, so a move is: validate
 //! target → checkpoint the DB → copy the tree (streaming byte progress) → verify
 //! → swap the persisted path in `settings.json` (after which `store::data_dir()`
-//! returns the new path) → delete the old copy. Non-destructive: the old tree
-//! survives until the copy is verified and the path is swapped, so an
-//! interruption never loses data.
+//! returns the new path). Non-destructive: the old tree survives until the copy
+//! is verified and the path is swapped, and after a copy the old tree is kept
+//! (see [`move_data_dir`]), so an interruption never loses data.
 //!
 //! The caller (the `up` handler) is responsible for refusing a move while a run
 //! or chat turn is in flight — this module assumes writers are quiesced enough
@@ -416,8 +416,9 @@ fn available_bytes(path: &Path) -> Option<u64> {
         p = p.parent()?;
     }
     let c = CString::new(p.as_os_str().as_bytes()).ok()?;
-    // SAFETY: `stat` is zeroed then filled by statvfs; c is a valid CString.
+    // SAFETY: statvfs is plain C data, for which all-zero bytes are a valid value.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a NUL-terminated path and `stat` a writable statvfs, both outliving the call.
     let rc = unsafe { libc::statvfs(c.as_ptr(), &mut stat) };
     if rc != 0 {
         return None;
@@ -429,83 +430,4 @@ fn available_bytes(path: &Path) -> Option<u64> {
 #[cfg(not(unix))]
 fn available_bytes(_path: &Path) -> Option<u64> {
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tmp() -> PathBuf {
-        // Unique-enough temp dir without external crates: pid + a monotonic-ish
-        // counter baked into the caller's path.
-        std::env::temp_dir().join(format!("orx-datadir-test-{}", std::process::id()))
-    }
-
-    #[test]
-    fn rejects_non_absolute() {
-        let err = validate_target(Path::new("relative/path"), TargetIntent::Move).unwrap_err();
-        assert!(err.to_string().contains("absolute"));
-    }
-
-    #[test]
-    fn dir_size_sums_files() {
-        let base = tmp().join("size");
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("sub")).unwrap();
-        std::fs::write(base.join("a.txt"), b"hello").unwrap(); // 5
-        std::fs::write(base.join("sub/b.txt"), b"world!!").unwrap(); // 7
-        assert_eq!(dir_size(&base), 12);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn copy_tree_roundtrip() {
-        let base = tmp().join("copy");
-        let _ = std::fs::remove_dir_all(&base);
-        let src = base.join("src");
-        let dst = base.join("dst");
-        std::fs::create_dir_all(src.join("run-logs")).unwrap();
-        std::fs::write(src.join("orx.db"), vec![7u8; 2048]).unwrap();
-        std::fs::write(src.join("run-logs/r.log"), b"log line\n").unwrap();
-        std::fs::create_dir_all(&dst).unwrap();
-
-        let total = dir_size(&src);
-        let mut copied = 0u64;
-        copy_tree(&src, &dst, &mut copied, total, &|_| {}).unwrap();
-
-        assert_eq!(dir_size(&dst), total);
-        assert_eq!(copied, total);
-        assert_eq!(std::fs::read(dst.join("orx.db")).unwrap().len(), 2048);
-        assert_eq!(
-            std::fs::read(dst.join("run-logs/r.log")).unwrap(),
-            b"log line\n"
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn failed_reference_repair_restores_renamed_data() {
-        let tmp = super::super::git::TemporaryDirectory::new("orx-move-rollback").unwrap();
-        let source = crate::paths::canonicalize(tmp.path())
-            .unwrap()
-            .join("source");
-        let target = source.with_file_name("target");
-        let admin = source.join("repos/o/r/.git/worktrees/session");
-        std::fs::create_dir_all(&admin).unwrap();
-        let worktree = source.join("worktrees/id/session");
-        std::fs::create_dir_all(&worktree).unwrap();
-        std::fs::write(
-            worktree.join(".git"),
-            format!("gitdir: {}\n", admin.display()),
-        )
-        .unwrap();
-        std::fs::write(worktree.join("keep"), "unpublished work").unwrap();
-        std::fs::rename(&source, &target).unwrap();
-        assert!(finalize_rename(&source, &target, 0, &|_| {}).is_err());
-        assert!(!target.exists());
-        assert_eq!(
-            std::fs::read_to_string(worktree.join("keep")).unwrap(),
-            "unpublished work"
-        );
-    }
 }

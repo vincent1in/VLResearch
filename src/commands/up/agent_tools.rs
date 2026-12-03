@@ -2,6 +2,8 @@
 //! is given relays `tools/list` and `tools/call` here, authenticated as the
 //! chat that harness runs.
 
+use std::collections::{HashMap, HashSet};
+
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
@@ -15,6 +17,7 @@ use crate::local::chat::{
     ORX_MESSAGE_PREFIX,
 };
 use crate::local::model_routes;
+use crate::store::search::SearchRequest;
 use crate::store::{Store, StoredChatSession};
 
 #[derive(Deserialize)]
@@ -70,7 +73,7 @@ pub(super) async fn agent_tools(
     }
 }
 
-fn tools(harness: &str) -> Value {
+pub(crate) fn tools(harness: &str) -> Value {
     let longest = longest_wait(harness);
     let wait_timeout = format!(
         "Default {}, at most {longest}. Chats still working when it expires keep working.",
@@ -106,7 +109,7 @@ fn tools(harness: &str) -> Value {
         },
         {
             "name": "subscribe",
-            "description": "Hear from chats, not only the ones you delegated to: each time one finishes a turn or asks a question, it arrives in this chat as a new message, or through `wait`. Returns each chat's state now; news starts from there.",
+            "description": "Hear from chats, not only the ones you delegated to: each time one finishes a turn, or a delegate asks a question, it arrives in this chat as a new message, or through `wait`. Returns each chat's state now; news starts from there.",
             "inputSchema": { "type": "object", "properties": { "chatIds": chat_ids }, "required": ["chatIds"] },
         },
         {
@@ -145,6 +148,20 @@ fn tools(harness: &str) -> Value {
             },
         },
         {
+            "name": "chats",
+            "description": "Find chats around this one, one line each: id, title, project, model and what it is doing. Give one of: `view` for the top of the user's sidebar, `query` to search every chat's messages, Done ones included, or `relation` for the chats linked to `of` in the tree of chats that started one another. Walk the tree by passing a listed chat as `of`. `status` and `read` tell more about one chat.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "view": { "type": "string", "enum": ["inbox", "working"], "description": "`inbox`: chats not at work, such as those waiting on the user or finished, newest first. `working`: chats whose agent, delegates or experiments are at work." },
+                    "query": { "type": "string", "description": "Words to find in chats' messages, at least one of 3 or more characters." },
+                    "relation": { "type": "string", "enum": ["parent", "children", "siblings", "tree"], "description": "`parent`: the chat that started `of`. `children`: the chats `of` started. `siblings`: the other chats its parent started. `tree`: every chat descended from the chat the user started, indented." },
+                    "of": { "type": "string", "description": "The chat `relation` starts from, such as `chat_…`. Default this chat." },
+                    "limit": { "type": "integer", "description": "How many chats. Default 20, at most 50." },
+                },
+            },
+        },
+        {
             "name": "send",
             "description": "Send a message to any chat, such as one you delegated to, the chat that delegated to you, or a side chat's parent. It runs as that chat's next turn, or joins its running turn when its agent accepts steering. Refs such as `msg_3fa9c1d2` in the message expand to the messages they cite.",
             "inputSchema": {
@@ -155,7 +172,7 @@ fn tools(harness: &str) -> Value {
         },
         {
             "name": "answer",
-            "description": "Answer a question a chat asked: choose among its option labels, write an answer, or both.",
+            "description": "Answer a question a delegate chat asked: choose among its option labels, write an answer, or both.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -258,6 +275,7 @@ async fn call(
             Ok(format!("Unsubscribed from {}.", ids.join(", ")))
         }
         "wait" => wait(state, caller, args).await,
+        "chats" => chats(state, caller, args).await,
         "status" => {
             let store = Store::open()?;
             let target = chat(&store, text(args, "chatId")?)?;
@@ -337,6 +355,15 @@ async fn call(
                 .await?;
             Ok(match sent {
                 None => format!("Sent into chat `{}`'s running turn.", target.id),
+                Some(result)
+                    if result.queued
+                        && !crate::local::harness::supports_steering(&target.harness) =>
+                {
+                    format!(
+                        "Queued for chat `{}`'s next turn: its agent takes no messages mid-turn.",
+                        target.id
+                    )
+                }
                 Some(result) if result.queued => {
                     format!("Queued for chat `{}`'s next turn.", target.id)
                 }
@@ -351,7 +378,11 @@ async fn call(
                 .filter(|pending| pending.id == prompt_id)
                 .ok_or_else(|| anyhow!("Chat `{}` has no open question `{prompt_id}`; call `status` for its current one.", target.id))?;
             match pending.kind() {
-                "question" => {}
+                "question" if delegation::asks_agents(&store, &target.id, &pending)? => {}
+                "question" => bail!(
+                    "Chat `{}` is not a delegate, so only the user answers its questions.",
+                    target.id
+                ),
                 "env" => bail!(
                     "Only the user can set the variables chat `{}` asks for.",
                     target.id
@@ -411,6 +442,17 @@ async fn call(
                     variables,
                     std::time::Duration::from_secs(longest_wait(&caller.harness)),
                 )
+                .await
+        }
+        // Unlisted: `orx instructions propose` calls it, so every agent reaches it with or without MCP.
+        "propose_instructions" => {
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("`content` is required."))?;
+            state
+                .chat
+                .propose_instructions(&caller.id, content.to_string())
                 .await
         }
         "cancel" => {
@@ -585,6 +627,7 @@ async fn wait(state: &AppState, caller: &StoredChatSession, args: &Value) -> Res
         .unwrap_or(WAIT_DEFAULT_SECONDS)
         .clamp(1, longest_wait(&caller.harness));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    let started = crate::store::now_ms();
     let named = args
         .get("chatIds")
         .is_some()
@@ -659,7 +702,9 @@ async fn wait(state: &AppState, caller: &StoredChatSession, args: &Value) -> Res
         } else {
             !collected.is_empty()
         };
-        if asked || done || waiting.is_empty() || std::time::Instant::now() >= deadline {
+        // The agent reads a message steered into this turn only once this call returns.
+        let steered = state.chat.steered_since(&caller.id, started);
+        if asked || done || steered || waiting.is_empty() || std::time::Instant::now() >= deadline {
             let mut told = Vec::new();
             for item in collected {
                 if let Some(token) = item.claim(&store)? {
@@ -667,7 +712,9 @@ async fn wait(state: &AppState, caller: &StoredChatSession, args: &Value) -> Res
                     told.push(item);
                 }
             }
-            let mut text = if told.is_empty() {
+            let mut text = if told.is_empty() && steered {
+                "A message for this chat arrived; it follows this result.".to_string()
+            } else if told.is_empty() {
                 format!("No news after {timeout} seconds.")
             } else {
                 news::messages(&store, &told)?
@@ -705,6 +752,324 @@ async fn wait(state: &AppState, caller: &StoredChatSession, args: &Value) -> Res
         drop(store);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
+}
+
+async fn chats(state: &AppState, caller: &StoredChatSession, args: &Value) -> Result<String> {
+    let view = optional_text(args, "view");
+    let query = optional_text(args, "query");
+    let relation = optional_text(args, "relation");
+    if [view, query, relation].iter().flatten().count() != 1 {
+        bail!("Give one of `view`, `query` or `relation`.");
+    }
+    if relation.is_none() && optional_text(args, "of").is_some() {
+        bail!("`of` goes with `relation`.");
+    }
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(20)
+        .clamp(1, 50) as usize;
+
+    let activity = Activity::read(state).await?;
+    let store = Store::open()?;
+    let listing = Listing {
+        activity,
+        projects: store
+            .list_local_projects()?
+            .into_iter()
+            .map(|project| (project.id, project.name))
+            .collect(),
+        caller: &caller.id,
+        store: &store,
+    };
+
+    let mut lines = Vec::new();
+    let heading = match (view, query, relation.unwrap_or_default()) {
+        (Some("inbox"), _, _) => {
+            let mut before: Option<(i64, String)> = None;
+            'pages: loop {
+                let page = store.list_sidebar_chat_sessions(
+                    Some(false),
+                    before.as_ref().map(|(at, id)| (*at, id.as_str())),
+                )?;
+                let more = page.len() > 50;
+                for session in page.into_iter().take(50) {
+                    before = Some((session.updated_at, session.id.clone()));
+                    let (line, working) = listing.line(&session, None)?;
+                    if !working {
+                        lines.push(line);
+                    }
+                    if lines.len() > limit {
+                        break 'pages;
+                    }
+                }
+                if !more {
+                    break;
+                }
+            }
+            "The inbox, newest first:".to_string()
+        }
+        (Some("working"), _, _) => {
+            let live: Vec<&str> = listing.activity.live().collect();
+            let mut sessions = store.sidebar_chat_sessions_at_work(Some(false), &live)?;
+            // Newest first by creation, as the sidebar holds Working still while chats stream.
+            sessions.sort_by_key(|session| std::cmp::Reverse(session.created_at));
+            for session in &sessions {
+                let (line, working) = listing.line(session, None)?;
+                if working {
+                    lines.push(line);
+                }
+            }
+            "At work, newest first:".to_string()
+        }
+        (Some(other), _, _) => bail!("`view` is `inbox` or `working`, not `{other}`."),
+        (_, Some(query), _) => {
+            let mut seen = HashSet::new();
+            let mut cursor = None;
+            let mut indexing = false;
+            // One chat can match many messages, so page until enough distinct chats.
+            while lines.len() <= limit {
+                let request: SearchRequest = serde_json::from_value(
+                    json!({ "q": query, "scope": "all", "limit": 100, "cursor": cursor }),
+                )?;
+                let page = store.search_chat_messages(&request.prepare()?)?;
+                if page.requires_longer_query {
+                    bail!("Search with at least one word of 3 or more characters.");
+                }
+                indexing |= page.indexing;
+                for hit in page.hits {
+                    if !seen.insert(hit.session_id.clone()) {
+                        continue;
+                    }
+                    let Some(session) = store.get_chat_session(&hit.session_id)? else {
+                        continue;
+                    };
+                    let snippet = hit.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let (line, _) = listing.line(&session, None)?;
+                    lines.push(format!("{line}\n  > {snippet}"));
+                }
+                cursor = page.cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            if indexing {
+                "Chats matching, newest first. Older chats are still being indexed, so some may be missing:".to_string()
+            } else {
+                "Chats matching, newest first:".to_string()
+            }
+        }
+        (None, None, relation) => {
+            let of = chat(&store, optional_text(args, "of").unwrap_or(&caller.id))?;
+            match relation {
+                "parent" => match parent(&store, &of.id)? {
+                    Some((id, kind)) => {
+                        let (line, _) = listing.line(&chat(&store, &id)?, None)?;
+                        lines.push(line);
+                        format!("Chat `{}` is a {kind} of:", of.id)
+                    }
+                    None => format!(
+                        "Chat `{}` was started by the user; it has no parent.",
+                        of.id
+                    ),
+                },
+                "children" => {
+                    for (id, kind) in children(&store, &of.id)? {
+                        if let Some(child) = store.get_chat_session(&id)? {
+                            lines.push(listing.line(&child, Some(kind))?.0);
+                        }
+                    }
+                    format!("Chats `{}` started:", of.id)
+                }
+                "siblings" => {
+                    let Some((parent, _)) = parent(&store, &of.id)? else {
+                        return Ok(format!(
+                            "Chat `{}` was started by the user; it has no siblings.",
+                            of.id
+                        ));
+                    };
+                    for (id, kind) in children(&store, &parent)? {
+                        if id == of.id {
+                            continue;
+                        }
+                        if let Some(sibling) = store.get_chat_session(&id)? {
+                            lines.push(listing.line(&sibling, Some(kind))?.0);
+                        }
+                    }
+                    format!("Other chats `{parent}` started:")
+                }
+                "tree" => {
+                    let mut root = of.id.clone();
+                    let mut seen = HashSet::from([root.clone()]);
+                    while let Some((id, _)) = parent(&store, &root)? {
+                        if !seen.insert(id.clone()) {
+                            break;
+                        }
+                        root = id;
+                    }
+                    let mut stack = vec![(root, 0, None)];
+                    let mut seen = HashSet::new();
+                    while let Some((id, depth, kind)) = stack.pop() {
+                        if !seen.insert(id.clone()) {
+                            continue;
+                        }
+                        let Some(session) = store.get_chat_session(&id)? else {
+                            continue;
+                        };
+                        let (line, _) = listing.line(&session, kind)?;
+                        lines.push(format!("{}{line}", "  ".repeat(depth)));
+                        let below = children(&store, &id)?;
+                        stack.extend(
+                            below
+                                .into_iter()
+                                .rev()
+                                .map(|(child, kind)| (child, depth + 1, Some(kind))),
+                        );
+                    }
+                    format!("The tree of chats `{}` belongs to:", of.id)
+                }
+                other => bail!(
+                    "`relation` is `parent`, `children`, `siblings` or `tree`, not `{other}`."
+                ),
+            }
+        }
+    };
+
+    if lines.is_empty() {
+        return Ok(format!("{heading}\n\nNone."));
+    }
+    let more = lines.len() > limit;
+    lines.truncate(limit);
+    let mut text = format!("{heading}\n\n{}", lines.join("\n"));
+    if more {
+        text.push_str("\n\nMore chats follow; raise `limit` to see them.");
+    }
+    Ok(text)
+}
+
+/// What the sidebar knows of every chat's work, read once per listing.
+struct Activity {
+    busy: HashSet<String>,
+    background: HashSet<String>,
+    runs: HashSet<String>,
+}
+
+impl Activity {
+    async fn read(state: &AppState) -> Result<Self> {
+        Ok(Self {
+            busy: state.chat.busy_sessions().await.into_iter().collect(),
+            background: state.chat.waiting_on().await?.into_keys().collect(),
+            runs: Store::open()?
+                .chat_active_runs()?
+                .into_iter()
+                .map(|(chat, _)| chat)
+                .collect(),
+        })
+    }
+
+    /// Chats whose agent or delegates are at work; experiments the store finds itself.
+    fn live(&self) -> impl Iterator<Item = &str> {
+        self.busy.union(&self.background).map(String::as_str)
+    }
+
+    /// What `session` is doing, and whether that puts it in the sidebar's
+    /// Working section: a chat waiting on the user stays in the inbox.
+    fn state(&self, store: &Store, session: &StoredChatSession) -> Result<(String, bool)> {
+        let busy = self.busy.contains(&session.id);
+        if store.chat_session_awaiting_input(&session.id, busy)? {
+            let text = match delegation::pending_prompt(store, &session.id)? {
+                Some(pending) if pending.kind() == "question" => {
+                    format!("asks a question, prompt `{}`", pending.id)
+                }
+                Some(pending) => format!("waits for the user to {}", pending.awaits()),
+                None => "waits for the user".to_string(),
+            };
+            return Ok((text, false));
+        }
+        let at_work = if self.runs.contains(&session.id) {
+            Some("running an experiment")
+        } else if busy {
+            Some("working")
+        } else if self.background.contains(&session.id) {
+            Some("waiting on background work or its delegates")
+        } else {
+            None
+        };
+        if let Some(text) = at_work {
+            return Ok((text.to_string(), true));
+        }
+        let text = match store.latest_chat_turn(&session.id)? {
+            _ if session.archived => "done",
+            Some(turn) if turn.state == "failed" => "failed",
+            Some(_) => "idle",
+            None => "not started",
+        };
+        Ok((text.to_string(), false))
+    }
+}
+
+struct Listing<'a> {
+    activity: Activity,
+    projects: HashMap<String, String>,
+    caller: &'a str,
+    store: &'a Store,
+}
+
+impl Listing<'_> {
+    /// One chat's line, and whether it is at work.
+    fn line(&self, session: &StoredChatSession, kind: Option<&str>) -> Result<(String, bool)> {
+        let (state, working) = self.activity.state(self.store, session)?;
+        let title = session
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map_or_else(|| "untitled".to_string(), |title| format!("\"{title}\""));
+        let kind = kind.map(|kind| format!(" ({kind})")).unwrap_or_default();
+        let project = self
+            .projects
+            .get(&session.project_id)
+            .map_or(session.project_id.as_str(), String::as_str);
+        let model = session.model.as_deref().unwrap_or(&session.harness);
+        let you = if session.id == self.caller {
+            " (you)"
+        } else {
+            ""
+        };
+        Ok((
+            format!(
+                "- `{}` {title}{kind} in {project}, {model}: {state}{you}",
+                session.id
+            ),
+            working,
+        ))
+    }
+}
+
+/// The chat that started `id`, and whether `id` is its delegate or its side chat.
+fn parent(store: &Store, id: &str) -> Result<Option<(String, &'static str)>> {
+    if let Some(parent) = store.delegation(id)?.parent {
+        return Ok(Some((parent, "delegate")));
+    }
+    Ok(store
+        .get_chat_session(id)?
+        .and_then(|session| session.side_parent_session_id)
+        .map(|parent| (parent, "side chat")))
+}
+
+/// The chats `id` started; a delegate sharing its worktree counts as a delegate.
+fn children(store: &Store, id: &str) -> Result<Vec<(String, &'static str)>> {
+    let delegates = store.chat_delegates_of(id)?;
+    let sides: Vec<String> = store
+        .side_chats_of(id)?
+        .into_iter()
+        .filter(|side| !delegates.contains(side))
+        .collect();
+    Ok(delegates
+        .into_iter()
+        .map(|id| (id, "delegate"))
+        .chain(sides.into_iter().map(|id| (id, "side chat")))
+        .collect())
 }
 
 async fn models(state: &AppState, requested: Option<&str>) -> Result<Vec<model_routes::Model>> {

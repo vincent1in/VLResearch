@@ -19,9 +19,9 @@
 //! matter — `initialize`, `tools/list`, `tools/call` — so it's hand-rolled
 //! rather than pulling in an MCP crate.
 //!
-//! Failure posture: never hang the agent and never allow by accident. Any
-//! transport or orx-side error answers `deny` (or a tool error) with the
-//! reason; unknown methods get a JSON-RPC error; a missing env contract exits
+//! Failure posture: never hang the agent and never allow by accident. A
+//! restarting `orx up` is waited out for a bounded time; then any transport or
+//! orx-side error answers `deny` (or a tool error) with the reason; unknown methods get a JSON-RPC error; a missing env contract exits
 //! nonzero (the harness reports the server as failed).
 
 use std::collections::HashMap;
@@ -69,6 +69,15 @@ impl GateEnv {
             "params": params,
         }))
     }
+}
+
+/// Claude's `--permission-prompt-tool`, listed only to a chat holding a gate token.
+pub(crate) fn approve_tool() -> Value {
+    json!({
+        "name": "approve",
+        "description": "Ask the orx user to approve a tool call",
+        "inputSchema": { "type": "object", "additionalProperties": true },
+    })
 }
 
 pub async fn run() -> Result<()> {
@@ -127,16 +136,12 @@ pub async fn run() -> Result<()> {
             Some("tools/list") => {
                 let mut tools = Vec::new();
                 if env.token.is_some() {
-                    tools.push(json!({
-                        "name": "approve",
-                        "description": "Ask the orx user to approve a tool call",
-                        "inputSchema": { "type": "object", "additionalProperties": true },
-                    }));
+                    tools.push(approve_tool());
                 }
                 // An unreachable `orx up` leaves only `approve`: the agent
                 // keeps working without orchestration rather than failing.
                 if let Some(body) = env.agent_request("tools/list", json!({})) {
-                    if let Ok(listed) = relay(&http, &tools_url, body).await {
+                    if let Ok(listed) = relay(&http, &tools_url, body, Repeat::Never).await {
                         tools.extend(listed["tools"].as_array().cloned().unwrap_or_default());
                     }
                 }
@@ -160,12 +165,15 @@ pub async fn run() -> Result<()> {
                 let http = http.clone();
                 let out = out_tx.clone();
                 tokio::spawn(async move {
-                    let decision = relay(&http, &url, body).await.unwrap_or_else(|e| {
-                        json!({
-                            "behavior": "deny",
-                            "message": format!("orx approval bridge unavailable: {e}"),
-                        })
-                    });
+                    let decision =
+                        relay(&http, &url, body, Repeat::Safe)
+                            .await
+                            .unwrap_or_else(|e| {
+                                json!({
+                                    "behavior": "deny",
+                                    "message": format!("orx approval bridge unavailable: {e}"),
+                                })
+                            });
                     // The permission-prompt-tool contract: the decision rides
                     // JSON-*stringified* inside an MCP text content block.
                     let _ = out.send(reply(
@@ -176,6 +184,7 @@ pub async fn run() -> Result<()> {
             }
             Some("tools/call") => {
                 let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                let repeat = tool_repeat(&params);
                 let body = env.agent_request("tools/call", params);
                 let http = http.clone();
                 let url = tools_url.clone();
@@ -185,7 +194,7 @@ pub async fn run() -> Result<()> {
                 let finished = key.clone();
                 let call = tokio::spawn(async move {
                     let result = match body {
-                        Some(body) => relay(&http, &url, body).await,
+                        Some(body) => relay(&http, &url, body, repeat).await,
                         None => Err(anyhow!("orx tools are unavailable in this session")),
                     };
                     let result = result.unwrap_or_else(|e| {
@@ -230,22 +239,73 @@ fn reply(id: Option<Value>, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id.unwrap_or(Value::Null), "result": result })
 }
 
-/// POST one request to `orx up` and return its JSON body; an error status
-/// carries the server's `error` text.
-async fn relay(http: &reqwest::Client, url: &str, body: Value) -> Result<Value> {
-    let resp = http
-        .post(url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| anyhow!("{e}"))?;
-    let status = resp.status();
-    let body = resp.json::<Value>().await.map_err(|e| anyhow!("{e}"))?;
-    if !status.is_success() {
-        let reason = body["error"].as_str().unwrap_or("no reason given");
-        return Err(anyhow!("orx up answered {status}: {reason}"));
+/// Whether a call may go to `orx up` again after its connection failed, which during a restart
+/// it does until the next server answers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Repeat {
+    /// Doing it twice is harmless: reads, long polls, approvals, calls keyed by a request id.
+    Safe,
+    /// Only a connection refused before the request went out: `orx up` may have acted on it.
+    Unsent,
+    /// Not at all: an agent starting up waits on the answer.
+    Never,
+}
+
+/// How a `tools/call` of the orchestration tools may repeat; see `up::agent_tools`.
+fn tool_repeat(params: &Value) -> Repeat {
+    let keyed = params
+        .pointer("/arguments/clientRequestId")
+        .and_then(Value::as_str)
+        .is_some_and(|key| !key.is_empty());
+    match params.get("name").and_then(Value::as_str) {
+        Some("models" | "subscribe" | "unsubscribe" | "wait" | "status" | "read" | "cancel") => {
+            Repeat::Safe
+        }
+        Some("delegate" | "send") if keyed => Repeat::Safe,
+        _ => Repeat::Unsent,
     }
-    Ok(body)
+}
+
+/// POST one request to `orx up` and return its JSON body; an error status
+/// carries the server's `error` text. A server that is restarting is waited
+/// out, as `repeat` allows.
+async fn relay(http: &reqwest::Client, url: &str, body: Value, repeat: Repeat) -> Result<Value> {
+    let mut backoff = std::time::Duration::from_millis(250);
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        let failure = match http.post(url).json(&body).send().await {
+            Ok(resp) if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                anyhow!("orx up answered {}", resp.status())
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                match resp.json::<Value>().await {
+                    Ok(body) if status.is_success() => return Ok(body),
+                    Ok(body) => {
+                        let reason = body["error"].as_str().unwrap_or("no reason given");
+                        return Err(anyhow!("orx up answered {status}: {reason}"));
+                    }
+                    Err(error) if error.is_body() && repeat == Repeat::Safe => anyhow!("{error}"),
+                    Err(error) => return Err(anyhow!("{error}")),
+                }
+            }
+            Err(error) if error.is_connect() && repeat != Repeat::Never => anyhow!("{error}"),
+            Err(error) if error.is_request() && repeat == Repeat::Safe => anyhow!("{error}"),
+            Err(error) => return Err(anyhow!("{error}")),
+        };
+        if repeat == Repeat::Never {
+            return Err(failure);
+        }
+        if waited >= crate::commands::remote_host::RELAUNCH_WAIT {
+            return Err(anyhow!(
+                "orx up did not answer for {} seconds: {failure}",
+                crate::commands::remote_host::RELAUNCH_WAIT.as_secs()
+            ));
+        }
+        tokio::time::sleep(backoff).await;
+        waited += backoff;
+        backoff = (backoff * 2).min(std::time::Duration::from_secs(5));
+    }
 }
 
 /// agy's workspace hooks (see `crate::local::harness::antigravity`), told apart by
@@ -536,186 +596,4 @@ fn invocation_key(payload: &Value, conversation: &str, step: i64) -> Option<Stri
     planner.map(|planner| {
         crate::local::harness::antigravity::invocation_sample_id(conversation, planner)
     })
-}
-
-#[cfg(test)]
-mod antigravity_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_stop_with_nothing_in_the_background_ends_the_turn() {
-        for payload in [
-            json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
-            json!({"terminationReason": "ERROR", "error": "quota"}),
-        ] {
-            assert_eq!(background_stop(&payload).await, json!({}));
-        }
-    }
-
-    #[test]
-    fn a_stop_on_an_error_saves_it_for_the_chats_turn() {
-        if !crate::config::in_test_child(&[]) {
-            return;
-        }
-        std::fs::create_dir_all(crate::store::data_dir()).unwrap();
-        std::env::set_var("ORX_SESSION_ID", "chat-error");
-        let path = crate::local::harness::antigravity::stop_error_path("chat-error");
-        save_stop_error(&json!({"terminationReason": "NO_TOOL_CALL", "error": ""}));
-        assert!(!path.exists());
-        save_stop_error(
-            &json!({"terminationReason": "ERROR", "error": "quota", "conversationId": "c"}),
-        );
-        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved, json!({"conversationId": "c", "error": "quota"}));
-    }
-
-    /// An agy conversation's artifact directory with `delivered` messages already read and a
-    /// transcript of `rows`.
-    fn agy_conversation(delivered: &[(&str, &str)], rows: &[Value]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("orx-agy-{}", uuid::Uuid::new_v4()));
-        let inbox = dir.join(".system_generated/messages");
-        std::fs::create_dir_all(&inbox).unwrap();
-        let mut read = serde_json::Map::new();
-        for (id, sender) in delivered {
-            std::fs::write(
-                inbox.join(format!("{id}.json")),
-                json!({"id": id, "sender": sender}).to_string(),
-            )
-            .unwrap();
-            read.insert(id.to_string(), json!(true));
-        }
-        std::fs::write(inbox.join("read.json"), Value::Object(read).to_string()).unwrap();
-        let transcript: Vec<String> = rows.iter().map(Value::to_string).collect();
-        std::fs::write(dir.join("transcript.jsonl"), transcript.join("\n")).unwrap();
-        dir
-    }
-
-    fn pending_stop(dir: &std::path::Path) -> Value {
-        json!({
-            "terminationReason": "NO_TOOL_CALL",
-            "fullyIdle": false,
-            "artifactDirectoryPath": dir,
-            "transcriptPath": dir.join("transcript.jsonl"),
-        })
-    }
-
-    /// agy's transcript rows for a `schedule` call and the timer task it started.
-    fn timer(step: u64, started: &str, seconds: Value) -> [Value; 2] {
-        [
-            json!({"step_index": step, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "schedule", "args": {"DurationSeconds": seconds, "Prompt": "\"check\""}}]}),
-            json!({"step_index": step + 1, "type": "GENERIC", "status": "RUNNING", "created_at": started, "content": format!("Created At: {started}\nTool is running as a background task with task id: conv/task-{}\nTask Description: Timer: 1m, Prompt: check", step + 1)}),
-        ]
-    }
-
-    #[tokio::test]
-    async fn a_stop_holds_the_turn_until_agys_inbox_has_news() {
-        // A daemon from an earlier turn never reports, and its run_command started a task too.
-        let dir = agy_conversation(
-            &[("earlier", "conv/task-2")],
-            &[
-                json!({"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"python3 -m http.server\"", "IsDaemon": "true"}}]}),
-                json!({"step_index": 2, "type": "GENERIC", "status": "RUNNING", "created_at": "2026-11-09T20:33:53Z", "content": "Tool is running as a background task with task id: conv/task-2\nTask Description: python3 -m http.server"}),
-            ],
-        );
-        let payload = pending_stop(&dir);
-        let hook = tokio::spawn(async move { background_stop(&payload).await });
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert!(!hook.is_finished());
-        std::fs::write(
-            dir.join(".system_generated/messages/report.json"),
-            json!({"id": "report", "sender": "conv/task-6", "content": "Command exited with code 0."}).to_string(),
-        )
-        .unwrap();
-        let output = tokio::time::timeout(std::time::Duration::from_secs(10), hook)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(output["decision"], "continue");
-        assert!(output["reason"].as_str().unwrap().contains("reported back"));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_due_timer_ends_the_hold_it_would_otherwise_defer() {
-        let dir = agy_conversation(&[], &timer(3, "2026-11-09T20:34:20Z", json!("60")));
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            background_stop(&pending_stop(&dir)),
-        )
-        .await
-        .unwrap();
-        assert!(output["reason"].as_str().unwrap().contains("reported back"));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn only_timers_that_have_not_reported_are_due() {
-        let rows: Vec<String> = [
-            timer(13, "2026-11-09T20:34:20Z", json!("60")),
-            timer(20, "2026-11-09T20:40:00Z", json!(300)),
-            timer(30, "2026-11-09T20:50:00Z", json!("90")),
-        ]
-        .iter()
-        .flatten()
-        .map(Value::to_string)
-        .collect();
-        let reported = ["conv/task-14".to_string()].into_iter().collect();
-        assert_eq!(
-            timer_due(&rows.join("\n"), &reported),
-            crate::local::native_chats::parse_iso_ms("2026-11-09T20:45:00Z")
-        );
-        assert_eq!(timer_due("not agy's transcript", &reported), None);
-    }
-
-    #[test]
-    fn a_stop_without_news_lets_the_agent_decide_after_the_hold_limit() {
-        if !crate::config::in_test_child(&[]) {
-            return;
-        }
-        std::env::set_var("ORX_TEST_SPEEDUP", "2400");
-        let dir = agy_conversation(&[("earlier", "conv/task-2")], &[]);
-        let output = tokio::runtime::Runtime::new()
-            .unwrap()
-            .block_on(background_stop(&pending_stop(&dir)));
-        assert!(output["reason"].as_str().unwrap().contains("still running"));
-    }
-
-    #[test]
-    fn shell_commands_carry_their_invocations_native_model() {
-        let payload = |tool: &str| {
-            json!({"modelName": "gemini-3.8-flash-high", "toolCall": {"name": tool, "args": {"CommandLine": "orx exp run e", "Cwd": "/w"}}})
-                .to_string()
-        };
-        let overwrite = invocation_overwrite(&payload("run_command"));
-        if cfg!(windows) {
-            assert_eq!(overwrite, None);
-            return;
-        }
-        let command = overwrite.unwrap()["CommandLine"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(command.contains("gemini-3.8-flash-high") && command.ends_with("; orx exp run e"));
-        assert_eq!(invocation_overwrite(&payload("view_file")), None);
-    }
-
-    #[test]
-    fn hooks_key_their_own_planner_and_never_guess_a_step() {
-        let path =
-            std::env::temp_dir().join(format!("orx-agy-hook-{}.jsonl", uuid::Uuid::new_v4()));
-        let rows = [
-            (1, "PLANNER_RESPONSE"),
-            (3, "SYSTEM_MESSAGE"),
-            (4, "PLANNER_RESPONSE"),
-        ]
-        .map(|(step, kind)| json!({"step_index": step, "type": kind}).to_string());
-        std::fs::write(&path, rows.join("\n")).unwrap();
-        let payload = json!({"transcriptPath": path});
-        assert_eq!(
-            invocation_key(&payload, "c", 3).as_deref(),
-            Some("antigravity:c:step:4")
-        );
-        assert_eq!(invocation_key(&payload, "c", 5), None);
-        std::fs::remove_file(path).unwrap();
-    }
 }

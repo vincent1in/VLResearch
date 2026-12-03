@@ -5,19 +5,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use agent_client_protocol::schema::{v1::RequestPermissionRequest, ProtocolVersion};
-use agent_client_protocol::{Agent, ConnectionTo, Responder, UntypedMessage};
-use futures::{future, AsyncBufReadExt, StreamExt};
+use agent_client_protocol::{Agent, ByteStreams, ConnectionTo, Responder, UntypedMessage};
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
-use tokio_util::compat::TokioAsyncReadCompatExt;
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-use super::{Definition, OwnedProcess};
+use super::Definition;
 use crate::error::{anyhow, bail, Result};
 
-const MAX_OUTPUT_TAIL_BYTES: usize = 8192;
+pub(super) const MAX_OUTPUT_TAIL_BYTES: usize = 8192;
 
 pub enum Event {
+    Checkpoint,
     Update(Value),
     TerminalOutput { id: String, output: String },
     Permission { id: String, request: Value },
@@ -30,9 +29,10 @@ struct Permission {
 }
 
 #[derive(Default)]
-struct SessionIo {
+pub(super) struct SessionIo {
     native_id: Mutex<Option<String>>,
     events: Mutex<Option<mpsc::UnboundedSender<Event>>>,
+    replay: Mutex<Option<Vec<Event>>>,
     permissions: Mutex<HashMap<String, Permission>>,
     one_shot: std::sync::atomic::AtomicBool,
 }
@@ -46,12 +46,17 @@ impl SessionIo {
             .is_some_and(|id| params["sessionId"].as_str() == Some(id))
     }
 
-    fn emit(&self, event: Event) -> bool {
-        self.events
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|sender| sender.send(event).is_ok())
+    pub(super) fn emit(&self, event: Event) -> bool {
+        let events = self.events.lock().unwrap();
+        if let Some(sender) = events.as_ref() {
+            return sender.send(event).is_ok();
+        }
+        if matches!(event, Event::Update(_) | Event::TerminalOutput { .. }) {
+            if let Some(replay) = self.replay.lock().unwrap().as_mut() {
+                replay.push(event);
+            }
+        }
+        false
     }
 
     fn cancel_permissions(&self) {
@@ -65,6 +70,7 @@ impl SessionIo {
 
 pub struct Client {
     alphaxiv_signed_in: bool,
+    skills: Option<u64>,
     launch: Definition,
     configuration_lock: tokio::sync::Mutex<()>,
     pub connection: ConnectionTo<Agent>,
@@ -74,10 +80,17 @@ pub struct Client {
     closed: tokio::sync::watch::Receiver<Option<String>>,
     idle_since: Mutex<Option<Instant>>,
     delegated: Arc<super::delegated::Delegated>,
-    pid: Option<u32>,
+    pub(crate) wire: Arc<super::wire::Wire>,
+}
+
+fn exited(method: &str) -> agent_client_protocol::Error {
+    let mut error = agent_client_protocol::Error::internal_error();
+    error.message = format!("ACP agent exited while handling {method}");
+    error.data(json!({"reason": agent_client_protocol::INCOMING_TRANSPORT_CLOSED_REASON, "method": method}))
 }
 
 pub(crate) enum Stop {
+    /// `true` spares the commands the agent started in sessions of their own.
     Shutdown(bool),
     Failure(String),
 }
@@ -269,7 +282,7 @@ impl Client {
         } else {
             bail!("The agent cannot restore this session. Send a message to continue with the saved transcript");
         };
-        self.set_native_id(native_id);
+        self.set_native_id(native_id)?;
         let params = if method == "session/resume" {
             serde_json::to_value(
                 ResumeSessionRequest::new(native_id.to_owned(), cwd).mcp_servers(mcp_servers),
@@ -332,19 +345,20 @@ impl Client {
 
     /// A tool call the agent reports running proves nothing once its turn ends
     /// (agy never closes an async one), so this asks the processes instead.
-    fn running_a_command(&self) -> bool {
+    pub(crate) fn running_a_command(&self) -> bool {
         self.delegated.running_a_terminal()
-            || self
-                .pid
-                .is_some_and(crate::local::chat::runs_a_detached_command)
+            || crate::local::chat::runs_a_detached_command(self.wire.keeper.pid())
     }
 
     pub fn native_id(&self) -> Option<String> {
         self.io.native_id.lock().unwrap().clone()
     }
 
-    pub fn set_native_id(&self, id: &str) {
+    pub fn set_native_id(&self, id: &str) -> Result<()> {
+        self.wire.owner.lock().unwrap()["state"]["native_id"] = json!(id);
+        self.wire.persist()?;
         *self.io.native_id.lock().unwrap() = Some(id.to_owned());
+        Ok(())
     }
 
     /// A throwaway one-shot session: no delegated tools, and no stored chat session to update.
@@ -360,15 +374,34 @@ impl Client {
 
     pub fn begin_turn(&self) -> mpsc::UnboundedReceiver<Event> {
         let (sender, receiver) = mpsc::unbounded_channel();
-        *self.io.events.lock().unwrap() = Some(sender);
+        let mut events = self.io.events.lock().unwrap();
+        if let Some(replay) = self.io.replay.lock().unwrap().take() {
+            for event in replay {
+                if sender.send(event).is_err() {
+                    break;
+                }
+            }
+        }
+        *events = Some(sender);
         *self.idle_since.lock().unwrap() = None;
         receiver
     }
 
     pub fn end_turn(&self) {
+        if crate::keep::handing_off() {
+            return;
+        }
+        self.wire
+            .durable
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.wire.advance();
         self.io.cancel_permissions();
         self.io.events.lock().unwrap().take();
         *self.idle_since.lock().unwrap() = Some(Instant::now());
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.borrow().is_some() || self.wire.eof.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub async fn request(
@@ -386,14 +419,52 @@ impl Client {
         params: impl serde::Serialize + Send,
         timeout: std::time::Duration,
     ) -> Result<Value> {
+        if self.closed.borrow().is_some() {
+            let message = self.connection_error().await.to_string();
+            return Err(anyhow!(exited(method)).context(message));
+        }
+        if matches!(method, "session/new" | "session/load" | "session/resume") {
+            self.io.replay.lock().unwrap().take();
+        }
+        if method == "session/prompt" {
+            let mut state = self.wire.state.lock().unwrap();
+            if !state
+                .outbound
+                .values()
+                .any(|pending| pending == "session/prompt")
+            {
+                state.prompt_result = None;
+            }
+        }
         let request = self
             .connection
             .send_request(UntypedMessage::new(method, params)?)
             .block_task();
+        let response = async {
+            let mut closed = self.closed.clone();
+            tokio::select! {
+                biased;
+                result = request => {
+                    if method == "session/prompt"
+                        && result.is_err()
+                        && self.wire.eof.load(std::sync::atomic::Ordering::SeqCst)
+                        && self.wire.state.lock().unwrap().prompt_result.is_none()
+                    {
+                        return Err(exited(method).into());
+                    }
+                    Ok(result?)
+                }
+                _ = async { closed.wait_for(Option::is_some).await.map(|_| ()) } => {
+                    let completed = method == "session/prompt" && self.wire.state.lock().unwrap().prompt_result.is_some();
+                    if completed { return self.wire.resumed_response().await; }
+                    Err(exited(method).into())
+                }
+            }
+        };
         let result = if method == "session/prompt" {
-            request.await
+            response.await
         } else {
-            match tokio::time::timeout(timeout, request).await {
+            match tokio::time::timeout(timeout, response).await {
                 Ok(response) => response,
                 Err(_) => {
                     let reason = self
@@ -410,11 +481,14 @@ impl Client {
             Err(error) => {
                 let stopping =
                     self.closed.borrow().is_some() || self.stop.lock().unwrap().is_none();
-                if stopping || agent_client_protocol::is_incoming_transport_closed(&error) {
+                let transport_closed = error
+                    .downcast_ref::<agent_client_protocol::Error>()
+                    .is_some_and(agent_client_protocol::is_incoming_transport_closed);
+                if stopping || transport_closed {
                     let message = self.connection_error().await.to_string();
-                    Err(anyhow!(error).context(message))
+                    Err(error.context(message))
                 } else {
-                    Err(error.into())
+                    Err(error)
                 }
             }
             Ok(response) => Ok(response),
@@ -467,7 +541,12 @@ impl Client {
         self.end(Stop::Shutdown(false)).await;
     }
 
+    /// Ends the agent and says why it ended; a restart handing it off leaves it running.
     pub(crate) async fn end(&self, stop: Stop) -> String {
+        if crate::keep::handing_off() {
+            self.wire.keeper.detach();
+            return format!("orx restarted while {} was working.", self.launch.name);
+        }
         self.cancel();
         if let Some(sender) = self.stop.lock().unwrap().take() {
             let _ = sender.send(stop);
@@ -499,7 +578,9 @@ async fn closed_reason(mut closed: tokio::sync::watch::Receiver<Option<String>>)
 
 impl Drop for Client {
     fn drop(&mut self) {
-        self.io.cancel_permissions();
+        if !crate::keep::handing_off() {
+            self.io.cancel_permissions();
+        }
         self.stop.lock().unwrap().take();
     }
 }
@@ -549,6 +630,11 @@ impl Host {
         cwd: &Path,
     ) -> Result<Arc<Client>> {
         self.start_reaper();
+        let id = definition.id.clone();
+        let skills =
+            tokio::task::spawn_blocking(move || crate::local::user_skills::fingerprint(&id))
+                .await
+                .map_err(|error| anyhow!("skill catalog task failed: {error}"))?;
         let slot = self
             .clients
             .lock()
@@ -560,6 +646,8 @@ impl Host {
         if let Some(client) = saved.as_ref().filter(|client| {
             client.closed.borrow().is_none()
                 && client.alphaxiv_signed_in == crate::alphaxiv::signed_in()
+                && (!crate::local::user_skills::changed(client.skills, skills)
+                    || client.running_a_command())
                 && client.launch == *definition
         }) {
             *client.idle_since.lock().unwrap() = None;
@@ -574,11 +662,55 @@ impl Host {
             session_id,
             self.events.clone(),
             self.up_port.get().copied(),
+            skills,
         )
         .await?;
         *client.idle_since.lock().unwrap() = None;
         *saved = Some(client.clone());
         Ok(client)
+    }
+
+    pub async fn adopt(self: &Arc<Self>, adoption: crate::local::harness::Adoption) -> Result<()> {
+        if !adoption.state["initialized"].is_object() {
+            bail!(
+                "Kept ACP agent {} has no saved initialization result",
+                adoption.keep_id
+            );
+        }
+        let definition: Definition = serde_json::from_value(adoption.state["definition"].clone())?;
+        let cwd: std::path::PathBuf = serde_json::from_value(adoption.state["cwd"].clone())?;
+        let owner = crate::keep::Owner::Agent {
+            harness: definition.id.clone(),
+            session_id: adoption.session_id.clone(),
+            state: adoption.state,
+        }
+        .to_value();
+        let kept = crate::keep::attach(&adoption.keep_id).await?;
+        let offset = adoption.resume_at.unwrap_or_else(|| kept.handle().start());
+        let client = connect(
+            &definition,
+            &cwd,
+            &adoption.session_id,
+            self.events.clone(),
+            self.up_port.get().copied(),
+            kept,
+            owner,
+            Some(offset),
+            StderrLog::at(stderr_path(&definition, &adoption.session_id), false),
+        )
+        .await?;
+        for (keep_id, command_id, state) in adoption.commands {
+            client.delegated.adopt(&keep_id, command_id, state).await?;
+        }
+        self.clients.lock().unwrap().insert(
+            adoption.session_id,
+            Arc::new(tokio::sync::Mutex::new(Some(client.clone()))),
+        );
+        if adoption.resume_at.is_none() {
+            client.wire.advance();
+        }
+        self.start_reaper();
+        Ok(())
     }
 
     pub async fn connected(&self, session_id: &str) -> Result<Arc<Client>> {
@@ -604,14 +736,38 @@ impl Host {
     }
 
     pub async fn stop(&self, session_id: &str) {
+        let _ = self.stop_and_settle_steers(session_id, &[]).await;
+    }
+
+    pub(crate) async fn stop_and_settle_steers(
+        &self,
+        session_id: &str,
+        steers: &[String],
+    ) -> crate::local::opencode::InterruptedSteers {
+        let mut outcome = crate::local::opencode::InterruptedSteers::default();
         let slot = self.clients.lock().unwrap().get(session_id).cloned();
         if let Some(slot) = slot {
             let mut saved = slot.lock().await;
             if let Some(client) = saved.take() {
+                if !steers.is_empty() {
+                    client.wire.fence_steers().await;
+                    for id in steers {
+                        match client.wire.settle_steer_state(id) {
+                            (Some(true), _) => outcome.read.push(id.clone()),
+                            (None, true) => outcome.unknown.push(id.clone()),
+                            (Some(false), _) | (None, false) => {}
+                        }
+                    }
+                    if !outcome.unknown.is_empty() {
+                        outcome.unknown_reason =
+                            Some("the turn was stopped before the agent answered".into());
+                    }
+                }
                 client.shutdown().await;
             }
         }
         self.prune_slots();
+        outcome
     }
 
     fn prune_slots(&self) {
@@ -704,7 +860,141 @@ pub(super) async fn spawn(
     session_id: &str,
     events: Option<tokio::sync::broadcast::Sender<(&'static str, Value)>>,
     up_port: Option<u16>,
+    skills: Option<u64>,
 ) -> Result<Arc<Client>> {
+    let (mut command, executable) = command(definition, cwd)?;
+    if up_port.is_some() {
+        crate::local::chat::set_chat_session_env(
+            &mut command,
+            session_id,
+            &definition.id,
+            up_port,
+        )?;
+    }
+    let owner = owner(definition, cwd, session_id, skills);
+    let stderr = StderrLog::at(stderr_path(definition, session_id), false);
+    let kept = crate::keep::spawn(crate::keep::Keep {
+        command: command.as_std(),
+        io: crate::keep::Io::Pipes {
+            stderr: Some(stderr.path.clone()),
+        },
+        retain: crate::keep::LOSSLESS,
+        owner: owner.clone(),
+    })
+    .await
+    .map_err(|error| start_error(definition, &executable, error))?;
+    connect(
+        definition, cwd, session_id, events, up_port, kept, owner, None, stderr,
+    )
+    .await
+}
+
+/// [`spawn`] for a one-shot, a catalog read or a connection test: short work no later server
+/// takes over, so the agent is this server's own child, with no chat to call back into.
+pub(super) async fn spawn_here(
+    definition: &Definition,
+    cwd: &Path,
+    session_id: &str,
+) -> Result<Arc<Client>> {
+    let (mut command, executable) = command(definition, cwd)?;
+    let directory = crate::store::data_dir();
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| anyhow!("Could not create {}: {error}", directory.display()))?;
+    let path = directory.join(format!(
+        "agent-acp-here-{}.log",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let stderr = StderrLog::at(path, true);
+    let kept = crate::keep::spawn_here(&mut command, Some(&stderr.path))
+        .map_err(|error| start_error(definition, &executable, error))?;
+    let owner = owner(definition, cwd, session_id, None);
+    connect(
+        definition, cwd, session_id, None, None, kept, owner, None, stderr,
+    )
+    .await
+}
+
+fn start_error(
+    definition: &Definition,
+    executable: &Path,
+    error: crate::error::Error,
+) -> crate::error::Error {
+    anyhow!(
+        "Could not start {} ({}): {error}",
+        definition.name,
+        executable.display()
+    )
+}
+
+/// A kept agent's stderr log, which outlives the server that started it.
+fn stderr_path(definition: &Definition, session_id: &str) -> std::path::PathBuf {
+    if definition.id == "antigravity" {
+        crate::local::harness::antigravity::log_path(session_id)
+    } else {
+        crate::store::data_dir().join(format!("agent-acp-{session_id}.log"))
+    }
+}
+
+/// Where an agent's stderr goes; a failure reads back what it wrote since this connection began.
+struct StderrLog {
+    path: std::path::PathBuf,
+    start: u64,
+    /// Removed with this connection, for an agent no later server takes over.
+    temporary: bool,
+}
+
+impl StderrLog {
+    fn at(path: std::path::PathBuf, temporary: bool) -> Self {
+        let start = std::fs::metadata(&path).map_or(0, |metadata| metadata.len());
+        Self {
+            path,
+            start,
+            temporary,
+        }
+    }
+
+    /// The newest [`MAX_OUTPUT_TAIL_BYTES`] written since this connection began.
+    fn tail(&self) -> std::io::Result<Vec<u8>> {
+        use std::io::{Read, Seek};
+        let mut file = std::fs::File::open(&self.path)?;
+        let length = file.metadata()?.len();
+        let from = self
+            .start
+            .max(length.saturating_sub(MAX_OUTPUT_TAIL_BYTES as u64))
+            .min(length);
+        file.seek(std::io::SeekFrom::Start(from))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+impl Drop for StderrLog {
+    fn drop(&mut self) {
+        if self.temporary {
+            if let Err(error) = std::fs::remove_file(&self.path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("orx up: could not remove {}: {error}", self.path.display());
+                }
+            }
+        }
+    }
+}
+
+fn owner(definition: &Definition, cwd: &Path, session_id: &str, skills: Option<u64>) -> Value {
+    crate::keep::Owner::Agent {
+        harness: definition.id.clone(),
+        session_id: session_id.to_owned(),
+        state: json!({"definition": definition, "cwd": cwd, "alphaxiv_signed_in": crate::alphaxiv::signed_in(), "skills": skills, "id_base": 0}),
+    }
+    .to_value()
+}
+
+/// The agent's launch command, and the executable it runs.
+fn command(
+    definition: &Definition,
+    cwd: &Path,
+) -> Result<(tokio::process::Command, std::path::PathBuf)> {
     definition.validate_launch()?;
     let executable = super::executable_path(&definition.executable).ok_or_else(|| {
         anyhow!(
@@ -732,84 +1022,37 @@ pub(super) async fn spawn(
     } else {
         crate::local::harness::managed::command(&executable)
     };
-    command
-        .args(&definition.arguments)
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    if up_port.is_some() {
-        crate::local::chat::set_chat_session_env(
-            &mut command,
-            session_id,
-            &definition.id,
-            up_port,
-        )?;
-    }
-    #[cfg(unix)]
-    command.process_group(0);
-    let child = command.spawn().map_err(|error| {
-        anyhow!(
-            "Could not start {} ({}): {error}",
-            definition.name,
-            executable.display()
-        )
-    })?;
-    let mut process = OwnedProcess {
-        id: child.id(),
-        child,
-    };
-    let stdin = process.child.stdin.take().expect("piped stdin");
-    let outgoing = futures::sink::unfold(stdin, |mut stdin, line: String| async move {
-        let mut bytes = line.into_bytes();
-        bytes.push(b'\n');
-        stdin.write_all(&bytes).await?;
-        stdin.flush().await?;
-        Ok::<_, std::io::Error>(stdin)
-    });
-    let discarded_stdout = Arc::new(Mutex::new(String::new()));
-    let stdout = process.child.stdout.take().expect("piped stdout").compat();
-    // The SDK answers every line that is not JSON with a parse error, and some agents exit on it.
-    let incoming = futures::io::BufReader::new(stdout)
-        .lines()
-        .map(|line| {
-            line.map(|mut text| {
-                // Windows PowerShell starts a redirected stream with a byte-order mark.
-                if text.starts_with('\u{feff}') {
-                    text.drain(..'\u{feff}'.len_utf8());
-                }
-                text
-            })
-        })
-        .filter_map({
-            let discarded_stdout = discarded_stdout.clone();
-            move |line| {
-                let discarded = match &line {
-                    Ok(text) if text.trim().is_empty() => return future::ready(None),
-                    Ok(text) if serde_json::from_str::<Value>(text).is_err() => text.as_str(),
-                    Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                        "(a line that is not UTF-8)"
-                    }
-                    _ => return future::ready(Some(line)),
-                };
-                let mut tail = discarded_stdout.lock().unwrap();
-                tail.push_str(discarded);
-                tail.push('\n');
-                let mut start = tail.len().saturating_sub(MAX_OUTPUT_TAIL_BYTES);
-                while !tail.is_char_boundary(start) {
-                    start += 1;
-                }
-                tail.drain(..start);
-                future::ready(None)
-            }
-        });
-    let transport = agent_client_protocol::Lines::new(outgoing, incoming);
+    command.args(&definition.arguments).current_dir(cwd);
+    Ok((command, executable))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect(
+    definition: &Definition,
+    cwd: &Path,
+    session_id: &str,
+    events: Option<tokio::sync::broadcast::Sender<(&'static str, Value)>>,
+    up_port: Option<u16>,
+    kept: crate::keep::Kept,
+    owner: Value,
+    resume_at: Option<u64>,
+    stderr: StderrLog,
+) -> Result<Arc<Client>> {
+    let alphaxiv_signed_in: bool =
+        serde_json::from_value(owner["state"]["alphaxiv_signed_in"].clone())?;
+    let skills = owner["state"]["skills"].as_u64();
+    let saved_initialized = owner["state"].get("initialized").cloned();
+    let saved_native_id = owner["state"]["native_id"].as_str().map(str::to_owned);
     let io = Arc::new(SessionIo::default());
-    let mut delegated = super::delegated::Delegated::new(cwd);
-    if let Some(port) = up_port {
-        delegated.set_session(session_id, &definition.id, port);
+    if resume_at.is_some() {
+        *io.replay.lock().unwrap() = Some(Vec::new());
     }
+    *io.native_id.lock().unwrap() = saved_native_id;
+    let (wire, transport) = super::wire::connect(kept, owner, io.clone(), resume_at)?;
+    let (reader, writer) = tokio::io::split(transport);
+    let transport = ByteStreams::new(writer.compat_write(), reader.compat());
+    let mut delegated = super::delegated::Delegated::new(cwd);
+    delegated.set_session(session_id, &definition.id, up_port);
     let delegated = Arc::new(delegated);
     if Path::new(&definition.executable)
         .file_stem()
@@ -834,73 +1077,58 @@ pub(super) async fn spawn(
     let task_io = io.clone();
     let initialized_tools = delegated.clone();
     let client_tools = delegated.clone();
-    let agent_pid = process.id;
+    let task_wire = wire.clone();
+    let notification_wire = wire.clone();
+    let request_wire = wire.clone();
     let launch = definition.clone();
     tokio::spawn(async move {
-        let stderr = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::downgrade(&stderr);
-        let mut pipe = process.child.stderr.take().expect("piped stderr");
-        let mut read_stderr = tokio::spawn(async move {
-            let mut buffer = [0; 4096];
-            loop {
-                let count = match pipe.read(&mut buffer).await {
-                    Ok(count) => count,
-                    Err(error) => {
-                        eprintln!(
-                            "orx up: could not read ACP process {agent_pid:?} stderr: {error}"
-                        );
-                        return Err(error);
-                    }
-                };
-                if count == 0 {
-                    return std::io::Result::Ok(());
-                }
-                if let Some(captured) = captured.upgrade() {
-                    let mut tail = captured.lock().unwrap();
-                    tail.extend_from_slice(&buffer[..count]);
-                    let excess = tail.len().saturating_sub(MAX_OUTPUT_TAIL_BYTES);
-                    tail.drain(..excess);
-                }
-            }
-        });
         let run = agent_client_protocol::Client
             .builder()
             .on_receive_notification(
                 async move |notification: UntypedMessage, _connection| {
-                    if notification.method == "session/update"
-                        && notifications.owns(&notification.params)
-                    {
-                        let update = &notification.params["update"];
-                        // A one-shot session has no stored chat session to update.
-                        let one_shot = notifications.one_shot.load(std::sync::atomic::Ordering::Relaxed);
-                        if !one_shot && matches!(update["sessionUpdate"].as_str(), Some("config_option_update" | "current_mode_update")) {
-                            let store = crate::store::Store::open().map_err(|error| agent_client_protocol::Error::internal_error().data(error.to_string()))?;
-                            store.apply_acp_configuration_update(&chat_id, update).map_err(|error| agent_client_protocol::Error::internal_error().data(error.to_string()))?;
-                            if let (Some(events), Ok(Some(session))) = (&events, store.get_chat_session(&chat_id)) {
-                                let busy = notifications.events.lock().unwrap().is_some();
-                                let _ = events.send(("chat.session", json!({"session": crate::local::chat::session_json(&session, busy)})));
+                    let handled = async {
+                        if notification.method == "session/update"
+                            && notifications.owns(&notification.params)
+                        {
+                            let update = &notification.params["update"];
+                            // A one-shot session has no stored chat session to update.
+                            let one_shot = notifications.one_shot.load(std::sync::atomic::Ordering::Relaxed);
+                            if !one_shot && matches!(update["sessionUpdate"].as_str(), Some("config_option_update" | "current_mode_update")) {
+                                let store = crate::store::Store::open().map_err(|error| agent_client_protocol::Error::internal_error().data(error.to_string()))?;
+                                store.apply_acp_configuration_update(&chat_id, update).map_err(|error| agent_client_protocol::Error::internal_error().data(error.to_string()))?;
+                                if let (Some(events), Ok(Some(session))) = (&events, store.get_chat_session(&chat_id)) {
+                                    let busy = notifications.events.lock().unwrap().is_some();
+                                    let _ = events.send(("chat.session", json!({"session": crate::local::chat::session_json(&session, busy)})));
+                                }
                             }
-                        }
-                        let delivered = notifications.emit(Event::Update(update.clone()));
-                        if !delivered && update["sessionUpdate"] == "session_info_update" {
-                            if let Some(title) = update["title"].as_str() {
-                                if let Ok(store) = crate::store::Store::open() {
-                                    if store.set_chat_session_title_if_placeholder(&chat_id, title).unwrap_or(false) {
-                                        if let (Some(events), Ok(Some(session))) = (&events, store.get_chat_session(&chat_id)) {
-                                            let _ = events.send(("chat.session", json!({"session": crate::local::chat::session_json(&session, false)})));
+                            let delivered = notifications.emit(Event::Update(update.clone()));
+                            if !delivered && update["sessionUpdate"] == "session_info_update" {
+                                if let Some(title) = update["title"].as_str() {
+                                    if let Ok(store) = crate::store::Store::open() {
+                                        if store.set_chat_session_title_if_placeholder(&chat_id, title).unwrap_or(false) {
+                                            if let (Some(events), Ok(Some(session))) = (&events, store.get_chat_session(&chat_id)) {
+                                                let _ = events.send(("chat.session", json!({"session": crate::local::chat::session_json(&session, false)})));
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                        Ok(())
                     }
-                    Ok(())
+                    .await;
+                    // Even one that failed, or the agent's next message never arrives.
+                    notification_wire.processed();
+                    handled
                 },
                 agent_client_protocol::on_receive_notification!(),
             )
             .on_receive_request(
                 async move |request: UntypedMessage, responder, connection| {
                     if !requests.owns(&request.params) {
+                        if matches!(request.method.as_str(), "session/request_permission" | "terminal/wait_for_exit") {
+                            request_wire.processed();
+                        }
                         return responder.respond_with_error(
                             agent_client_protocol::Error::invalid_params()
                                 .data("Unknown ACP session"),
@@ -908,10 +1136,14 @@ pub(super) async fn spawn(
                     }
                     if request.method != "session/request_permission" {
                         if requests.one_shot.load(std::sync::atomic::Ordering::Relaxed) {
+                            if request.method == "terminal/wait_for_exit" { request_wire.processed(); }
                             return responder.respond_with_error(
                                 agent_client_protocol::Error::invalid_params()
                                     .data("Tools are disabled for one-shot requests"),
                             );
+                        }
+                        if request.method == "terminal/wait_for_exit" {
+                            request_wire.processed();
                         }
                         let delegated = request_tools.clone();
                         let terminal_io = requests.clone();
@@ -941,7 +1173,10 @@ pub(super) async fn spawn(
                     }
                     let permission: RequestPermissionRequest = match serde_json::from_value::<RequestPermissionRequest>(request.params.clone()) {
                         Ok(permission) if !permission.options.is_empty() => permission,
-                        _ => return responder.respond_with_error(agent_client_protocol::Error::invalid_params().data("Invalid native permission options")),
+                        _ => {
+                            request_wire.processed();
+                            return responder.respond_with_error(agent_client_protocol::Error::invalid_params().data("Invalid native permission options"));
+                        }
                     };
                     // Keep lasting grants and agent mode switches behind a manual decision.
                     let auto_option = (request.params["toolCall"]["kind"] != "switch_mode")
@@ -949,43 +1184,45 @@ pub(super) async fn spawn(
                             .find(|option| option["kind"] == "allow_once")?["optionId"].as_str().map(str::to_owned))
                         .flatten();
                     let options = permission.options.iter().map(|option| option.option_id.to_string()).collect();
-                    let id = uuid::Uuid::new_v4().to_string();
+                    let id = request_wire.state.lock().unwrap().inbound.iter()
+                        .find(|(_, value)| value["method"] == request.method && value["params"] == request.params)
+                        .map(|(_, request)| format!("{}:{}", request_wire.keeper.id(), request["_orxOffset"])).expect("keeper recorded the permission request");
                     requests
                         .permissions
                         .lock()
                         .unwrap()
                         .insert(id.clone(), Permission { responder, options, auto_option });
+                    // A hand-off leaves it pending: the successor replays it from the keeper.
                     if !requests.emit(Event::Permission {
                         id: id.clone(),
                         request: request.params,
-                    }) {
+                    }) && !crate::keep::handing_off() {
                         if let Some(pending) = requests.permissions.lock().unwrap().remove(&id) {
                             let _ = pending
                                 .responder
                                 .respond(json!({"outcome": {"outcome": "cancelled"}}));
                         }
                     }
+                    request_wire.processed();
                     Ok(())
                 },
                 agent_client_protocol::on_receive_request!(),
             )
             .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
-                let initialized = connection
-                    .send_request(super::initialization())
-                    .block_task()
-                    .await?;
-                if initialized.protocol_version != ProtocolVersion::V1 {
-                    return Err(agent_client_protocol::Error::invalid_params()
-                        .data("Incompatible ACP protocol: stable v1 is required"));
-                }
-                if let Some(agent) = &initialized.agent_info {
-                    initialized_tools.set_agent(&agent.name);
+                let initialized = if let Some(initialized) = saved_initialized {
+                    initialized
+                } else {
+                    let initialized = connection.send_request(super::initialization()).block_task().await?;
+                    if initialized.protocol_version != ProtocolVersion::V1 {
+                        return Err(agent_client_protocol::Error::invalid_params().data("Incompatible ACP protocol: stable v1 is required"));
+                    }
+                    serde_json::to_value(initialized).expect("ACP response is serializable")
+                };
+                if let Some(agent) = initialized["agentInfo"]["name"].as_str() {
+                    initialized_tools.set_agent(agent);
                 }
                 if let Some(sender) = initialized_sender.lock().unwrap().take() {
-                    let _ = sender.send(Ok((
-                        connection.clone(),
-                        serde_json::to_value(initialized).expect("ACP response is serializable"),
-                    )));
+                    let _ = sender.send(Ok((connection.clone(), initialized)));
                 }
                 connection.incoming_closed().await;
                 Ok(())
@@ -1041,41 +1278,40 @@ pub(super) async fn spawn(
             Some(error) => format!("{} {error}.", launch.name),
             None => format!("{} was stopped.", launch.name),
         }));
+        if crate::keep::handing_off() {
+            task_wire.keeper.detach();
+            task_wire.gate.close();
+            task_io.events.lock().unwrap().take();
+            return;
+        }
         task_io.cancel_permissions();
         task_io.events.lock().unwrap().take();
-        // Windows has no sessions to tell detached commands apart.
+        // Only its own process group: Windows has no sessions to tell detached commands apart,
+        // so there the whole tree goes.
         if spare_detached && cfg!(unix) {
-            crate::local::chat::kill_shell_group(process.id.take());
-        } else {
-            crate::local::chat::kill_agent_tree(process.id.take()).await;
+            task_wire.keeper.signal(crate::keep::Signal::Kill);
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(5), task_wire.keeper.wait())
+                    .await;
         }
-        let _ = process.child.kill().await;
-        let exit = match process.child.wait().await {
-            Ok(status) => status.to_string(),
-            Err(error) => format!("could not reap the process: {error}"),
+        let exit = match task_wire
+            .keeper
+            .stop(std::time::Duration::from_secs(5))
+            .await
+        {
+            Some(exit) => crate::keep::describe_exit(&exit),
+            None => "still running 5 seconds after it was stopped".to_owned(),
         };
+        task_wire.gate.close();
         delegated.shutdown().await;
-        let stderr_read = if failure.is_none() {
-            None
-        } else {
-            Some(
-                match tokio::time::timeout(std::time::Duration::from_secs(1), &mut read_stderr)
-                    .await
-                {
-                    Ok(Ok(result)) => result.map_err(|error| error.to_string()),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(_) => {
-                        // A detached command may still inherit stderr after its agent exits.
-                        Err("stderr remained open after the agent stopped".to_owned())
-                    }
-                },
-            )
-        };
         let message = if let Some(error) = failure {
-            let path = crate::local::chat::harness_log_path("acp");
-            let mut stderr = String::from_utf8_lossy(&stderr.lock().unwrap())
-                .trim()
-                .to_owned();
+            let (mut stderr, stderr_read) = match stderr.tail() {
+                Ok(bytes) => (String::from_utf8_lossy(&bytes).trim().to_owned(), None),
+                Err(error) => (
+                    String::new(),
+                    Some(format!("could not read {}: {error}", stderr.path.display())),
+                ),
+            };
             let mut start = stderr.len().saturating_sub(MAX_OUTPUT_TAIL_BYTES);
             while !stderr.is_char_boundary(start) {
                 start += 1;
@@ -1098,14 +1334,16 @@ pub(super) async fn spawn(
             };
             let record = json!({
                 "agent": launch.name,
-                "executable": executable.to_string_lossy(),
+                "executable": super::executable_path(&launch.executable)
+                    .unwrap_or_else(|| launch.executable.clone().into())
+                    .to_string_lossy(),
                 "arguments": launch.arguments,
-                "pid": agent_pid,
+                "pid": task_wire.keeper.pid(),
                 "error": format!("{error:#}"),
                 "exit": exit,
                 "stderr": stderr,
-                "stderrReadError": stderr_read.and_then(Result::err),
-                "discardedStdout": discarded_stdout.lock().unwrap().trim_end(),
+                "stderrReadError": stderr_read,
+                "discardedStdout": task_wire.discarded.lock().unwrap().trim_end(),
             });
             match crate::local::chat::harness_log("acp").and_then(|mut file| {
                 file.write_all(format!("{record}\n").as_bytes())
@@ -1114,7 +1352,7 @@ pub(super) async fn spawn(
                 Ok(()) => format!(
                     "{} {error}.{detail} See {} for details, then try again.",
                     launch.name,
-                    path.display()
+                    crate::local::chat::harness_log_path("acp").display()
                 ),
                 Err(log_error) => {
                     eprintln!("orx up: ACP failure diagnostics: {record}");
@@ -1127,6 +1365,7 @@ pub(super) async fn spawn(
         } else {
             format!("{} was stopped.", launch.name)
         };
+        drop(stderr);
         let _ = closed_sender.send(Some(message.clone()));
         if let Some(sender) = ready_sender.lock().unwrap().take() {
             let _ = sender.send(Err(message));
@@ -1136,8 +1375,11 @@ pub(super) async fn spawn(
         tokio::time::timeout(crate::config::paced(INITIALIZATION_BOUND), ready_receiver).await;
     match initialized {
         Ok(Ok(Ok((connection, initialized)))) => {
+            wire.owner.lock().unwrap()["state"]["initialized"] = initialized.clone();
+            wire.persist()?;
             return Ok(Arc::new(Client {
-                alphaxiv_signed_in: crate::alphaxiv::signed_in(),
+                alphaxiv_signed_in,
+                skills,
                 launch: definition.clone(),
                 configuration_lock: tokio::sync::Mutex::new(()),
                 connection,
@@ -1147,8 +1389,8 @@ pub(super) async fn spawn(
                 closed: closed_receiver,
                 idle_since: Mutex::new(Some(Instant::now())),
                 delegated: client_tools,
-                pid: agent_pid,
-            }))
+                wire,
+            }));
         }
         Ok(Ok(Err(message))) => bail!("{message}"),
         Err(_) => {
@@ -1160,941 +1402,4 @@ pub(super) async fn spawn(
         Ok(Err(_)) => drop(stop_sender),
     }
     bail!("{}", closed_reason(closed_receiver).await?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn definition(mode: &str) -> Definition {
-        Definition {
-            id: format!("acp:{}", uuid::Uuid::new_v4()),
-            name: "Peer".into(),
-            executable: crate::local::acp::fake_agent_interpreter("python3"),
-            arguments: vec![
-                concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/src/local/harness/fixtures/acp-peer.py"
-                )
-                .into(),
-                mode.into(),
-            ],
-            unknown: Default::default(),
-        }
-    }
-
-    async fn new_client(host: &Arc<Host>, id: &str) -> Arc<Client> {
-        let client = host
-            .get(id, &definition("normal"), &std::env::temp_dir())
-            .await
-            .unwrap();
-        let response = client
-            .request(
-                "session/new",
-                json!({"cwd": std::env::temp_dir(), "mcpServers": []}),
-            )
-            .await
-            .unwrap();
-        client.set_native_id(response["sessionId"].as_str().unwrap());
-        client
-    }
-
-    async fn turn(client: &Client, text: &str) {
-        let session = client.native_id().unwrap();
-        let prompt = json!([{"type": "text", "text": format!("ACP_TEST:{text}")}]);
-        client
-            .request(
-                "session/prompt",
-                json!({"sessionId": session, "prompt": prompt}),
-            )
-            .await
-            .unwrap();
-        client.end_turn();
-    }
-
-    fn diagnostics(name: &str) -> Value {
-        let log = std::fs::read_to_string(crate::local::chat::harness_log_path("acp")).unwrap();
-        log.lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .find(|entry| entry["agent"] == name)
-            .unwrap()
-    }
-
-    async fn assert_startup_socket_closed(mut gate: tokio::net::TcpStream) {
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), gate.read(&mut [0]))
-            .await
-            .unwrap();
-        match result {
-            Ok(0) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
-            result => panic!("The stopped agent kept its startup socket open: {result:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn setup_and_chats_accept_windows_framing_fragmented_unicode_and_stdout_noise() {
-        let host = Arc::new(Host::default());
-        for mode in [
-            "transport-crlf",
-            "transport-fragments",
-            "transport-blank",
-            "transport-noise",
-            "transport-bom",
-        ] {
-            let launch = definition(mode);
-            let connected = super::super::test_connection(&launch).await.unwrap();
-            assert_eq!(connected["status"], "connected");
-            if mode == "transport-fragments" {
-                assert_eq!(connected["agentInfo"]["name"], "代理🌸");
-            }
-
-            let client = host
-                .get(mode, &launch, &std::env::temp_dir())
-                .await
-                .unwrap();
-            let session = client
-                .request(
-                    "session/new",
-                    json!({"cwd": std::env::temp_dir(), "mcpServers": []}),
-                )
-                .await
-                .unwrap();
-            client.set_native_id(session["sessionId"].as_str().unwrap());
-            let mut events = client.begin_turn();
-            let response = prompt(&client, "hello").await.unwrap();
-            assert_eq!(response["stopReason"], "end_turn");
-            assert!(matches!(events.try_recv(), Ok(Event::Update(_))));
-            host.stop(mode).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn a_failure_keeps_a_bounded_tail_of_stdout_that_was_not_json() {
-        let host = Arc::new(Host::default());
-        let mut launch = definition("transport-noise");
-        launch.name = format!("Noisy peer {}", uuid::Uuid::new_v4());
-        let client = host
-            .get("noisy", &launch, &std::env::temp_dir())
-            .await
-            .unwrap();
-        let session = client
-            .request(
-                "session/new",
-                json!({"cwd": std::env::temp_dir(), "mcpServers": []}),
-            )
-            .await
-            .unwrap();
-        client.set_native_id(session["sessionId"].as_str().unwrap());
-        client.begin_turn();
-        prompt(&client, "hello").await.unwrap();
-        prompt(&client, "crash").await.unwrap_err();
-
-        let log = diagnostics(&launch.name);
-        assert_eq!(log["stderr"], "");
-        let discarded = log["discardedStdout"].as_str().unwrap();
-        assert!(discarded.len() <= 8192);
-        assert!(!discarded.contains("discarded-prefix"));
-        assert!(
-            discarded.ends_with(
-                "x\n[dotenv@17.2.0] injecting env (0)\nnpm notice banner\n代理 final-stdout-banner"
-            ),
-            "{discarded}"
-        );
-        host.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn slow_initialization_can_finish_after_the_previous_deadline() {
-        use tokio::io::AsyncWriteExt;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mode = format!("gated-init:{}", listener.local_addr().unwrap().port());
-        let launch = definition(&mode);
-        let connecting = tokio::spawn(async move { super::super::test_connection(&launch).await });
-        let (mut gate, _) =
-            tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
-
-        tokio::time::pause();
-        tokio::time::advance(std::time::Duration::from_secs(16)).await;
-        assert!(!connecting.is_finished());
-        tokio::time::resume();
-        gate.write_all(b"\n").await.unwrap();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), connecting)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(result["status"], "connected");
-    }
-
-    #[tokio::test]
-    async fn initialization_timeout_stops_the_agent_and_reports_its_diagnostics() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mode = format!("gated-init:{}", listener.local_addr().unwrap().port());
-        let mut launch = definition(&mode);
-        launch.name = format!("Timeout peer {}", uuid::Uuid::new_v4());
-        let name = launch.name.clone();
-        let connecting = tokio::spawn(async move { super::super::test_connection(&launch).await });
-        let (gate, _) = tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-
-        tokio::time::pause();
-        tokio::time::advance(std::time::Duration::from_secs(61)).await;
-        tokio::time::resume();
-        let error = tokio::time::timeout(std::time::Duration::from_secs(5), connecting)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(&name), "{error}");
-        assert!(error.contains("60"), "{error}");
-        assert!(error.contains(
-            &crate::local::chat::harness_log_path("acp")
-                .display()
-                .to_string()
-        ));
-        assert_startup_socket_closed(gate).await;
-        assert!(diagnostics(&name)["error"].as_str().is_some());
-    }
-
-    #[tokio::test]
-    async fn cancelling_initialization_stops_its_process() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mode = format!("gated-init:{}", listener.local_addr().unwrap().port());
-        let launch = definition(&mode);
-        let connecting = tokio::spawn(async move { super::super::test_connection(&launch).await });
-        let (gate, _) = tokio::time::timeout(std::time::Duration::from_secs(30), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-
-        connecting.abort();
-        assert!(connecting.await.unwrap_err().is_cancelled());
-        assert_startup_socket_closed(gate).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn slow_cleanup_keeps_the_cause_and_waits_past_five_seconds() {
-        let (sender, receiver) = tokio::sync::watch::channel(Some(
-            "Peer did not initialize within 60 seconds.".to_owned(),
-        ));
-        let waiting = tokio::spawn(closed_reason(receiver));
-        tokio::task::yield_now().await;
-        tokio::time::advance(std::time::Duration::from_secs(6)).await;
-        assert!(!waiting.is_finished());
-        drop(sender);
-        let message = waiting.await.unwrap().unwrap();
-        assert!(message.contains("Peer"));
-        assert!(message.contains("60 seconds"));
-        assert!(!message.contains("may still be stopping"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cleanup_timeout_keeps_the_cause_and_reports_that_stopping_is_incomplete() {
-        let (_sender, receiver) = tokio::sync::watch::channel(Some(
-            "Peer did not initialize within 60 seconds.".to_owned(),
-        ));
-        let message = closed_reason(receiver).await.unwrap();
-        assert!(message.contains("Peer"));
-        assert!(message.contains("60 seconds"));
-        assert!(message.contains("15 seconds"));
-        assert!(message.contains("may still be stopping"));
-    }
-
-    #[tokio::test]
-    async fn failures_keep_a_bounded_stderr_tail_and_observed_exit_status() {
-        let mut launch = definition("stderr-init");
-        launch.name = format!("Startup peer {}", uuid::Uuid::new_v4());
-        let error = super::super::test_connection(&launch)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(&launch.name), "{error}");
-        assert!(error.contains(
-            &crate::local::chat::harness_log_path("acp")
-                .display()
-                .to_string()
-        ));
-        let log = diagnostics(&launch.name);
-        let stderr = log["stderr"].as_str().unwrap();
-        assert!(stderr.len() <= 8192);
-        assert!(!stderr.contains("discarded-prefix"));
-        assert!(stderr.ends_with("代理 final-startup-cause"));
-        assert!(error.contains("代理 final-startup-cause"), "{error}");
-        assert!(!error.contains("xxxx"), "{error}");
-        assert!(log["exit"].is_string());
-        assert!(log["stderrReadError"].is_null());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = std::fs::metadata(crate::local::chat::harness_log_path("acp"))
-                .unwrap()
-                .permissions();
-            assert_eq!(permissions.mode() & 0o077, 0);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_long_stderr_excerpt_is_bounded_without_splitting_unicode() {
-        let error = super::super::test_connection(&definition("stderr-init:long"))
-            .await
-            .unwrap_err()
-            .to_string();
-        let excerpt = error
-            .split_once("Agent output: ")
-            .unwrap()
-            .1
-            .split_once(". See ")
-            .unwrap()
-            .0;
-        assert!(excerpt.len() <= 320, "{error}");
-        assert!(excerpt.ends_with("final-startup-cause"), "{error}");
-        assert!(!excerpt.contains('�'), "{error}");
-        assert!(excerpt.contains("代理"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn an_unwritable_log_reports_the_failure_without_claiming_it_was_saved() {
-        if !crate::config::in_test_child(&[]) {
-            return;
-        }
-        let path = crate::local::chat::harness_log_path("acp");
-        std::fs::create_dir_all(&path).unwrap();
-
-        let launch = definition("stderr-init");
-        let error = super::super::test_connection(&launch)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(&launch.name), "{error}");
-        assert!(error.contains("Could not save"), "{error}");
-        assert!(error.contains(&path.display().to_string()), "{error}");
-        assert!(!error.contains("See "), "{error}");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_spared_detached_command_can_keep_writing_to_stderr() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        for (mode, spare) in [("detached-stderr", true), ("orphan-stderr", false)] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mode = format!("{mode}:{}", listener.local_addr().unwrap().port());
-            let host = Arc::new(Host::default());
-            let client = host
-                .get("detached-stderr", &definition(&mode), &std::env::temp_dir())
-                .await
-                .unwrap();
-            let session = client
-                .request(
-                    "session/new",
-                    json!({"cwd": std::env::temp_dir(), "mcpServers": []}),
-                )
-                .await
-                .unwrap();
-            client.set_native_id(session["sessionId"].as_str().unwrap());
-            client.begin_turn();
-            prompt(&client, "detached-stderr").await.unwrap();
-            let (mut gate, _) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            let mut ready = [0; 5];
-            gate.read_exact(&mut ready).await.unwrap();
-            tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                client.end(Stop::Shutdown(spare)),
-            )
-            .await
-            .expect("shutdown waited for an orphan's stderr pipe");
-            gate.write_all(b"\n").await.unwrap();
-            let mut output = Vec::new();
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                gate.read_to_end(&mut output),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(output, b"writable");
-            host.shutdown().await;
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_turn_that_loses_its_agent_keeps_the_failure_details() {
-        let host = Arc::new(Host::default());
-        for mode in ["stderr-turn", "invalid-utf8-turn"]
-            .into_iter()
-            .cycle()
-            .take(8)
-        {
-            let mut launch = definition(mode);
-            launch.name = format!("Turn peer {}", uuid::Uuid::new_v4());
-            let client = host
-                .get(mode, &launch, &std::env::temp_dir())
-                .await
-                .unwrap();
-            let session = client
-                .request(
-                    "session/new",
-                    json!({"cwd": std::env::temp_dir(), "mcpServers": []}),
-                )
-                .await
-                .unwrap();
-            client.set_native_id(session["sessionId"].as_str().unwrap());
-            client.begin_turn();
-            let rejected = prompt(&client, "error").await.unwrap_err();
-            assert_eq!(
-                rejected
-                    .downcast_ref::<agent_client_protocol::Error>()
-                    .unwrap()
-                    .code,
-                agent_client_protocol::ErrorCode::InternalError
-            );
-            assert_eq!(
-                prompt(&client, "hello").await.unwrap()["stopReason"],
-                "end_turn"
-            );
-            let error = prompt(&client, "crash").await.unwrap_err().to_string();
-            assert!(error.contains(&launch.name), "{error}");
-            assert!(error.contains(
-                &crate::local::chat::harness_log_path("acp")
-                    .display()
-                    .to_string()
-            ));
-            let log = diagnostics(&launch.name);
-            assert_eq!(log["stderr"], "final-turn-cause");
-            if mode == "invalid-utf8-turn" {
-                assert_eq!(log["discardedStdout"], "(a line that is not UTF-8)");
-            }
-            assert!(error.contains("final-turn-cause"), "{error}");
-        }
-        host.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn reaper_keeps_an_agent_only_while_its_terminal_runs() {
-        use crate::local::agent_lifecycle::IdlePolicy;
-        let host = Arc::new(Host::default());
-        let kept = |id: &str| {
-            host.clients
-                .lock()
-                .unwrap()
-                .get(id)
-                .is_some_and(|slot| slot.try_lock().is_ok_and(|saved| saved.is_some()))
-        };
-        let later = Instant::now() + std::time::Duration::from_secs(60 * 60);
-
-        let client = new_client(&host, "terminal").await;
-        turn(&client, "live-terminal").await;
-        for policy in [IdlePolicy::DEFAULT, IdlePolicy::LOW_MEMORY] {
-            host.reap_idle_at(later, policy).await;
-            assert!(kept("terminal"), "reaped while its terminal ran");
-        }
-        turn(&client, "kill-live-terminal").await;
-        host.reap_idle_at(later, IdlePolicy::DEFAULT).await;
-        assert!(!kept("terminal"), "kept after its terminal exited");
-        assert!(client.closed.borrow().is_some());
-
-        let client = new_client(&host, "reported").await;
-        turn(&client, "background").await;
-        let cancel = async {
-            tokio::task::yield_now().await;
-            client.cancel();
-        };
-        tokio::join!(turn(&client, "hang"), cancel);
-        assert!(
-            client.closed.borrow().is_none(),
-            "the cancel ended the agent"
-        );
-        host.reap_idle_at(later, IdlePolicy::DEFAULT).await;
-        assert!(
-            !kept("reported"),
-            "a call left running after a cancel kept the agent"
-        );
-        host.shutdown().await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn reaper_keeps_an_agent_while_a_command_it_detached_runs() {
-        use crate::local::agent_lifecycle::IdlePolicy;
-        let host = Arc::new(Host::default());
-        let kept = || {
-            host.clients
-                .lock()
-                .unwrap()
-                .get("detached")
-                .is_some_and(|slot| slot.try_lock().is_ok_and(|saved| saved.is_some()))
-        };
-        let later = Instant::now() + std::time::Duration::from_secs(60 * 60);
-        let client = new_client(&host, "detached").await;
-        // A helper in the agent's own session, like agy's MCP servers, keeps nothing.
-        turn(&client, "attached").await;
-        turn(&client, "detached").await;
-        for policy in [IdlePolicy::DEFAULT, IdlePolicy::LOW_MEMORY] {
-            host.reap_idle_at(later, policy).await;
-            assert!(kept(), "reaped while its detached command ran");
-        }
-
-        turn(&client, "end-detached").await;
-        host.reap_idle_at(later, IdlePolicy::DEFAULT).await;
-        assert!(!kept(), "kept after its detached command exited");
-        assert!(client.closed.borrow().is_some());
-        host.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn alphaxiv_server_reaches_new_loaded_and_resumed_sessions() {
-        use agent_client_protocol::schema::v1::NewSessionRequest;
-        for mode in ["alphaxiv-load", "alphaxiv-resume"] {
-            let host = Arc::new(Host::default());
-            let cwd = std::env::temp_dir();
-            let client = host.get(mode, &definition(mode), &cwd).await.unwrap();
-            let response = client
-                .request(
-                    "session/new",
-                    NewSessionRequest::new(&cwd)
-                        .mcp_servers(super::super::alphaxiv_mcp_servers().unwrap()),
-                )
-                .await
-                .unwrap();
-            let native_id = response["sessionId"].as_str().unwrap();
-            client
-                .restore(
-                    native_id,
-                    &cwd,
-                    super::super::alphaxiv_mcp_servers().unwrap(),
-                )
-                .await
-                .unwrap();
-            host.shutdown().await;
-        }
-    }
-
-    #[tokio::test]
-    async fn restoring_a_session_the_agent_no_longer_lists_is_not_found() {
-        let host = Arc::new(Host::default());
-        let cwd = std::env::temp_dir();
-        let client = host
-            .get("unlisted", &definition("unlisted"), &cwd)
-            .await
-            .unwrap();
-        let code = |error: crate::error::Error| {
-            error
-                .downcast_ref::<agent_client_protocol::Error>()
-                .map(|error| error.code)
-        };
-        let gone = client.restore("gone", &cwd, vec![]).await.unwrap_err();
-        assert_eq!(
-            code(gone),
-            Some(agent_client_protocol::ErrorCode::ResourceNotFound)
-        );
-        // Listed on the second page: the agent still has it, so its own error stands.
-        let kept = client.restore("kept", &cwd, vec![]).await.unwrap_err();
-        assert_eq!(
-            code(kept),
-            Some(agent_client_protocol::ErrorCode::InternalError)
-        );
-        host.shutdown().await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn an_idle_stop_spares_only_commands_in_their_own_sessions() {
-        // An orphan stays a zombie under an init that never reaps it, as in some containers.
-        fn running(pid: libc::pid_t) -> bool {
-            let state = crate::process::command("ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
-                .unwrap();
-            String::from_utf8_lossy(&state.stdout)
-                .trim()
-                .chars()
-                .next()
-                .is_some_and(|state| state != 'Z')
-        }
-        async fn exits(pid: libc::pid_t) -> bool {
-            for _ in 0..200 {
-                if !running(pid) {
-                    return true;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            false
-        }
-        for idle in [true, false] {
-            let pids = std::env::temp_dir().join(format!("orx-acp-pids-{}", uuid::Uuid::new_v4()));
-            let peer = definition("normal");
-            let mut launch = peer.clone();
-            launch.executable = crate::local::acp::fake_agent_interpreter("sh");
-            launch.arguments = [
-                "-c".into(),
-                r#"python3 -c 'import os, time; os.setsid(); time.sleep(60)' & echo $! > "$0"
-sleep 60 & echo $! >> "$0"
-exec "$@""#
-                    .into(),
-                pids.to_string_lossy().into_owned(),
-                peer.executable,
-            ]
-            .into_iter()
-            .chain(peer.arguments)
-            .collect();
-            let host = Arc::new(Host::default());
-            let client = host
-                .get("detached", &launch, &std::env::temp_dir())
-                .await
-                .unwrap();
-            let started = std::fs::read_to_string(&pids).unwrap();
-            std::fs::remove_file(&pids).unwrap();
-            let started: Vec<libc::pid_t> =
-                started.lines().map(|pid| pid.parse().unwrap()).collect();
-            let [detached, attached] = started[..] else {
-                panic!("expected two commands: {started:?}");
-            };
-            client.end(Stop::Shutdown(idle)).await;
-            assert!(
-                exits(attached).await,
-                "a command in the agent's group outlived it"
-            );
-            if idle {
-                assert!(running(detached), "an idle stop killed a detached command");
-                unsafe { libc::kill(detached, libc::SIGKILL) };
-            } else {
-                assert!(exits(detached).await, "a detached command outlived a stop");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_changed_launch_restarts_the_resident_process() {
-        let host = Arc::new(Host::default());
-        let cwd = std::env::temp_dir();
-        let launch = definition("normal");
-        let first = host.get("relaunch", &launch, &cwd).await.unwrap();
-        let again = host.get("relaunch", &launch, &cwd).await.unwrap();
-        assert!(Arc::ptr_eq(&first, &again));
-        let mut changed = launch.clone();
-        changed.arguments.push("--changed".into());
-        let restarted = host.get("relaunch", &changed, &cwd).await.unwrap();
-        assert!(!Arc::ptr_eq(&first, &restarted));
-        assert!(first.closed.borrow().is_some());
-        host.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn resident_process_receives_owning_chat_connection() {
-        let host = Arc::new(Host::default());
-        host.set_up_port(4901);
-        host.get(
-            "environment-chat",
-            &definition("environment"),
-            &std::env::temp_dir(),
-        )
-        .await
-        .unwrap();
-        host.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn stalled_session_setup_times_out_and_stops_the_process() {
-        let host = Arc::new(Host::default());
-        let client = host
-            .get(
-                "stalled",
-                &definition("stalled-setup"),
-                &std::env::temp_dir(),
-            )
-            .await
-            .unwrap();
-        let error = client
-            .request_with_timeout(
-                "session/new",
-                json!({"cwd": std::env::temp_dir(), "mcpServers": []}),
-                std::time::Duration::from_secs(1),
-            )
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("session/new timed out"));
-        assert!(client.closed.borrow().is_some());
-        host.stop("stalled").await;
-    }
-
-    async fn prompt(client: &Client, text: &str) -> Result<Value> {
-        client
-            .request(
-                "session/prompt",
-                json!({"sessionId": client.native_id(), "prompt": [{"type":"text", "text": text}]}),
-            )
-            .await
-    }
-
-    #[tokio::test]
-    async fn peer_interleaves_permissions_without_blocking_notifications() {
-        let host = Arc::new(Host::default());
-        let client = new_client(&host, "chat").await;
-        for selected in ["opaque-once", "opaque-deny"] {
-            let mut events = client.begin_turn();
-            let task_client = client.clone();
-            let task = tokio::spawn(async move { prompt(&task_client, "permission").await });
-            let id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if let Some(Event::Permission { id, .. }) = events.recv().await {
-                        break id;
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            let waiting = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(
-                matches!(waiting, Event::Update(value) if value["content"]["text"] == "while waiting")
-            );
-            assert!(host.answer("other-chat", &id, selected).await.is_err());
-            assert!(host.answer("chat", &id, "not-offered").await.is_err());
-            host.answer("chat", &id, selected).await.unwrap();
-            assert!(host.answer("chat", &id, selected).await.is_err());
-            tokio::time::timeout(std::time::Duration::from_secs(5), task)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            client.end_turn();
-        }
-        host.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn automatic_approval_uses_only_offered_single_action_grants() {
-        let host = Arc::new(Host::default());
-        let client = new_client(&host, "auto-approval").await;
-        for (text, automatic) in [
-            ("permission", true),
-            ("permission-always", false),
-            ("permission-deny", false),
-            ("permission-switch", false),
-        ] {
-            let mut events = client.begin_turn();
-            let task_client = client.clone();
-            let task = tokio::spawn(async move { prompt(&task_client, text).await });
-            let id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if let Some(Event::Permission { id, .. }) = events.recv().await {
-                        break id;
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            let approved = client.approve_pending().unwrap();
-            if automatic {
-                assert_eq!(approved, vec![(id, "opaque-once".into())]);
-            } else {
-                assert!(approved.is_empty());
-                assert!(client.awaiting_permission());
-                client.answer(&id, "opaque-deny").unwrap();
-            }
-            assert!(client.approve_pending().unwrap().is_empty());
-            tokio::time::timeout(std::time::Duration::from_secs(5), task)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            client.end_turn();
-        }
-        host.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn peer_files_terminals_and_conversation_are_isolated() {
-        let host = Arc::new(Host::default());
-        let first = new_client(&host, "first").await;
-        let second = new_client(&host, "second").await;
-        let mut first_events = first.begin_turn();
-        let mut second_events = second.begin_turn();
-        let path = std::env::temp_dir().join(format!("acp-peer-file-{}", uuid::Uuid::new_v4()));
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            prompt(&first, &format!("files:{}", path.display())),
-        )
-        .await
-        .unwrap();
-        result.unwrap();
-        assert_eq!(
-            tokio::fs::read_to_string(&path).await.unwrap(),
-            "one\ntwo\nthree\n"
-        );
-        assert!(second_events.try_recv().is_err());
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            prompt(&first, "terminal"),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let mut terminal_output = None;
-        while let Ok(event) = first_events.try_recv() {
-            if let Event::TerminalOutput { output, .. } = event {
-                terminal_output = Some(output);
-            }
-        }
-        let output =
-            terminal_output.expect("delegated terminal output reaches the transcript stream");
-        assert!(!output.is_empty() && output.len() <= 100);
-        assert!(second_events.try_recv().is_err());
-        tokio::time::timeout(std::time::Duration::from_secs(5), prompt(&second, "hello"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(second_events.recv().await, Some(Event::Update(value)) if value["content"]["text"] == "turn 1")
-        );
-        first.end_turn();
-        second.end_turn();
-        host.stop("first").await;
-        assert!(host.connected("first").await.is_err());
-        assert!(!host.clients.lock().unwrap().contains_key("first"));
-        assert!(host.connected("second").await.is_ok());
-        host.shutdown().await;
-        tokio::fs::remove_file(path).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn cancellation_resolves_native_permission_as_cancelled() {
-        let host = Arc::new(Host::default());
-        let client = new_client(&host, "chat").await;
-        let mut events = client.begin_turn();
-        let task_client = client.clone();
-        let task = tokio::spawn(async move { prompt(&task_client, "permission").await });
-        let id = loop {
-            if let Some(Event::Permission { id, .. }) = events.recv().await {
-                break id;
-            }
-        };
-        client.end_turn();
-        assert!(client.approve_pending().unwrap().is_empty());
-        tokio::time::timeout(std::time::Duration::from_secs(5), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(client.answer(&id, "opaque-once").is_err());
-        host.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn one_shot_configuration_updates_reach_the_turn_without_a_stored_chat() {
-        let host = Arc::new(Host::default());
-        let client = new_client(&host, "acp-oneshot-configuration").await;
-        client.mark_one_shot();
-        let mut events = client.begin_turn();
-        client
-            .request(
-                "session/set_config_option",
-                json!({"sessionId": client.native_id(), "configId": "opaque-model", "value": "second"}),
-            )
-            .await
-            .unwrap();
-        // No chat session has this ID, so a store write would fail and drop the update.
-        assert!(
-            matches!(events.try_recv(), Ok(Event::Update(update)) if update["sessionUpdate"] == "current_mode_update")
-        );
-        client.end_turn();
-        host.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn chat_configuration_updates_from_the_agent_are_stored() {
-        let store = crate::store::Store::open().unwrap();
-        let id = format!("chat_{}", uuid::Uuid::new_v4());
-        store
-            .create_chat_session(&crate::store::StoredChatSession {
-                profile_id: None,
-                id: id.clone(),
-                project_id: "proj_1".into(),
-                harness: super::super::presets().remove(0).launch.id,
-                native_session_id: None,
-                native_fork_at: None,
-                title: None,
-                title_source: None,
-                model: None,
-                service_tier: None,
-                permission_mode: None,
-                plan_mode: false,
-                plan_reset_pending: false,
-                reasoning_level: None,
-                archived: false,
-                context_usage_json: None,
-                bootstrap_context: None,
-                goal: None,
-                autonomy: None,
-                active_leaf_id: None,
-                side_parent_session_id: None,
-                side_parent_leaf_id: None,
-                created_at: 1,
-                updated_at: 1,
-            })
-            .unwrap();
-        store
-            .set_acp_configuration(&id, &json!({"modes": {"currentModeId": "initial"}}))
-            .unwrap();
-        let host = Arc::new(Host::default());
-        let client = new_client(&host, &id).await;
-        let mut events = client.begin_turn();
-        client
-            .request(
-                "session/set_config_option",
-                json!({"sessionId": client.native_id(), "configId": "opaque-model", "value": "second"}),
-            )
-            .await
-            .unwrap();
-        // The update reaches the turn only after the store write.
-        assert!(
-            matches!(events.try_recv(), Ok(Event::Update(update)) if update["sessionUpdate"] == "current_mode_update")
-        );
-        let configuration = store.acp_session_state(&id).unwrap().unwrap().configuration;
-        assert_eq!(configuration["modes"]["currentModeId"], "agent-changed");
-        client.end_turn();
-        host.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn failed_initialization_and_process_death_are_explicit() {
-        let host = Arc::new(Host::default());
-        for mode in ["incompatible", "auth-init", "crash-init", "shapeless-init"] {
-            let error = host
-                .get(mode, &definition(mode), &std::env::temp_dir())
-                .await
-                .err()
-                .expect("initialization must fail")
-                .to_string();
-            if mode == "incompatible" {
-                assert!(error.contains("stable v1"), "{error}");
-                assert!(error.contains("Incompatible ACP protocol"), "{error}");
-            }
-            if mode == "shapeless-init" {
-                assert!(error.contains("protocolVersion"), "{error}");
-            }
-        }
-        let client = new_client(&host, "crash").await;
-        client.begin_turn();
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), prompt(&client, "crash"))
-                .await
-                .unwrap()
-                .is_err()
-        );
-        host.shutdown().await;
-    }
 }

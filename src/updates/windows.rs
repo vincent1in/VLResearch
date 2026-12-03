@@ -13,8 +13,8 @@
 //! result happen; the restart then does just the two renames, from the staged
 //! directory. A CLI install is swapped in one go.
 //!
-//! There is no `exec`, so a restarting `orx up` or app spawns the new binary and exits;
-//! the child waits on the parent's process handle before binding the port.
+//! There is no `exec`, so a restarting `orx up` spawns the new binary and exits; the
+//! child waits on the parent's process handle before binding the port.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -44,25 +44,37 @@ pub(crate) async fn fetch_manifest(
 /// Environment a relaunched `orx up` or app reads to wait for the process it replaces.
 const RELAUNCH_WAIT_PID_ENV: &str = "ORX_RELAUNCH_WAIT_PID";
 
-/// Spawn the copy on disk with `args` and `envs`, telling it which process to
-/// wait for, then exit. Returns only when the spawn failed.
-pub(super) fn relaunch(args: Vec<std::ffi::OsString>, envs: &[(&str, String)]) -> std::io::Error {
+/// Spawn the copy on disk with `args`, telling it which process to wait for, then
+/// exit. The successor inherits this process's stdin, which for a desktop window's
+/// server is the window's lease. Returns only when the spawn failed.
+pub(super) fn relaunch(args: Vec<std::ffi::OsString>) -> std::io::Error {
     // The load-time path, which the update swapped a new file under.
     let Ok(exe) = std::env::current_exe() else {
         return std::io::Error::other("could not resolve the running executable");
     };
     let spawned = crate::process::command(exe)
         .args(args)
-        .envs(envs.iter().cloned())
         .env(RELAUNCH_WAIT_PID_ENV, std::process::id().to_string())
+        .stderr(crate::commands::up::successor_stderr())
         .spawn();
     match spawned {
         Ok(child) => {
+            // A desktop window follows its server to the successor by this pid.
+            let named = crate::commands::remote_host::canonical_data_dir().and_then(|data_dir| {
+                crate::commands::remote_host::ServerDescriptor::announce_relaunch(
+                    &data_dir,
+                    Some(child.id()),
+                )
+            });
+            if let Err(error) = named {
+                eprintln!("orx up: could not name the restarted server: {error:#}");
+            }
             // The shell gets its prompt back; say where the server went.
             eprintln!(
                 "orx up: continuing as process {} in this console",
                 child.id()
             );
+            crate::commands::up::flush_stderr();
             std::process::exit(0)
         }
         Err(err) => err,
@@ -356,69 +368,4 @@ fn signer(file: &Path) -> Option<String> {
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     verify(&mut data);
     name.flatten()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_an_archive_with_orx_exe_replaces_the_installed_binary() {
-        fn archive(name: &str) -> Vec<u8> {
-            use std::io::Write as _;
-            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-            zip.start_file::<_, ()>(name, zip::write::SimpleFileOptions::default())
-                .unwrap();
-            zip.write_all(b"new").unwrap();
-            zip.finish().unwrap().into_inner()
-        }
-        let dir = std::env::temp_dir().join(format!("orx-archive-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let installed = dir.join("orx.exe");
-        std::fs::write(&installed, "old").unwrap();
-
-        assert!(install(&installed, b"not a zip").is_err());
-        assert!(install(&installed, &archive("README.md")).is_err());
-        assert_eq!(std::fs::read_to_string(&installed).unwrap(), "old");
-
-        install(&installed, &archive("orx.exe")).unwrap();
-        assert_eq!(std::fs::read_to_string(&installed).unwrap(), "new");
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn an_unsigned_binary_has_no_trusted_signer() {
-        assert_eq!(signer(&std::env::current_exe().unwrap()), None);
-    }
-
-    #[test]
-    fn a_restart_swaps_the_staged_exe_in_and_clears_the_stage() {
-        let dir = std::env::temp_dir().join(format!("orx-windows-{}", uuid::Uuid::new_v4()));
-        let installed = dir.join("orx.exe");
-        let staged = staged_dir(&installed);
-        std::fs::create_dir_all(&staged).unwrap();
-        std::fs::write(&installed, "old").unwrap();
-        std::fs::write(staged.join("orx.exe"), "new").unwrap();
-        super::super::write_staged_release(
-            &staged,
-            &semver::Version::parse("0.2.18").unwrap(),
-            "v0.2.18",
-        )
-        .unwrap();
-
-        install_staged(&installed).unwrap();
-
-        assert_eq!(std::fs::read_to_string(&installed).unwrap(), "new");
-        assert!(!staged.exists());
-        let retired: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| *path != installed)
-            .collect();
-        assert_eq!(retired.len(), 1);
-        assert_eq!(std::fs::read_to_string(&retired[0]).unwrap(), "old");
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }

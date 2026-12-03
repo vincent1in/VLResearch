@@ -133,13 +133,12 @@ export function createProjectPersistence(
     writerFor(id).queue(next, metadataOnly ? 250 : 0);
   }
 
-  function snapshot(props: Pick<Props, "state" | "pane" | "getScroll" | "sourceModes">, previous: TaskWorkspace | undefined, projectId: string, taskKey: string): TaskWorkspace {
+  function snapshot(props: Pick<Props, "state" | "pane" | "getScroll" | "sourceModes">, projectId: string, taskKey: string): TaskWorkspace {
     const keys = new Set(props.state.fileTabs.map((tab) => fileScrollKey(projectId, taskKey === "new" ? null : taskKey, tab)));
     const scroll = Object.fromEntries(Object.entries(props.getScroll()).filter(([key]) => keys.has(key)));
     const sourceModes = Object.fromEntries(Object.entries(props.sourceModes).filter(([key]) => keys.has(key)));
     const task = rememberWorkspace(props.state, scroll, sourceModes);
-    const active = props.pane ?? previous?.active;
-    const activeKey = active ? rightTabKey(paneTab(active)) : null;
+    const activeKey = props.pane ? rightTabKey(paneTab(props.pane)) : null;
     task.active = task.tabs.find((tab) => rightTabKey(paneTab(tab)) === activeKey) ?? null;
     return task;
   }
@@ -159,7 +158,12 @@ export function createProjectPersistence(
     );
     const [readError, setReadError] = useState<string | null>(null);
     const [attempt, setAttempt] = useState(0);
-    const [loadedProject, setLoadedProject] = useState<string | null>(null);
+    if (projectId && !projectCache.has(projectId)) {
+      const prefetched = queryClient.getQueryState(getProjectUiStateQuery(projectId).queryKey);
+      if (prefetched?.status === "success") projectCache.set(projectId, prefetched.data ?? emptyProjectWorkspace());
+    }
+    const [loadedProject, setLoadedProject] = useState<string | null>(() => (projectId && projectCache.has(projectId) ? projectId : null));
+    const projectLoaded = projectId === null || loadedProject === projectId || projectCache.has(projectId);
     const [renderedScope, setRenderedScope] = useState<string | null>(null);
     const appliedScope = useRef<string | null>(null);
     const appliedPane = useRef<string | null>(null);
@@ -172,7 +176,7 @@ export function createProjectPersistence(
     const capture = useCallback(() => {
       const previous = committed.current;
       if (!previous) return;
-      const task = snapshot({ ...latest.current, state: previous.state, pane: previous.pane }, getTaskWorkspace(projectCache.get(previous.projectId), previous.taskKey), previous.projectId, previous.taskKey);
+      const task = snapshot({ ...latest.current, state: previous.state, pane: previous.pane }, previous.projectId, previous.taskKey);
       save(previous.projectId, previous.location, previous.taskKey, task);
     }, []);
 
@@ -204,7 +208,7 @@ export function createProjectPersistence(
         if (newTaskPromotions.get(previousProject) === taskKey) newTaskPromotions.delete(previousProject);
         committed.current = null;
       }
-      if (!projectId || loadedProject !== projectId) return;
+      if (!projectId || !projectLoaded) return;
       const document = projectCache.get(projectId);
       if (!document) return;
       workspace.current = document;
@@ -228,11 +232,11 @@ export function createProjectPersistence(
         }
       }
       if (isTask) {
-        save(projectId, location, taskKey, snapshot({ state: resolvedState, pane, getScroll, sourceModes }, getTaskWorkspace(document, taskKey), projectId, taskKey));
+        save(projectId, location, taskKey, snapshot({ state: resolvedState, pane, getScroll, sourceModes }, projectId, taskKey));
         committed.current = { projectId, taskKey, scope, location, pane, state: resolvedState };
       } else save(projectId, location);
       workspace.current = projectCache.get(projectId) ?? document;
-    }, [projectId, taskKey, location, pane, paneKey, isTask, firstDemoOpen, state, apply, getScroll, sourceModes, revision, loadedProject, scope, renderedScope, capture]);
+    }, [projectId, taskKey, location, pane, paneKey, isTask, firstDemoOpen, state, apply, getScroll, sourceModes, revision, projectLoaded, scope, renderedScope, capture]);
 
     useEffect(() => {
       const flush = (unloading: boolean) => {
@@ -251,7 +255,7 @@ export function createProjectPersistence(
       else void writers.get(projectId)?.retry();
     }, [projectId, readError]);
 
-    return { ready: projectId === null || (loadedProject === projectId && renderedScope === scope), loaded: projectId === null || loadedProject === projectId, error: readError ?? saveError, retry, capture, workspace };
+    return { ready: projectLoaded && (projectId === null || renderedScope === scope), loaded: projectLoaded, error: readError ?? saveError, retry, capture, workspace };
   }
 
   return {

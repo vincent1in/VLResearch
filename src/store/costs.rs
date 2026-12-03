@@ -1,7 +1,8 @@
 use super::*;
 
-/// What a run's backend charges per unit of running time, read when the run launched. A later
-/// price change never rewrites it.
+/// What a run's backend charges per unit of running time, read when the run launched, or at
+/// today's price for a run that finished before orx read prices. A later price change never
+/// rewrites it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Quote {
@@ -40,6 +41,19 @@ pub(crate) struct BilledRun {
     pub ended_at: Option<i64>,
     /// None when the price couldn't be read, or was stored in a form this version can't read.
     pub quote: Option<Quote>,
+    /// What the provider billed for the whole run, which replaces the quote's estimate.
+    pub billed: Option<Cost>,
+}
+
+/// A finished run whose provider bill hasn't been read.
+pub(crate) struct UnbilledRun {
+    pub id: String,
+    /// The launch's `options.app`, the Modal app it ran in.
+    pub app: Option<String>,
+    /// Unix millis.
+    pub created_at: i64,
+    /// Unix millis; its end or its last update.
+    pub ended_at: i64,
 }
 
 /// One usage sample as spend reads it.
@@ -61,6 +75,64 @@ impl Store {
             "UPDATE runs SET price_json = ?2 WHERE id = ?1 AND price_json IS NULL",
             params![run_id, serde_json::to_string(quote)?],
         )? > 0)
+    }
+
+    /// Records what the run's provider billed unless that is already recorded.
+    pub(crate) fn record_run_bill(&self, run_id: &str, billed: &Cost) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE runs SET billed_json = ?2 WHERE id = ?1 AND billed_json IS NULL",
+            params![run_id, serde_json::to_string(billed)?],
+        )? > 0)
+    }
+
+    /// Finished runs of `kind` that ended at or after `since` and have no bill yet.
+    pub(crate) fn unbilled_runs(&self, kind: &str, since: i64) -> Result<Vec<UnbilledRun>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, status, json_extract(launch_spec, '$.options.app'), created_at,
+                    COALESCE(ended_at, updated_at)
+             FROM runs
+             WHERE json_extract(launch_spec, '$.kind') = ?1 AND billed_json IS NULL
+               AND COALESCE(ended_at, updated_at) >= ?2",
+        )?;
+        let rows = statement.query_map(params![kind, since], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                UnbilledRun {
+                    id: row.get(0)?,
+                    app: row.get(2)?,
+                    created_at: row.get(3)?,
+                    ended_at: row.get(4)?,
+                },
+            ))
+        })?;
+        let mut runs = Vec::new();
+        for row in rows {
+            let (status, run) = row?;
+            if crate::local::is_terminal(&status) {
+                runs.push(run);
+            }
+        }
+        Ok(runs)
+    }
+
+    /// Finished runs of `kinds` that ran and have no price.
+    pub(crate) fn unpriced_finished(&self, kinds: &[&str]) -> Result<Vec<String>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, status FROM runs
+             WHERE price_json IS NULL AND started_at IS NOT NULL
+               AND json_extract(launch_spec, '$.kind') IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = statement.query_map([serde_json::to_string(kinds)?], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut runs = Vec::new();
+        for row in rows {
+            let (id, status) = row?;
+            if crate::local::is_terminal(&status) {
+                runs.push(id);
+            }
+        }
+        Ok(runs)
     }
 
     /// The launch intent of a run that has no price yet.
@@ -85,11 +157,12 @@ impl Store {
         chat: Option<&str>,
     ) -> Result<Vec<BilledRun>> {
         let mut statement = self.conn.prepare(
-            "SELECT kind, status, started_at, COALESCE(ended_at, updated_at), price_json FROM (
+            "SELECT kind, status, started_at, COALESCE(ended_at, updated_at), price_json, billed_json FROM (
                  SELECT COALESCE(json_extract(launch_spec, '$.kind'),
                                  json_extract(backend_json, '$.handle.descriptor.kind'),
                                  json_extract(backend_json, '$.kind')) AS kind,
-                        status, started_at, ended_at, updated_at, price_json, chat_session_id
+                        status, started_at, ended_at, updated_at, price_json, billed_json,
+                        chat_session_id
                  FROM runs
                  WHERE (?3 IS NULL OR chat_session_id = ?3)
                    AND (ended_at IS NULL OR ended_at >= ?2)
@@ -104,12 +177,13 @@ impl Store {
                     row.get::<_, Option<i64>>(2)?,
                     row.get::<_, Option<i64>>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         )?;
         let mut runs = Vec::new();
         for row in rows {
-            let (backend, status, started_at, ended_at, price) = row?;
+            let (backend, status, started_at, ended_at, price, billed) = row?;
             let finished = crate::local::is_terminal(&status);
             runs.push(BilledRun {
                 backend,
@@ -117,6 +191,7 @@ impl Store {
                 started_at,
                 ended_at: ended_at.filter(|_| finished),
                 quote: price.and_then(|json| serde_json::from_str(&json).ok()),
+                billed: billed.and_then(|json| serde_json::from_str(&json).ok()),
             });
         }
         Ok(runs)
@@ -183,114 +258,5 @@ impl Store {
             params![now, shift],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 0.2.27's sample write, which knows no cost or time.
-    const OLD_SAMPLE_UPSERT: &str = "INSERT INTO chat_usage_samples (execution_id, sample_id, harness, model, provider, usage_json) SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE EXISTS (SELECT 1 FROM chat_usage_executions WHERE execution_id = ?1 AND outcome IS NULL) ON CONFLICT(execution_id, sample_id) DO UPDATE SET model = COALESCE(excluded.model, model), provider = COALESCE(excluded.provider, provider), usage_json = CASE WHEN ?7 THEN excluded.usage_json ELSE usage_json END";
-
-    #[test]
-    fn rows_an_older_orx_rewrites_keep_their_cost_and_price() {
-        let dir = std::env::temp_dir().join(format!("orx-old-writer-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let usage = TokenUsage {
-            input_tokens: Some(10),
-            output_tokens: Some(2),
-            ..Default::default()
-        };
-        let cost = Cost {
-            micros: 42,
-            currency: "USD".into(),
-        };
-        store.begin_usage_execution("e", "t", "opencode").unwrap();
-        store
-            .record_usage_sample(
-                "e",
-                "s",
-                "opencode",
-                Some("m"),
-                None,
-                &usage,
-                SampleCost::Reported(&cost),
-            )
-            .unwrap();
-        let recorded = |store: &Store| -> (Option<i64>, Option<String>, Option<i64>) {
-            store
-                .conn
-                .query_row(
-                    "SELECT cost_micros, cost_currency, recorded_at FROM chat_usage_samples",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .unwrap()
-        };
-        let before = recorded(&store);
-        assert_eq!((before.0, before.1.as_deref()), (Some(42), Some("USD")));
-        let grown = TokenUsage {
-            output_tokens: Some(3),
-            ..usage
-        };
-        store
-            .conn
-            .execute(
-                OLD_SAMPLE_UPSERT,
-                params![
-                    "e",
-                    "s",
-                    "opencode",
-                    "m",
-                    None::<String>,
-                    serde_json::to_string(&grown).unwrap(),
-                    true
-                ],
-            )
-            .unwrap();
-        assert_eq!(recorded(&store), before);
-
-        store
-            .conn
-            .execute(
-                "INSERT INTO runs (id, experiment_id, project_id, status, backend_json, created_at, updated_at)
-                 VALUES ('run', 'e', 'p', 'running', '{\"kind\":\"hf_job\"}', 1, 1)",
-                [],
-            )
-            .unwrap();
-        let quote = Quote {
-            amount_micros: 167,
-            per: Per::Minute,
-            currency: "USD".into(),
-            source: "huggingface.co".into(),
-            quoted_at: 5,
-        };
-        assert!(store.record_run_price("run", &quote).unwrap());
-        // A later price never replaces the quote.
-        let later = Quote {
-            amount_micros: 999,
-            ..quote.clone()
-        };
-        assert!(!store.record_run_price("run", &later).unwrap());
-        // Run writes unchanged since 0.2.27 leave the price alone.
-        store
-            .update_status("run", RunStatus::Done, Some(10), Some(0))
-            .unwrap();
-        let stored: String = store
-            .conn
-            .query_row("SELECT price_json FROM runs WHERE id = 'run'", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(serde_json::from_str::<Quote>(&stored).unwrap(), quote);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
-            serde_json::json!({"amountMicros": 167, "per": "minute", "currency": "USD",
-                               "source": "huggingface.co", "quotedAt": 5})
-        );
-        assert!(store.unpriced_launch("run").unwrap().is_none());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

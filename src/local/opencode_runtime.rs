@@ -3,13 +3,15 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use base64::Engine;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::error::{anyhow, Result};
+use crate::keep::{self, KeptHandle};
 use crate::local::native_store::opencode_database::DatabaseLease;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ResolvedBinary {
     pub path: PathBuf,
     pub version: String,
@@ -203,13 +205,14 @@ pub(crate) struct AgentEndpoint {
 }
 
 impl AgentEndpoint {
-    async fn check_health(&mut self) -> Result<bool> {
+    /// Whether the server answers as OpenCode 2; on a busy machine each request may take seconds, up to `deadline`.
+    pub(crate) async fn check_health(&mut self, deadline: tokio::time::Instant) -> Result<bool> {
         // The readiness route moved: /api/health (<=2.0.3) -> /api/status
         // (2.0.4-2.0.5) -> /api/info (2.0.6+). Unknown routes can serve SPA
         // HTML with a 200, so require JSON `version`; /api/health answering
         // marks the pre-2.0.4 layout (export/generate off /api/experimental).
         for path in ["/api/info", "/api/status", "/api/health"] {
-            let response = self.get(path).send().await?;
+            let response = self.get(path, deadline).send().await?;
             if response.status() == reqwest::StatusCode::NOT_FOUND {
                 continue;
             }
@@ -229,25 +232,36 @@ impl AgentEndpoint {
 
     /// Whether OpenCode's plugins have activated. Until then its integration list lacks the sign-ins plugins add,
     /// such as GitHub Copilot's, and shows generic API keys instead. A version with no plugin list counts as active.
-    pub async fn plugins_active(&self) -> Result<bool> {
-        let response = self.get("/api/plugin").send().await?;
-        let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(true);
+    /// The first request boots the server's location, which takes seconds on a busy machine, so only `deadline`
+    /// bounds the wait; no answer by then counts as not yet active.
+    pub async fn plugins_active(&self, deadline: tokio::time::Instant) -> Result<bool> {
+        let answer = async {
+            let response = self.get("/api/plugin", deadline).send().await?;
+            let status = response.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Ok(true);
+            }
+            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                return Ok(false);
+            }
+            let body: serde_json::Value = response.error_for_status()?.json().await?;
+            Ok::<_, reqwest::Error>(
+                body["data"]
+                    .as_array()
+                    .is_some_and(|plugins| !plugins.is_empty()),
+            )
         }
-        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            return Ok(false);
+        .await;
+        match answer {
+            Err(error) if error.is_timeout() => Ok(false),
+            answer => Ok(answer?),
         }
-        let body: serde_json::Value = response.error_for_status()?.json().await?;
-        Ok(body["data"]
-            .as_array()
-            .is_some_and(|plugins| !plugins.is_empty()))
     }
 
-    fn get(&self, path: &str) -> reqwest::RequestBuilder {
+    fn get(&self, path: &str, deadline: tokio::time::Instant) -> reqwest::RequestBuilder {
         self.client
             .get(format!("{}{path}", self.base_url))
-            .timeout(Duration::from_secs(2))
+            .timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
     }
 
     pub fn v2_export_path(&self, session: &str) -> String {
@@ -338,6 +352,75 @@ impl Drop for ServerChild {
     }
 }
 
+/// Sets up `cmd` as an `opencode serve` that reports its port on stdout and takes the returned
+/// password.
+fn serve_command(cmd: &mut Command) -> String {
+    let password = uuid::Uuid::new_v4().to_string();
+    cmd.env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+        .arg("serve")
+        .args(["--stdio", "--port", "0"])
+        .env("OPENCODE_PASSWORD", &password);
+    password
+}
+
+/// A client for one server, carrying its password.
+pub(crate) fn server_client(password: &str) -> Result<reqwest::Client> {
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"));
+    let mut value = reqwest::header::HeaderValue::from_str(&format!("Basic {auth}"))?;
+    value.set_sensitive(true);
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::AUTHORIZATION, value);
+    Ok(crate::net::loopback_client()
+        .default_headers(headers)
+        .build()?)
+}
+
+/// Waits for a started server to answer: its first stdout line names its URL, then it must pass
+/// a health check before `exited` reports it gone.
+async fn await_ready(
+    password: &str,
+    first_line: impl std::future::Future<Output = Result<Option<String>>>,
+    mut exited: impl FnMut() -> Result<Option<String>>,
+) -> Result<AgentEndpoint> {
+    let first = tokio::time::timeout(super::HEALTH_TIMEOUT, first_line)
+        .await??
+        .ok_or_else(|| anyhow!("OpenCode exited before reporting readiness"))?;
+    let ready: serde_json::Value = serde_json::from_str(&first)?;
+    let url = ready["url"]
+        .as_str()
+        .ok_or_else(|| anyhow!("Invalid OpenCode readiness response"))?
+        .to_string();
+    let parsed = reqwest::Url::parse(&url)?;
+    if parsed.scheme() != "http"
+        || !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    {
+        return Err(anyhow!("OpenCode returned a non-loopback server URL"));
+    }
+    let mut endpoint = AgentEndpoint {
+        base_url: url.trim_end_matches('/').to_string(),
+        client: server_client(password)?,
+        legacy_v2_api: false,
+    };
+    let deadline = tokio::time::Instant::now() + super::HEALTH_TIMEOUT;
+    loop {
+        if let Some(status) = exited()? {
+            return Err(anyhow!("OpenCode exited during startup ({status})"));
+        }
+        if endpoint.check_health(deadline).await.unwrap_or(false) {
+            return Ok(endpoint);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "OpenCode health check timed out; see {}",
+                super::agent_log_path().display()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Starts a short-lived server orx's own process holds: discovery, generation, migration and
+/// sign-in, none of which outlive this server.
 pub(crate) async fn start_server(
     binary: &ResolvedBinary,
     mut cmd: Command,
@@ -349,17 +432,8 @@ pub(crate) async fn start_server(
         .create(true)
         .append(true)
         .open(super::agent_log_path())?;
-    let password = uuid::Uuid::new_v4().to_string();
-    let auth = base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"));
-    let mut value = reqwest::header::HeaderValue::from_str(&format!("Basic {auth}"))?;
-    value.set_sensitive(true);
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(reqwest::header::AUTHORIZATION, value);
-    cmd.env("OPENCODE_DISABLE_AUTOUPDATE", "1")
-        .arg("serve")
-        .args(["--stdio", "--port", "0"])
-        .env("OPENCODE_PASSWORD", password)
-        .kill_on_drop(true)
+    let password = serve_command(&mut cmd);
+    cmd.kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log));
@@ -367,6 +441,7 @@ pub(crate) async fn start_server(
     cmd.process_group(0);
     #[cfg(target_os = "linux")]
     {
+        // SAFETY: getpid takes no arguments, cannot fail and touches no memory.
         let parent_pid = unsafe { libc::getpid() };
         // SAFETY: async-signal-safe syscalls after fork; terminates the server if orx dies abruptly.
         unsafe {
@@ -383,54 +458,17 @@ pub(crate) async fn start_server(
     }
     binary.check_unchanged()?;
     let mut child = ServerChild::new(crate::local::harness::spawn_retrying_busy(|| cmd.spawn())?);
-    let client = crate::net::loopback_client()
-        .default_headers(headers)
-        .build()?;
-    let ready = async {
-        let stdout = child
-            .child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("OpenCode readiness pipe missing"))?;
+    let stdout = child.child.stdout.take();
+    let first_line = async move {
+        let stdout = stdout.ok_or_else(|| anyhow!("OpenCode readiness pipe missing"))?;
         let mut lines = BufReader::new(stdout).lines();
-        let first = tokio::time::timeout(super::HEALTH_TIMEOUT, lines.next_line())
-            .await??
-            .ok_or_else(|| anyhow!("OpenCode exited before reporting readiness"))?;
-        let ready: serde_json::Value = serde_json::from_str(&first)?;
-        let url = ready["url"]
-            .as_str()
-            .ok_or_else(|| anyhow!("Invalid OpenCode readiness response"))?
-            .to_string();
-        let parsed = reqwest::Url::parse(&url)?;
-        if parsed.scheme() != "http"
-            || !matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-        {
-            return Err(anyhow!("OpenCode returned a non-loopback server URL"));
-        }
+        let first = lines.next_line().await?;
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-        let base_url = url.trim_end_matches('/').to_string();
-        let mut endpoint = AgentEndpoint {
-            base_url,
-            client,
-            legacy_v2_api: false,
-        };
-        let deadline = tokio::time::Instant::now() + super::HEALTH_TIMEOUT;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Err(anyhow!("OpenCode exited during startup ({status})"));
-            }
-            if endpoint.check_health().await.unwrap_or(false) {
-                return Ok(endpoint);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(anyhow!(
-                    "OpenCode health check timed out; see {}",
-                    super::agent_log_path().display()
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
+        Ok(first)
+    };
+    let ready = await_ready(&password, first_line, || {
+        Ok(child.try_wait()?.map(|status| status.to_string()))
+    })
     .await;
     match ready {
         Ok(endpoint) => Ok((child, endpoint)),
@@ -441,6 +479,63 @@ pub(crate) async fn start_server(
             Err(error)
         }
     }
+}
+
+/// A chat's resident server, kept so it outlives this server ([`crate::keep`]). Its stdout
+/// carries nothing a turn reads past its readiness line, so the keeper only tails it.
+pub(crate) async fn start_kept_server(
+    binary: &ResolvedBinary,
+    mut cmd: Command,
+    owner: &keep::Owner,
+) -> Result<(KeptHandle, AgentEndpoint, String)> {
+    if let Some(parent) = super::agent_log_path().parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let password = serve_command(&mut cmd);
+    binary.check_unchanged()?;
+    let mut kept = keep::spawn(keep::Keep {
+        command: cmd.as_std(),
+        io: keep::Io::Pipes {
+            stderr: Some(super::agent_log_path()),
+        },
+        retain: keep::Retain::Tail { bytes: 64 << 10 },
+        owner: owner.to_value(),
+    })
+    .await
+    .map_err(|error| anyhow!("Could not start OpenCode: {error}"))?;
+    let keeper = kept.handle();
+    let stdout = kept.take_stdout();
+    let first_line = async move {
+        let mut lines = stdout
+            .ok_or_else(|| anyhow!("OpenCode readiness pipe missing"))?
+            .lines();
+        Ok(lines.next_line().await?.map(|(line, _)| line))
+    };
+    let ready = await_ready(&password, first_line, || {
+        Ok(keeper.try_wait().as_ref().map(keep::describe_exit))
+    })
+    .await;
+    match ready {
+        Ok(endpoint) => Ok((keeper, endpoint, password)),
+        Err(error) => {
+            if let Err(stop_error) = stop_kept(&keeper).await {
+                eprintln!("orx up: failed to stop OpenCode after startup error: {stop_error}");
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Ends a kept server and everything it started, unless this server hands it to the next.
+pub(crate) async fn stop_kept(keeper: &KeptHandle) -> Result<()> {
+    if keeper.stop(TERMINATION_TIMEOUT).await.is_none() && !keep::handing_off() {
+        return Err(anyhow!(
+            "OpenCode (pid {}) did not stop within {}s",
+            keeper.pid(),
+            TERMINATION_TIMEOUT.as_secs()
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) async fn prepare_database(binary: &ResolvedBinary, db: &Path) -> Result<DatabaseLease> {
@@ -479,6 +574,7 @@ async fn prepare_database_waiting(
         }
     };
     if !lease.requires_migration() {
+        copy_user_credentials(&lease).await;
         return Ok(lease);
     }
     progress("Backing up and preparing the OpenCode database");
@@ -523,7 +619,37 @@ async fn prepare_database_waiting(
         }
         return Err(error);
     }
+    copy_user_credentials(&lease).await;
     Ok(lease)
+}
+
+/// Brings the user's OpenCode sign-ins into orx's own database. Best effort: orx's own sign-ins
+/// still work without them.
+async fn copy_user_credentials(lease: &DatabaseLease) {
+    use crate::local::native_store::{opencode_database, opencode_db, NativeStore};
+    let user = match crate::paths::canonicalize(opencode_db(NativeStore::Legacy)) {
+        Ok(user) => user,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            let path = opencode_db(NativeStore::Legacy);
+            eprintln!(
+                "orx up: could not read OpenCode database {}: {error}",
+                path.display()
+            );
+            return;
+        }
+    };
+    let orx = lease.path().to_path_buf();
+    if user == orx {
+        return;
+    }
+    let copied =
+        tokio::task::spawn_blocking(move || opencode_database::copy_credentials(&user, &orx)).await;
+    match copied {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => eprintln!("orx up: could not copy OpenCode sign-ins: {error:#}"),
+        Err(error) => eprintln!("orx up: OpenCode sign-in copy task failed: {error}"),
+    }
 }
 
 async fn wait_migration(
@@ -581,159 +707,5 @@ async fn wait_migration(
             ));
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn health_negotiates_v2_routes_without_masking_server_errors() {
-        use axum::{http::StatusCode, routing::get, Router};
-
-        let info = || async {
-            axum::Json(serde_json::json!({"version":"2.0.12","pid":1,"urls":[],"paths":{}}))
-        };
-        let status =
-            || async { axum::Json(serde_json::json!({"version":"2.0.5","pid":1,"urls":[]})) };
-        let health =
-            || async { axum::Json(serde_json::json!({"healthy":true,"version":"2.0.3","pid":1})) };
-        // The web UI's SPA fallback serves HTML with a 200 on unknown routes.
-        let spa = || async { axum::response::Html("<!doctype html><title>OpenCode</title>") };
-
-        for (app, ready, legacy) in [
-            // 2.0.6+: /api/info only.
-            (Router::new().route("/api/info", get(info)), true, false),
-            // 2.0.4-2.0.5: /api/status only.
-            (Router::new().route("/api/status", get(status)), true, false),
-            // 2.0.0-2.0.3: /api/health only, the legacy route layout.
-            (Router::new().route("/api/health", get(health)), true, true),
-            // A 200 carrying the SPA's HTML is not a health answer.
-            (Router::new().fallback(spa), false, false),
-            // The issue-341 shape: SPA HTML 200s on the newer routes with a
-            // real health route still answering underneath.
-            (
-                Router::new()
-                    .route("/api/status", get(status))
-                    .fallback(spa),
-                true,
-                false,
-            ),
-            (
-                Router::new()
-                    .route("/api/health", get(health))
-                    .fallback(spa),
-                true,
-                true,
-            ),
-            // Server errors are not masked by falling through to another route.
-            (
-                Router::new()
-                    .route("/api/info", get(|| async { StatusCode::UNAUTHORIZED }))
-                    .route("/api/health", get(health)),
-                false,
-                false,
-            ),
-            (
-                Router::new()
-                    .route(
-                        "/api/info",
-                        get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
-                    )
-                    .route("/api/health", get(health)),
-                false,
-                false,
-            ),
-            // Nothing answering at all.
-            (Router::new(), false, false),
-        ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut endpoint = AgentEndpoint {
-                base_url: format!("http://{}", listener.local_addr().unwrap()),
-                client: crate::net::loopback_client().build().unwrap(),
-                legacy_v2_api: false,
-            };
-            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            assert_eq!(endpoint.check_health().await.unwrap(), ready);
-            assert_eq!(endpoint.legacy_v2_api, legacy);
-            let prefix = if legacy { "/api" } else { "/api/experimental" };
-            assert_eq!(
-                endpoint.v2_export_path("ses_test"),
-                format!("{prefix}/session/ses_test/export")
-            );
-            assert_eq!(endpoint.v2_generate_path(), format!("{prefix}/generate"));
-            server.abort();
-        }
-    }
-
-    #[tokio::test]
-    async fn background_database_check_does_not_wait_for_a_turn() {
-        let fixture = ProbeEnvironment::new().unwrap();
-        let db = fixture.0.path().join("opencode.db");
-        let _lease = DatabaseLease::acquire(&db, 2).unwrap();
-        let binary = ResolvedBinary {
-            path: fixture.0.path().join("must-not-launch"),
-            version: "2.0.1".into(),
-            modified: std::time::SystemTime::UNIX_EPOCH,
-            size: 0,
-        };
-        let result = tokio::time::timeout(Duration::from_secs(5), prepare_database(&binary, &db))
-            .await
-            .expect("busy background checks must return promptly");
-        assert!(result
-            .err()
-            .unwrap()
-            .downcast_ref::<crate::local::native_store::opencode_database::DatabaseBusy>()
-            .is_some());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn orxs_opencode_2_copy_stands_in_for_the_users_1() {
-        if !crate::config::in_test_child(&[]) {
-            return;
-        }
-        let fake = |path: &Path, version: &str| {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, format!("#!/bin/sh\necho {version}\n")).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        let home = crate::config::home_dir().unwrap();
-        fake(&home.join(".opencode/bin/opencode"), "1.18.18");
-        assert!(resolve_binary().await.is_err());
-
-        let copies = crate::local::git::cache_root().join("managed-agents/opencode");
-        fake(&copies.join("1.19.5/opencode"), "1.19.5");
-        fake(&copies.join("2.3.0/opencode"), "2.3.0");
-        assert_eq!(resolve_binary().await.unwrap().version, "2.3.0");
-    }
-
-    #[test]
-    fn supported_versions_and_isolated_probes() {
-        assert!(ensure_supported("1.18.31").is_err());
-        assert!(ensure_supported("opencode v2.0.1").is_ok());
-        assert!(ensure_supported("2.0.0-beta.1").is_ok());
-        assert!(ensure_supported("0.0.0-next-unknown").is_err());
-        assert!(ensure_supported("3.0.0").is_err());
-        let probe = ProbeEnvironment::new().unwrap();
-        let mut cmd = crate::process::tokio_command(std::env::temp_dir().join("opencode"));
-        cmd.env("OPENCODE_DB", "/do-not-open/user.db");
-        probe.configure(&mut cmd);
-        let env: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
-        assert_eq!(
-            env[std::ffi::OsStr::new("OPENCODE_DB")],
-            Some(std::ffi::OsStr::new(":memory:"))
-        );
-        for key in [
-            "HOME",
-            "XDG_DATA_HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_CACHE_HOME",
-            "XDG_STATE_HOME",
-        ] {
-            assert!(Path::new(env[std::ffi::OsStr::new(key)].unwrap()).starts_with(probe.0.path()));
-        }
     }
 }

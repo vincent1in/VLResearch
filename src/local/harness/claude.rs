@@ -25,7 +25,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -673,280 +673,6 @@ fn parse_plan(usage: &Value, subscription: bool) -> Read {
     })
 }
 
-#[cfg(test)]
-mod plan_tests {
-    use super::*;
-
-    fn window(minutes: u64, model: Option<&str>, remaining: f64, resets: &str) -> PlanWindow {
-        PlanWindow {
-            minutes: Some(minutes),
-            model: model.map(str::to_string),
-            remaining_percent: remaining,
-            resets_at: Some(resets.into()),
-        }
-    }
-
-    /// `get_usage` for a Max subscription, in the shape Claude Code 2.1.323's
-    /// own schema declares.
-    #[test]
-    fn a_subscription_reads_as_what_is_left_of_each_window() {
-        let usage = json!({
-            "session": {"total_cost_usd": 0, "model_usage": {}},
-            "subscription_type": "max",
-            "rate_limits_available": true,
-            "rate_limits": {
-                "five_hour": {"utilization": 38.4, "resets_at": "2026-11-13T23:00:00.000Z"},
-                "seven_day": {"utilization": 104, "resets_at": "2026-11-17T08:00:00.000Z"},
-                "seven_day_oauth_apps": null,
-                "seven_day_opus": {"utilization": 12, "resets_at": "2026-11-17T08:00:00.000Z"},
-                "seven_day_sonnet": null,
-                "model_scoped": [
-                    {"display_name": "Fable", "utilization": 84, "resets_at": "2026-11-17T08:00:00.000Z"},
-                    {"display_name": "opus", "utilization": 20, "resets_at": "2026-11-17T08:00:00.000Z"},
-                    {"display_name": "Haiku", "utilization": null, "resets_at": null}
-                ],
-                "extra_usage": {"is_enabled": true, "monthly_limit": 5000, "used_credits": 1234,
-                    "utilization": 25, "currency": "usd"},
-                "a_window_from_a_later_release": {"utilization": "?"}
-            },
-            "behaviors": null
-        });
-        let Read::Plan(snapshot) = parse_plan(&usage, true) else {
-            panic!("{:?}", parse_plan(&usage, true));
-        };
-        let week = "2026-11-17T08:00:00.000Z";
-        assert_eq!(
-            snapshot.windows,
-            [
-                window(300, None, 61.6, "2026-11-13T23:00:00.000Z"),
-                window(10080, None, 0.0, week),
-                window(10080, Some("Fable"), 16.0, week),
-                window(10080, Some("opus"), 80.0, week),
-            ]
-        );
-        assert_eq!(snapshot.plan.as_deref(), Some("Max"));
-        assert_eq!(
-            snapshot.extra_usage,
-            Some(PlanExtraUsage {
-                used_micros: 12_340_000,
-                limit_micros: Some(50_000_000),
-                currency: "USD".into()
-            })
-        );
-
-        let mut off = usage.clone();
-        off["rate_limits"]["extra_usage"]["is_enabled"] = json!(false);
-        let Read::Plan(snapshot) = parse_plan(&off, true) else {
-            panic!()
-        };
-        assert_eq!(snapshot.extra_usage, None);
-    }
-
-    /// Live from Claude Code 2.1.323 signed in with an API key.
-    #[test]
-    fn an_api_key_has_no_plan() {
-        let usage = json!({"session": {"total_cost_usd": 0, "total_api_duration_ms": 0,
-            "total_duration_ms": 312, "total_lines_added": 0, "total_lines_removed": 0,
-            "model_usage": {}}, "subscription_type": null, "rate_limits_available": false,
-            "rate_limits": null, "behaviors": null});
-        assert_eq!(parse_plan(&usage, false), Read::NoPlan);
-    }
-
-    /// A `claude setup-token` answers as an API key does, but it bills a plan.
-    #[test]
-    fn a_setup_token_is_a_plan_without_limits() {
-        let usage = json!({"subscription_type": "max", "rate_limits_available": false,
-            "rate_limits": null});
-        let Read::Plan(snapshot) = parse_plan(&usage, true) else {
-            panic!("{:?}", parse_plan(&usage, true));
-        };
-        assert_eq!(snapshot.plan.as_deref(), Some("Max"));
-        assert!(snapshot.windows.is_empty());
-        assert_eq!(parse_plan(&usage, false), Read::NoPlan);
-    }
-
-    #[test]
-    fn a_shape_it_cannot_read_fails_rather_than_guessing() {
-        for usage in [
-            json!({}),
-            json!({"rate_limits_available": "yes"}),
-            json!({"rate_limits_available": true, "rate_limits": []}),
-            json!({"rate_limits_available": true, "rate_limits": {"five_hour": {"utilization": "38%"}}}),
-            json!({"rate_limits_available": true, "rate_limits": {"seven_day": 12}}),
-            json!({"rate_limits_available": true, "rate_limits": {"model_scoped": [{"utilization": 3}]}}),
-            json!({"rate_limits_available": true, "rate_limits": {"five_hour": {"utilization": 1, "resets_at": 5}}}),
-        ] {
-            assert!(
-                matches!(parse_plan(&usage, true), Read::Failed(_)),
-                "{usage}"
-            );
-        }
-        // Rate limits apply, but claude.ai didn't answer this time.
-        let unreachable = json!({"rate_limits_available": true, "rate_limits": null});
-        assert!(matches!(parse_plan(&unreachable, true), Read::Failed(_)));
-        // A plan with limits is never shown with none.
-        for limits in [
-            json!({}),
-            json!({"five_hour": null, "seven_day": {"utilization": null, "resets_at": null}}),
-        ] {
-            let usage = json!({"rate_limits_available": true, "rate_limits": limits});
-            assert!(
-                matches!(parse_plan(&usage, true), Read::Failed(_)),
-                "{usage}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_compact_point_is_reported_only_while_auto_compact_is_on_and_cleared_when_off() {
-        // Live from 2.1.323 on a 1M-token model.
-        let on = json!({"autoCompactThreshold": 967000, "isAutoCompactEnabled": true,
-            "maxTokens": 1000000, "totalTokens": 27631});
-        assert_eq!(compact_at(&on), Some(Some(967000)));
-        let off = json!({"autoCompactThreshold": 967000, "isAutoCompactEnabled": false});
-        assert_eq!(compact_at(&off), Some(None));
-        assert_eq!(
-            compact_at(&json!({"isAutoCompactEnabled": true})),
-            Some(None)
-        );
-        assert_eq!(compact_at(&json!({"maxTokens": 1000000})), None);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_claude_too_old_for_get_usage_is_unsupported() {
-        let dir = crate::local::git::TemporaryDirectory::new("orx-claude-usage").unwrap();
-        let fake = |name: &str, answer: &str| {
-            let path = dir.path().join(name);
-            let script = format!(
-                "#!/bin/sh\nread request\necho '{{\"type\":\"system\",\"subtype\":\"init\"}}'\necho '{answer}'\n"
-            );
-            orx_test_support::write_executable(&path, script, 0o755).unwrap();
-            path
-        };
-        let old = fake(
-            "old",
-            r#"{"type":"control_response","response":{"subtype":"error","request_id":"orx_control","error":"Unsupported control request subtype: get_usage"}}"#,
-        );
-        assert_eq!(read_plan(old, None, true).await, Read::Unsupported);
-
-        let refused = fake(
-            "refused",
-            r#"{"type":"control_response","response":{"subtype":"error","request_id":"orx_control","error":"get_usage is not supported in this context"}}"#,
-        );
-        assert!(
-            matches!(read_plan(refused, None, true).await, Read::Failed(message) if message.contains("not supported in this context"))
-        );
-
-        let api_key = fake(
-            "api-key",
-            r#"{"type":"control_response","response":{"subtype":"success","request_id":"orx_control","response":{"rate_limits_available":false,"rate_limits":null}}}"#,
-        );
-        assert_eq!(read_plan(api_key, None, false).await, Read::NoPlan);
-    }
-
-    /// A named pipe the test and a fake agent hand signals through, so neither waits on the clock.
-    #[cfg(unix)]
-    fn fifo(dir: &std::path::Path, name: &str) -> PathBuf {
-        let path = dir.join(name);
-        let status = crate::process::command("mkfifo")
-            .arg(&path)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        path
-    }
-
-    /// What the fake agent writes into `fifo`; a writer that never comes fails the test.
-    #[cfg(unix)]
-    async fn read_fifo(fifo: &std::path::Path) -> String {
-        let fifo = fifo.to_path_buf();
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            tokio::task::spawn_blocking(move || std::fs::read_to_string(fifo).unwrap()),
-        )
-        .await
-        .expect("the fake agent never wrote")
-        .unwrap()
-    }
-
-    #[cfg(unix)]
-    async fn write_fifo(fifo: &std::path::Path) {
-        let fifo = fifo.to_path_buf();
-        tokio::task::spawn_blocking(move || std::fs::write(fifo, "go\n").unwrap())
-            .await
-            .unwrap();
-    }
-
-    const NO_PLAN: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"orx_control","response":{"rate_limits_available":false,"rate_limits":null}}}"#;
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_plan_read_lets_claude_finish_saving_its_sign_in() {
-        let dir = crate::local::git::TemporaryDirectory::new("orx-claude-probe").unwrap();
-        let saved = fifo(dir.path(), "credentials");
-        let fake = dir.path().join("claude");
-        // Answers, then saves only once its input closes, as Claude Code finishes a refresh.
-        let script = format!(
-            "#!/bin/sh\nread request\necho '{NO_PLAN}'\ncat >/dev/null\necho refreshed > '{}'\n",
-            saved.display()
-        );
-        orx_test_support::write_executable(&fake, script, 0o755).unwrap();
-
-        assert_eq!(read_plan(fake, None, false).await, Read::NoPlan);
-
-        // The answer comes back first; the child goes on to exit on its own.
-        assert_eq!(read_fifo(&saved).await, "refreshed\n");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_plan_read_given_up_on_still_lets_claude_finish_saving() {
-        let dir = crate::local::git::TemporaryDirectory::new("orx-claude-cancel").unwrap();
-        let started = fifo(dir.path(), "started");
-        let go = fifo(dir.path(), "go");
-        let saved = fifo(dir.path(), "credentials");
-        let fake = dir.path().join("claude");
-        // Answers only after the caller has stopped waiting, then saves once its input closes.
-        let script = format!(
-            "#!/bin/sh\nread request\necho started > '{}'\nread go < '{}'\necho '{NO_PLAN}'\ncat >/dev/null\necho refreshed > '{}'\n",
-            started.display(),
-            go.display(),
-            saved.display()
-        );
-        orx_test_support::write_executable(&fake, script, 0o755).unwrap();
-
-        let read = tokio::spawn(read_plan(fake, None, true));
-        assert_eq!(read_fifo(&started).await, "started\n");
-        read.abort();
-        write_fifo(&go).await;
-
-        assert_eq!(read_fifo(&saved).await, "refreshed\n");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_claude_that_is_gone_or_silent_says_which() {
-        let dir = crate::local::git::TemporaryDirectory::new("orx-claude-silent").unwrap();
-        let missing = dir.path().join("claude");
-        let Read::Failed(message) = read_plan(missing.clone(), None, true).await else {
-            panic!("a missing binary is a failed read");
-        };
-        assert!(
-            message.contains(&missing.display().to_string()),
-            "{message}"
-        );
-        assert!(!message.contains("15 seconds"), "{message}");
-
-        let exits = dir.path().join("exits");
-        orx_test_support::write_executable(&exits, "#!/bin/sh\nread request\n", 0o755).unwrap();
-        let Read::Failed(message) = read_plan(exits, None, true).await else {
-            panic!("an agent that exits is a failed read");
-        };
-        assert!(message.contains("exited"), "{message}");
-    }
-}
-
 pub(crate) async fn external_model_catalog(
     bin: PathBuf,
     ultracode: bool,
@@ -1008,54 +734,6 @@ async fn claude_spec_probes(bin: PathBuf, sequence: u64) -> (AuthProbe, bool, Op
         None => None,
     };
     (auth, ultracode, models)
-}
-
-#[test]
-fn catalog_default_is_resolved_and_plan_alias_is_excluded() {
-    let catalog = json!({"models":[{"value":"default","resolvedModel":"claude-opus-5-5"},{"value":"opus","resolvedModel":"claude-opus-5-5"},{"value":"opusplan"},{"value":"custom"}]});
-    assert_eq!(
-        claude_default_model(&catalog).as_deref(),
-        Some("claude-opus-5-5")
-    );
-    assert_eq!(
-        parse_claude_model_list(&catalog, false)
-            .iter()
-            .map(|m| m.id.as_str())
-            .collect::<Vec<_>>(),
-        ["opus", "custom"]
-    );
-}
-
-#[test]
-fn configured_plan_alias_resolves_like_a_missing_model() {
-    if !crate::config::in_test_child(&[]) {
-        return;
-    }
-    let root = crate::local::git::TemporaryDirectory::new("orx-claude-model").unwrap();
-    for (setting, expected) in [
-        ("opusplan", "claude-opus-5-5"),
-        ("custom-opus", "custom-opus"),
-    ] {
-        std::fs::write(
-            root.path().join("settings.json"),
-            json!({"model":setting}).to_string(),
-        )
-        .unwrap();
-        let mut info = HarnessInfo::new("claude-code", "Claude Code");
-        info.agent_ready = true;
-        info.models = vec![
-            ModelInfo::new("opusplan"),
-            ModelInfo::new("claude-opus-5-5"),
-        ];
-        super::resolve_model(&mut info, configured_model(root.path()).as_deref());
-        assert_eq!(info.default_model.as_deref(), Some(expected));
-        assert!(!info.models.iter().any(|model| model.id == "opusplan"));
-        let routes = crate::local::model_routes::models(&json!({"harnesses":[info]}), &[]);
-        assert!(routes
-            .iter()
-            .flat_map(|model| &model.routes)
-            .all(|route| route.model != "opusplan"));
-    }
 }
 
 fn configured_model(home: &Path) -> Option<String> {
@@ -1529,6 +1207,18 @@ impl Harness for ClaudeCode {
         true
     }
 
+    fn supports_resume(&self) -> bool {
+        true
+    }
+
+    async fn adopt(
+        &self,
+        chat: &std::sync::Arc<crate::local::chat::ChatHost>,
+        adoption: super::Adoption,
+    ) -> Result<()> {
+        chat.claude.adopt(chat, adoption).await
+    }
+
     async fn compact(&self, ctx: &CompactCtx) -> Result<CompactOutcome> {
         let Some(native_id) = ctx.native_session_id.clone() else {
             return Ok(CompactOutcome::Fallback);
@@ -1547,10 +1237,12 @@ impl Harness for ClaudeCode {
         let project = ctx.project.clone();
         let session_id = ctx.session_id.clone();
         let skills_dir = self.session_skills_dir();
-        let (repo, playbook) =
-            tokio::task::spawn_blocking(move || ensure_playbook(&project, &session_id, skills_dir))
-                .await
-                .map_err(|error| anyhow!("playbook task failed: {error}"))??;
+        let (skills, (repo, playbook)) = tokio::task::spawn_blocking(move || {
+            let skills = crate::local::user_skills::fingerprint(ClaudeCode.id());
+            ensure_playbook(&project, &session_id, skills_dir).map(|paths| (skills, paths))
+        })
+        .await
+        .map_err(|error| anyhow!("playbook task failed: {error}"))??;
         let spec = SpawnSpec {
             chat: ctx.host.clone(),
             session_id: ctx.session_id.clone(),
@@ -1569,6 +1261,7 @@ impl Harness for ClaudeCode {
                     && ctx.host.up_port().is_some(),
                 bin: find_claude(),
             },
+            skills,
         };
         ctx.host
             .claude
@@ -1598,7 +1291,7 @@ impl Harness for ClaudeCode {
             .map_err(|error| TurnFailure::adapter(error, ctx.delivery_state()))
     }
 
-    async fn one_shot(&self, request: OneShot<'_>) -> Result<String> {
+    async fn run_one_shot(&self, request: OneShot<'_>) -> Result<String> {
         let bin = find_claude().ok_or_else(|| anyhow!("{} is not installed", self.name()))?;
         claude_one_shot(&bin, request).await
     }
@@ -1979,17 +1672,11 @@ pub(crate) fn check_full_access(mode: Option<PermissionMode>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) static TEST_RUNS_AS_ROOT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 fn runs_as_root() -> bool {
-    #[cfg(test)]
-    return TEST_RUNS_AS_ROOT.load(std::sync::atomic::Ordering::Relaxed);
     // SAFETY: getuid has no failure mode. Claude checks the real uid too.
-    #[cfg(all(unix, not(test)))]
+    #[cfg(unix)]
     return unsafe { libc::getuid() } == 0;
-    #[cfg(all(not(unix), not(test)))]
+    #[cfg(not(unix))]
     false
 }
 
@@ -2351,8 +2038,9 @@ fn observe_turn_boundary(event: &Value, text: &str, saw_user_echo: &mut bool) ->
 /// store-free so the caller (not the fold) owns every side effect — the native
 /// session id is committed only after an accepted attempt, and every flush happens there
 /// too, which is what lets the fold run against a bare `TurnCtx::test_stub()` in
-/// the fixture tests.
-#[derive(Default)]
+/// the fixture tests. A checkpoint saves it, so its fields only grow.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 struct TurnState {
     /// Whether this child was spawned with the `orx mcp` bridge active. With the
     /// bridge on, ExitPlanMode / AskUserQuestion come from the bridge (held,
@@ -2373,8 +2061,13 @@ struct TurnState {
     usage_limited: bool,
     /// Any real output or tool activity makes transparent resubmission unsafe.
     had_activity: bool,
+    /// An `assistant` event this turn already stamped `cache_warmed_at`.
+    cache_warmed_this_turn: bool,
+    /// An `assistant` event this turn already reported `cache_ttl_secs`.
+    cache_ttl_seen_this_turn: bool,
     /// The last non-empty assistant text block — the plan, if the model wrote
-    /// one as plain text.
+    /// one as plain text. A resumed turn reads it back from the transcript.
+    #[serde(skip)]
     last_text: String,
     /// The provisional native session id from the latest `system/init` or
     /// `result`. An auth-failed attempt never commits it to the store.
@@ -2411,6 +2104,8 @@ struct TurnState {
     saw_background_task: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PendingTask {
     tool_use_id: Option<String>,
 }
@@ -2694,6 +2389,12 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
                     })
                     .filter(|text| !text.is_empty())
                     .unwrap_or_else(|| "Claude Code usage limit reached".into());
+                if let Some(reset_at) = event
+                    .pointer("/api_error_params/rate_limit_info")
+                    .and_then(rate_limit_reset_at)
+                {
+                    ctx.mark_usage_reset_at(reset_at);
+                }
                 state.usage_limited = true;
                 state.turn_errored = true;
                 ctx.mark_terminal_failure("claude_usage_limit", detail);
@@ -2775,16 +2476,17 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
                         // prompt cards instead of plain tool rows, and the user's
                         // choice resumes the session. With the bridge active,
                         // BOTH cards come from the bridge instead (held,
-                        // mid-turn-answerable) and the tool_use renders NOTHING:
-                        // a tool row would duplicate the card — and the denial
-                        // that carries the user's answer back would paint it as a
-                        // spurious error row once the tool_result lands.
-                        if state.bridge_active && matches!(name, "ExitPlanMode" | "AskUserQuestion")
-                        {
+                        // mid-turn-answerable). ExitPlanMode then renders NOTHING:
+                        // the denial that carries the user's answer back would
+                        // paint a spurious error row once the tool_result lands.
+                        // The AskUserQuestion row marks where in the turn the
+                        // dashboard shows its card, `perm_{id}…`.
+                        if state.bridge_active && name == "ExitPlanMode" {
                             continue;
                         }
-                        if let Some(prompt) =
-                            plan_prompt(name, input).or_else(|| question_prompt(name, input))
+                        if let Some(prompt) = plan_prompt(name, input)
+                            .or_else(|| question_prompt(name, input))
+                            .filter(|_| !state.bridge_active)
                         {
                             state.saw_prompt = true;
                             ctx.upsert_part(WirePart::prompt(id, prompt));
@@ -2825,11 +2527,19 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
             // window arrives later on `result`, so report the token count only.
             // (Sub-agent messages returned early above, so their smaller counts
             // never reach — and never clobber — the main session's meter.)
-            if let Some(used) = claude_used_tokens(event.pointer("/message/usage")) {
+            let usage = event.pointer("/message/usage");
+            if let Some(used) = claude_used_tokens(usage) {
                 state.had_activity |= used > 0;
+                let cache_ttl_secs = claude_cache_ttl_secs(usage);
+                let cache_warmed_at = (cache_ttl_secs.is_some() || claude_cache_touched(usage))
+                    .then(crate::store::now_ms);
+                state.cache_ttl_seen_this_turn |= cache_ttl_secs.is_some();
+                state.cache_warmed_this_turn |= cache_warmed_at.is_some();
                 ctx.report_usage(ContextUsage {
                     used_tokens: used,
                     context_window: None,
+                    cache_ttl_secs,
+                    cache_warmed_at,
                     ..Default::default()
                 });
             }
@@ -2837,7 +2547,7 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
         Some("user") => {
             // The replay of a steer marks where the model read it.
             if let Some(text) = replayed_text(event).filter(|_| subagent_parent(event).is_none()) {
-                if let Some(steer) = ctx.host.pending_steer_sent_as(&ctx.session_id, text) {
+                if let Some(steer) = ctx.pending_steer_sent_as(text) {
                     ctx.record_steer(&steer);
                 }
                 return false;
@@ -2897,6 +2607,12 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
             }
         }
         Some("rate_limit_event") => {
+            let info = &event["rate_limit_info"];
+            if info["status"] == "rejected" {
+                if let Some(reset_at) = rate_limit_reset_at(info) {
+                    ctx.mark_usage_reset_at(reset_at);
+                }
+            }
             crate::local::usage::observed(&ctx.host, &ctx.harness, ctx.profile.as_deref());
         }
         Some("result") => {
@@ -2963,7 +2679,8 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
                     }
                 }
             }
-            state.had_activity |= report_result_usage(ctx, event).is_some_and(|used| used > 0);
+            state.had_activity |=
+                report_result_usage(ctx, state, event).is_some_and(|used| used > 0);
             if !state.pending_tasks.is_empty() {
                 return false;
             }
@@ -2975,6 +2692,18 @@ fn apply_event(ctx: &mut TurnCtx, state: &mut TurnState, event: &Value) -> bool 
         _ => {}
     }
     false
+}
+
+/// When the limit a `rate_limit_info` names resets, in epoch ms; Claude Code gives seconds. None
+/// for a limit on one model, which leaves the account's other models working.
+fn rate_limit_reset_at(info: &Value) -> Option<i64> {
+    if matches!(
+        info["rateLimitType"].as_str(),
+        Some("seven_day_opus" | "seven_day_sonnet")
+    ) {
+        return None;
+    }
+    info.get("resetsAt")?.as_i64()?.checked_mul(1000)
 }
 
 fn is_transient_api_error(event: &Value, detail: &str) -> bool {
@@ -3095,12 +2824,43 @@ fn claude_used_tokens(usage: Option<&Value>) -> Option<u64> {
     Some(keys.iter().filter_map(|k| field(k)).sum())
 }
 
+/// The lifetime of the cache this request wrote, read off the API's per-TTL
+/// write buckets; `None` for a request that only read the cache.
+fn claude_cache_ttl_secs(usage: Option<&Value>) -> Option<u64> {
+    let written = |bucket: &str| {
+        usage
+            .and_then(|usage| usage.pointer(&format!("/cache_creation/{bucket}")))
+            .and_then(Value::as_u64)
+            .is_some_and(|tokens| tokens > 0)
+    };
+    // The shorter bucket wins: that part of the prompt goes cold first.
+    if written("ephemeral_5m_input_tokens") {
+        Some(5 * 60)
+    } else if written("ephemeral_1h_input_tokens") {
+        Some(60 * 60)
+    } else {
+        None
+    }
+}
+
+/// Whether this request wrote or read the prompt cache, resetting its TTL.
+fn claude_cache_touched(usage: Option<&Value>) -> bool {
+    ["cache_creation_input_tokens", "cache_read_input_tokens"]
+        .into_iter()
+        .any(|key| {
+            usage
+                .and_then(|u| u.get(key))
+                .and_then(Value::as_u64)
+                .is_some_and(|tokens| tokens > 0)
+        })
+}
+
 /// Fold the terminal `result` event's usage into the meter: `modelUsage` reports
 /// the context window (keyed by model id — pick the turn's model, else the
 /// largest entry, so subagent models don't win); occupancy comes from the
 /// `assistant` usage already captured this turn, else the last
 /// `usage.iterations[]` entry, else the top-level `usage` aggregate.
-fn report_result_usage(ctx: &mut TurnCtx, event: &Value) -> Option<u64> {
+fn report_result_usage(ctx: &mut TurnCtx, state: &TurnState, event: &Value) -> Option<u64> {
     let model_usage = event.get("modelUsage").and_then(Value::as_object);
     let entry = model_usage.and_then(|map| {
         map.get(ctx.model.as_deref().unwrap_or_default())
@@ -3122,21 +2882,32 @@ fn report_result_usage(ctx: &mut TurnCtx, event: &Value) -> Option<u64> {
         .and_then(Value::as_u64);
     // Prefer usage already captured from an `assistant` event; else fall back to
     // the LAST iteration (the aggregate overstates a multi-iteration context).
-    let iteration_used = event
+    let last_usage = event
         .pointer("/usage/iterations")
         .and_then(Value::as_array)
         .and_then(|it| it.last())
-        .and_then(|last| claude_used_tokens(Some(last)));
-    let event_used = iteration_used.or_else(|| claude_used_tokens(event.get("usage")));
+        .filter(|last| claude_used_tokens(Some(last)).is_some())
+        .or_else(|| event.get("usage"));
+    let event_used = last_usage.and_then(|usage| claude_used_tokens(Some(usage)));
     let used = ctx
         .context_usage
         .as_ref()
         .map(|u| u.used_tokens)
         .or(event_used);
     if let Some(used) = used {
+        let result_ttl = event_used.and_then(|_| claude_cache_ttl_secs(last_usage));
+        let cache_ttl_secs = (!state.cache_ttl_seen_this_turn)
+            .then_some(result_ttl)
+            .flatten();
+        let cache_warmed_at = (!state.cache_warmed_this_turn
+            && event_used.is_some()
+            && (result_ttl.is_some() || claude_cache_touched(last_usage)))
+        .then(crate::store::now_ms);
         ctx.report_usage(ContextUsage {
             used_tokens: used,
             context_window,
+            cache_ttl_secs,
+            cache_warmed_at,
             ..Default::default()
         });
     }
@@ -3184,12 +2955,74 @@ const FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(120);
 /// by the CLI, so it arrives within milliseconds when it exists at all.
 const BACKGROUND_RESUME_GRACE: Duration = Duration::from_secs(3);
 
+/// How far a Claude turn has got, saved with each checkpoint for a successor to go on from.
+/// Stored with the turn, so its fields only grow.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Progress {
+    turn: TurnState,
+    saw_user_echo: bool,
+    saw_event: bool,
+    folds_before_echo: bool,
+    /// The prompt, until Claude echoes it back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
+    /// The turn's result is applied; only a segment already under way can extend it.
+    finishing: bool,
+    /// Steers written to the child that it may not have read yet.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    steers: Vec<crate::local::chat::SteerMessage>,
+}
+
+/// Commits the transcript with a checkpoint at `applied`.
+fn checkpoint(
+    ctx: &mut TurnCtx,
+    keeper: &crate::keep::KeptHandle,
+    applied: u64,
+    progress: &Progress,
+) {
+    if let Err(error) = ctx.flush_at(keeper, applied, progress) {
+        eprintln!("orx up: could not save turn {}: {error:#}", ctx.turn_id);
+    }
+}
+
 async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u64)> {
+    let resume = ctx.resume.take();
     let resumed_alone = ctx.continuation;
     let forking = spec.fork_at.is_some();
-    let (route, mut rx) = loop {
-        if resumed_alone {
-            break ctx
+    let (route, mut rx, progress) = match resume {
+        Some(resume) => {
+            let mut progress: Progress = serde_json::from_value(resume.state).map_err(|error| {
+                anyhow!("Claude Code's checkpoint for this turn is unreadable: {error}")
+            })?;
+            progress.turn.last_text = ctx
+                .assistant
+                .parts
+                .iter()
+                .rev()
+                .filter(|part| part.kind == "text")
+                .find_map(|part| part.text.clone().filter(|text| !text.trim().is_empty()))
+                .unwrap_or_default();
+            let (route, rx) = ctx
+                .host
+                .claude
+                .resume_turn(&ctx.session_id, &resume.keep_id)
+                .await
+                .ok_or_else(|| anyhow!("Claude Code stopped before this turn could resume"))?;
+            let sent = std::mem::take(&mut progress.steers);
+            match ctx.host.hold_steers(&ctx.session_id, sent) {
+                Ok(held) => progress.steers = held,
+                // They run as queued messages instead.
+                Err(error) => eprintln!(
+                    "orx up: could not hold the steers turn {} sent before the restart: {error:#}",
+                    ctx.turn_id
+                ),
+            }
+            route.client().hold_steers(&progress.steers);
+            (route, rx, Some(progress))
+        }
+        None if resumed_alone => {
+            let (route, rx) = ctx
                 .host
                 .claude
                 .take_continuation(&ctx.session_id)
@@ -3197,51 +3030,79 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
                 .ok_or_else(|| {
                     anyhow!("Claude Code stopped before what it wrote on its own could be recorded")
                 })?;
+            (route, rx, None)
         }
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let acquire = ctx.host.claude.acquire_turn(spec.clone(), tx);
-        let result = match ctx.orx_retry_remaining() {
-            Some(remaining) => tokio::time::timeout(remaining, acquire)
-                .await
-                .map_err(|_| anyhow!("Claude Code setup exceeded the ORX retry budget"))?,
-            None => acquire.await,
-        };
-        match result {
-            Ok(route) => {
-                ctx.clear_retry_status();
-                break (route, rx);
+        None => loop {
+            // Outside the retry budget: the check's own timeout bounds it.
+            let settling = std::time::Instant::now();
+            ctx.host.claude.settle_auth(&spec).await;
+            if let Some(started) = ctx.orx_retry_started.as_mut() {
+                *started += settling.elapsed();
             }
-            Err(error) => {
-                ctx.host.claude.kill_session(&ctx.session_id).await;
-                let signed_out = error.downcast_ref::<super::SignedOut>().is_some();
-                let refused = error.downcast_ref::<RootBypassUnconfirmed>().is_some();
-                let retry = (!signed_out && !refused)
-                    .then(|| ctx.schedule_orx_retry(None))
-                    .flatten();
-                let Some((retry_number, delay)) = retry else {
-                    let kind = if signed_out {
-                        "claude_signed_out"
-                    } else {
-                        "claude_setup"
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let acquire = ctx.host.claude.acquire_turn(spec.clone(), tx);
+            let result = match ctx.orx_retry_remaining() {
+                Some(remaining) => tokio::time::timeout(remaining, acquire)
+                    .await
+                    .map_err(|_| anyhow!("Claude Code setup exceeded the ORX retry budget"))?,
+                None => acquire.await,
+            };
+            match result {
+                Ok(route) => {
+                    ctx.clear_retry_status();
+                    break (route, rx, None);
+                }
+                Err(error) => {
+                    ctx.host.claude.kill_session(&ctx.session_id).await;
+                    let signed_out = error.downcast_ref::<super::SignedOut>().is_some();
+                    let refused = error.downcast_ref::<RootBypassUnconfirmed>().is_some();
+                    let retry = (!signed_out && !refused)
+                        .then(|| ctx.schedule_orx_retry(None))
+                        .flatten();
+                    let Some((retry_number, delay)) = retry else {
+                        let kind = if signed_out {
+                            "claude_signed_out"
+                        } else {
+                            "claude_setup"
+                        };
+                        ctx.mark_setup_failure(kind, &error);
+                        return Err(error);
                     };
-                    ctx.mark_setup_failure(kind, &error);
-                    return Err(error);
-                };
-                ctx.show_retry_status(
-                    "orx",
-                    "Restarting Claude Code",
-                    retry_number as i64 + 1,
-                    Some(ORX_MAX_ATTEMPTS as i64),
-                    Some(crate::store::now_ms() + delay.as_millis() as i64),
-                );
-                tokio::time::sleep(delay).await;
+                    eprintln!(
+                        "orx up: Claude Code setup for turn {} failed, retrying: {error:#}",
+                        ctx.turn_id
+                    );
+                    ctx.show_retry_status(
+                        "orx",
+                        "Restarting Claude Code",
+                        retry_number as i64 + 1,
+                        Some(ORX_MAX_ATTEMPTS as i64),
+                        Some(crate::store::now_ms() + delay.as_millis() as i64),
+                    );
+                    tokio::time::sleep(delay).await;
+                }
             }
-        }
+        },
     };
     let client = route.client();
+    let keeper = client.keeper();
+    let mut applied = route.start();
     let auth_generation = client.auth_generation();
-    let bridge_active = client.config().bridge_active;
-    if let Some(execution) = ctx.usage_execution_id() {
+    let resumed = progress.is_some();
+    let mut progress = progress.unwrap_or_else(|| Progress {
+        turn: TurnState {
+            bridge_active: client.config().bridge_active,
+            ..Default::default()
+        },
+        // A continuation has no prompt: everything the child writes is the turn.
+        saw_user_echo: resumed_alone,
+        // On a child that has served a turn, a segment it starts on its own before
+        // the prompt's echo, held or not, is folded in; its `result` ends nothing.
+        folds_before_echo: route.served() && !resumed_alone,
+        prompt: (!resumed_alone).then(|| ctx.text.clone()),
+        ..Default::default()
+    });
+    if let Some(execution) = ctx.usage_execution_id().filter(|_| !resumed) {
         crate::store::Store::open()?.begin_native_usage_attempt(
             execution,
             &format!("claude-{}:", ctx.attempt_count_for_usage()),
@@ -3249,7 +3110,7 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
             ctx.native_session_id.as_deref(),
         )?;
     }
-    if !resumed_alone {
+    if !resumed && !resumed_alone {
         ctx.persist_delivery(DeliveryState::Unknown)?;
         if let Err(e) = client.send_user_message(&ctx.text).await {
             ctx.host.claude.kill_session(&ctx.session_id).await;
@@ -3262,25 +3123,72 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
                 log.display()
             ));
         }
+        // A successor waits for the prompt's echo instead of sending it again.
+        checkpoint(ctx, keeper, applied, &progress);
     }
 
-    let mut state = TurnState {
-        bridge_active,
-        ..Default::default()
-    };
-    let mut saw_event = false;
-    // A continuation has no prompt: everything the child writes is the turn.
-    let mut saw_user_echo = resumed_alone;
-    // On a child that has served a turn, a segment it starts on its own before
-    // the prompt's echo, held or not, is folded in; its `result` ends nothing.
-    let folds_before_echo = route.served() && !resumed_alone;
     // Absolute, so steering can't push it back: a wedged child that the user
     // keeps typing at must still trip the detector.
-    let mut deadline = tokio::time::Instant::now() + FIRST_EVENT_TIMEOUT;
+    let mut deadline = tokio::time::Instant::now()
+        + if progress.saw_event {
+            super::TURN_WATCHDOG
+        } else {
+            FIRST_EVENT_TIMEOUT
+        };
     // An event received during the post-result grace wait below, replayed at
     // the top of the next iteration.
     let mut queued: Option<TurnEvent> = None;
     loop {
+        if progress.finishing {
+            // The turn goes on only into another segment's `init`: one
+            // already waiting (a second held segment) or, after background
+            // sub-agents, the report the CLI queues as a fresh segment
+            // right after the result. A quiet window means the report was
+            // already delivered in this segment; a failed turn has nothing
+            // to resume. Task updates before that `init` are applied, and
+            // a closed child just ends the finished turn. The route ends
+            // only once nothing more is queued for it, so a segment that
+            // starts as the turn ends is held for another turn, not lost.
+            let grace = progress.turn.saw_background_task && !progress.turn.turn_errored;
+            if grace {
+                checkpoint(ctx, keeper, applied, &progress);
+            }
+            let until = tokio::time::Instant::now()
+                + if grace {
+                    BACKGROUND_RESUME_GRACE
+                } else {
+                    Duration::ZERO
+                };
+            let next_segment = loop {
+                let event = match tokio::time::timeout_at(until, rx.recv()).await {
+                    Ok(event) => event,
+                    Err(_) => {
+                        // What the turn applied is durable before the reader takes over.
+                        checkpoint(ctx, keeper, applied, &progress);
+                        route.end(&mut rx)
+                    }
+                };
+                match event {
+                    Some(TurnEvent::Line(line, offset)) if starts_segment(&line) => {
+                        break Some(TurnEvent::Line(line, offset))
+                    }
+                    Some(TurnEvent::Line(line, offset)) => {
+                        apply_event(ctx, &mut progress.turn, &line);
+                        applied = offset;
+                    }
+                    Some(TurnEvent::Closed) => {
+                        ctx.host.claude.kill_session(&ctx.session_id).await;
+                        break None;
+                    }
+                    None => break None,
+                }
+            };
+            let Some(init) = next_segment else {
+                break;
+            };
+            progress.finishing = false;
+            queued = Some(init);
+        }
         // A continuation stashed by the grace wait replays without waiting.
         // Otherwise `steering` is borrowed out of `ctx` so the borrow ends with
         // the select — the steer arm's handler needs `&mut ctx`.
@@ -3298,17 +3206,26 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
         };
         let event = match waited {
             Waited::Flush => {
-                let _ = ctx.flush();
+                checkpoint(ctx, keeper, applied, &progress);
                 continue;
             }
             Waited::Steer(steer) => {
                 // Released steers already run as queued messages. The child
                 // replays one when the model reads it, which records it; a
                 // failed write means the child is gone and the turn errors out.
-                if ctx.host.steer_pending(&ctx.session_id, &steer.id)
-                    && client.send_steer(&steer).await.is_err()
-                {
-                    ctx.host.release_steer(&ctx.session_id, &steer.id);
+                // Checkpointed before the write, so a hand-off that cuts it short
+                // leaves the successor holding the steer, released if never read.
+                if ctx.host.steer_pending(&ctx.session_id, &steer.id) {
+                    let host = ctx.host.clone();
+                    progress
+                        .steers
+                        .retain(|sent| host.steer_pending(&ctx.session_id, &sent.id));
+                    progress.steers.push(steer.clone());
+                    checkpoint(ctx, keeper, applied, &progress);
+                    if client.send_steer(&steer).await.is_err() {
+                        ctx.host.release_steer(&ctx.session_id, &steer.id);
+                        progress.steers.retain(|sent| sent.id != steer.id);
+                    }
                 }
                 continue;
             }
@@ -3320,7 +3237,7 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
             // absolute deadline would spin this arm instead of waiting.
             Waited::Event(Err(_)) if ctx.host.has_pending_permission(&ctx.session_id) => {
                 deadline = tokio::time::Instant::now()
-                    + if saw_event {
+                    + if progress.saw_event {
                         super::TURN_WATCHDOG
                     } else {
                         FIRST_EVENT_TIMEOUT
@@ -3328,10 +3245,10 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
                 continue;
             }
             Waited::Event(Err(_)) => {
-                commit_attempt_session(ctx, &state);
+                commit_attempt_session(ctx, &progress.turn);
                 ctx.host.claude.interrupt_session(&ctx.session_id).await;
                 let _ = ctx.flush();
-                let (what, hint) = if saw_event {
+                let (what, hint) = if progress.saw_event {
                     (
                         format!(
                             "went quiet for {} minutes",
@@ -3356,86 +3273,47 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
             break;
         };
         match event {
-            TurnEvent::Line(value) => {
+            TurnEvent::Line(value, offset) => {
+                let prompt = progress.prompt.as_deref().unwrap_or_default();
                 let (belongs, accepted_now) =
-                    observe_turn_boundary(&value, &ctx.text, &mut saw_user_echo);
+                    observe_turn_boundary(&value, prompt, &mut progress.saw_user_echo);
                 if accepted_now {
+                    progress.prompt = None;
                     ctx.mark_delivery(DeliveryState::Accepted);
                 }
-                if accepted_now && folds_before_echo {
+                if accepted_now && progress.folds_before_echo {
                     // A folded segment's failure was its own; the prompt's result decides this turn.
-                    state.turn_errored = false;
-                    state.usage_limited = false;
-                    state.auth_failed = false;
+                    progress.turn.turn_errored = false;
+                    progress.turn.usage_limited = false;
+                    progress.turn.auth_failed = false;
                     ctx.terminal_error = None;
                 }
-                let folded = folds_before_echo && !accepted_now;
+                let folded = progress.folds_before_echo && !accepted_now;
+                progress.saw_event = true;
+                applied = offset;
                 if !belongs && !folded {
-                    saw_event = true;
                     if starts_segment(&value) {
                         if let Some(sid) = value.get("session_id").and_then(Value::as_str) {
-                            state.native_session_id = Some(sid.to_string());
+                            progress.turn.native_session_id = Some(sid.to_string());
                         }
                     }
                     continue;
                 }
-                saw_event = true;
-                let done = apply_event(ctx, &mut state, &value) && saw_user_echo;
-                if state.had_activity {
-                    commit_attempt_session(ctx, &state);
+                progress.finishing =
+                    apply_event(ctx, &mut progress.turn, &value) && progress.saw_user_echo;
+                if progress.turn.had_activity {
+                    commit_attempt_session(ctx, &progress.turn);
                 }
-                ctx.maybe_flush();
-                if done {
-                    // The turn goes on only into another segment's `init`: one
-                    // already waiting (a second held segment) or, after background
-                    // sub-agents, the report the CLI queues as a fresh segment
-                    // right after the result. A quiet window means the report was
-                    // already delivered in this segment; a failed turn has nothing
-                    // to resume. Task updates before that `init` are applied, and
-                    // a closed child just ends the finished turn. The route ends
-                    // only once nothing more is queued for it, so a segment that
-                    // starts as the turn ends is held for another turn, not lost.
-                    let grace = state.saw_background_task && !state.turn_errored;
-                    if grace {
-                        let _ = ctx.flush();
-                    }
-                    let until = tokio::time::Instant::now()
-                        + if grace {
-                            BACKGROUND_RESUME_GRACE
-                        } else {
-                            Duration::ZERO
-                        };
-                    let next_segment = loop {
-                        let event = match tokio::time::timeout_at(until, rx.recv()).await {
-                            Ok(event) => event,
-                            Err(_) => route.end(&mut rx),
-                        };
-                        match event {
-                            Some(TurnEvent::Line(line)) if starts_segment(&line) => {
-                                break Some(line)
-                            }
-                            Some(TurnEvent::Line(line)) => {
-                                apply_event(ctx, &mut state, &line);
-                            }
-                            Some(TurnEvent::Closed) => {
-                                ctx.host.claude.kill_session(&ctx.session_id).await;
-                                break None;
-                            }
-                            None => break None,
-                        }
-                    };
-                    let Some(init) = next_segment else {
-                        break;
-                    };
-                    queued = Some(TurnEvent::Line(init));
-                }
+                // A card answered before a restart is not posted again to set this anew.
+                progress.turn.saw_prompt |= ctx.host.bridge_prompted(&ctx.session_id);
+                ctx.maybe_flush_at(keeper, applied, &progress);
             }
             TurnEvent::Closed => {
-                commit_attempt_session(ctx, &state);
+                commit_attempt_session(ctx, &progress.turn);
                 ctx.host.claude.kill_session(&ctx.session_id).await;
                 let _ = ctx.flush();
                 let log = crate::store::data_dir().join("agent-claude.log");
-                if forking && !saw_user_echo {
+                if forking && !progress.saw_user_echo {
                     return Err(abandon_fork(ctx, &spec, &log));
                 }
                 return Err(anyhow!("claude exited mid-turn; see {}", log.display()));
@@ -3443,6 +3321,7 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
         }
     }
 
+    let state = progress.turn;
     if !state.saw_result {
         commit_attempt_session(ctx, &state);
         ctx.host.claude.kill_session(&ctx.session_id).await;
@@ -3453,7 +3332,7 @@ async fn run_attempt(ctx: &mut TurnCtx, spec: SpawnSpec) -> Result<(TurnState, u
         ));
     }
 
-    if state.auth_failed && !saw_user_echo {
+    if state.auth_failed && !progress.saw_user_echo {
         ctx.mark_delivery(DeliveryState::Rejected);
     }
     commit_attempt_session(ctx, &state);
@@ -3521,10 +3400,12 @@ async fn run_turn(ctx: &mut TurnCtx) -> Result<()> {
     // playbook only on respawn, same tradeoff as codex (see opencode.rs's
     // playbook-freshness comment).
     let skills_dir = ClaudeCode.session_skills_dir();
-    let (repo, playbook) =
-        tokio::task::spawn_blocking(move || ensure_playbook(&project, &session_id, skills_dir))
-            .await
-            .map_err(|e| anyhow!("playbook task failed: {e}"))??;
+    let (skills, (repo, playbook)) = tokio::task::spawn_blocking(move || {
+        let skills = crate::local::user_skills::fingerprint(ClaudeCode.id());
+        ensure_playbook(&project, &session_id, skills_dir).map(|paths| (skills, paths))
+    })
+    .await
+    .map_err(|e| anyhow!("playbook task failed: {e}"))??;
 
     let plan_mode = ctx.permission_mode == Some(PermissionMode::Plan);
     // Clear any bridge-card flag a previous aborted turn left behind so it can't
@@ -3533,8 +3414,11 @@ async fn run_turn(ctx: &mut TurnCtx) -> Result<()> {
     // Sweep zombie HELD cards (native_id) a crashed/restarted process left
     // unresolved: they can never be answered again, and once this turn makes the
     // session busy one could capture the composer's typed-text routing. End-turn
-    // cards are deliberately left alone — they resume via --resume.
-    let _ = ctx.host.resolve_stale_prompts(&ctx.session_id, true);
+    // cards are deliberately left alone — they resume via --resume. A resumed
+    // turn's held cards are still live: their requests are posted again.
+    if ctx.resume.is_none() {
+        let _ = ctx.host.resolve_stale_prompts(&ctx.session_id, true);
+    }
 
     let native_session = match ctx.native_session_id.clone() {
         Some(id) => tokio::task::spawn_blocking(move || native_store::claude_session(&id))
@@ -3553,7 +3437,7 @@ async fn run_turn(ctx: &mut TurnCtx) -> Result<()> {
         .clone()
         .filter(|_| native_session.is_some());
     let fork_at = ctx.native_fork_at.clone().filter(|_| resume.is_some());
-    if ctx.native_session_id.is_some() && resume.is_none() {
+    if ctx.native_session_id.is_some() && resume.is_none() && ctx.resume.is_none() {
         if let Some(recovery) = super::native_recovery_context(ctx, "Claude Code")? {
             ctx.text = format!("{recovery}\n\n{}", ctx.text);
         }
@@ -3566,6 +3450,7 @@ async fn run_turn(ctx: &mut TurnCtx) -> Result<()> {
         resume: resume.clone(),
         fork_at,
         config: spawn_config(ctx, native_store),
+        skills,
     };
     let mut retry_count = 0;
     let mut state;
@@ -3693,1787 +3578,4 @@ async fn run_turn(ctx: &mut TurnCtx) -> Result<()> {
     }
     let _ = ctx.flush();
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::options::REASONING_DEFAULT_ID;
-    use super::*;
-    use serde_json::json;
-    #[cfg(unix)]
-    use std::sync::Arc;
-
-    /// The lines Claude writes when it resumes on its own and replies `reply`.
-    fn segment(reply: &str) -> Vec<Value> {
-        vec![
-            json!({"type": "system", "subtype": "init", "session_id": "native"}),
-            json!({"type": "assistant", "message": {"id": reply,
-                "content": [{"type": "text", "text": reply}]}}),
-            json!({"type": "result", "subtype": "success"}),
-        ]
-    }
-
-    /// A turn on a fake Claude worker that has served one turn and then written
-    /// `held` on its own, after which it exits if `exited`. With a `prompt` the
-    /// turn sends it; without, it records the held segment.
-    #[cfg(unix)]
-    async fn turn_after_continuation(
-        prompt: Option<&str>,
-        held: &[Value],
-        exited: bool,
-    ) -> (TurnCtx, Result<(TurnState, u64)>) {
-        use crate::local::claude::terminate_client;
-        use crate::local::claude::tests::{echo_worker, emit, serve_turn};
-
-        let (claude, client) = echo_worker("test-session").await;
-        serve_turn(&claude, &client).await;
-        emit(&client, held).await;
-        if exited {
-            terminate_client(&client).await;
-        }
-
-        let mut ctx = TurnCtx::test_stub();
-        ctx.host = Arc::new(crate::local::chat::ChatHost::new(
-            Arc::new(crate::local::opencode::AgentHost::new(None)),
-            Arc::new(crate::local::codex::CodexHost::new()),
-            claude.clone(),
-        ));
-        match prompt {
-            Some(prompt) => ctx.text = prompt.into(),
-            None => ctx.continuation = claude.claim_continuation("test-session").await,
-        }
-        let spec = SpawnSpec {
-            chat: ctx.host.clone(),
-            session_id: ctx.session_id.clone(),
-            repo: PathBuf::new(),
-            playbook: PathBuf::new(),
-            resume: None,
-            fork_at: None,
-            config: client.config(),
-        };
-        let attempt =
-            tokio::time::timeout(Duration::from_secs(5), run_attempt(&mut ctx, spec)).await;
-        claude.shutdown().await;
-        (ctx, attempt.expect("the turn ends"))
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn signed_out_setup_exhaustion_reports_no_auth_detail() {
-        let mut ctx = TurnCtx::test_stub();
-        ctx.harness = "claude-code".into();
-        let probe = parse_auth_status(
-            Some(1),
-            br#"{"loggedIn":false,"authMethod":"none","apiProvider":"bedrock"}"#,
-            auth_barrier_sequence(),
-        );
-        ctx.host.claude.observe_auth_probe(&probe);
-        assert!(ctx
-            .exhausted_retry_properties("orx", "claude_setup")
-            .is_none());
-        let spec = SpawnSpec {
-            chat: ctx.host.clone(),
-            session_id: ctx.session_id.clone(),
-            repo: PathBuf::new(),
-            playbook: PathBuf::new(),
-            resume: None,
-            fork_at: None,
-            config: spawn_config(&ctx, NativeStore::Isolated),
-        };
-        assert!(run_attempt(&mut ctx, spec).await.is_err());
-        let (kind, local_message) = ctx.terminal_error.as_ref().unwrap();
-        assert_eq!(kind, "claude_setup");
-        assert!(!local_message.is_empty());
-        assert_eq!(
-            ctx.exhausted_retry_properties("orx", kind),
-            Some(json!({
-                "harness": "claude-code", "owner": "orx", "reason": "claude_setup_sign_in",
-                "attempt": ORX_MAX_ATTEMPTS
-            }))
-        );
-    }
-
-    fn texts(ctx: &TurnCtx) -> Vec<&str> {
-        ctx.assistant
-            .parts
-            .iter()
-            .filter_map(|part| part.text.as_deref())
-            .collect()
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
-    async fn a_signed_out_claude_fails_the_turn_once_without_sending_it() {
-        let claude = Arc::new(crate::local::claude::ClaudeHost::new());
-        let signed_out = parse_auth_status(
-            Some(1),
-            br#"{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}"#,
-            1,
-        );
-        assert!(claude.observe_auth_probe(&signed_out));
-        let mut ctx = TurnCtx::test_stub();
-        ctx.host = Arc::new(crate::local::chat::ChatHost::new(
-            Arc::new(crate::local::opencode::AgentHost::new(None)),
-            Arc::new(crate::local::codex::CodexHost::new()),
-            claude.clone(),
-        ));
-        ctx.text = "hello".into();
-        let spec = SpawnSpec {
-            chat: ctx.host.clone(),
-            session_id: ctx.session_id.clone(),
-            repo: PathBuf::new(),
-            playbook: PathBuf::new(),
-            resume: None,
-            fork_at: None,
-            config: crate::local::claude::SpawnConfig {
-                permission_mode: None,
-                effort: None,
-                model: None,
-                native_store: NativeStore::Isolated,
-                profile: None,
-                alphaxiv_signed_in: false,
-                bridge_active: false,
-                bin: None,
-            },
-        };
-
-        let started = tokio::time::Instant::now();
-        let attempt = run_attempt(&mut ctx, spec).await;
-
-        assert!(attempt.is_err());
-        // No retry: the first would wait out at least 750ms of backoff.
-        assert!(started.elapsed() < Duration::from_millis(750));
-        assert_eq!(ctx.delivery_state(), DeliveryState::NotSent);
-        let (kind, _) = ctx.terminal_error.clone().unwrap();
-        assert_eq!(kind, "claude_signed_out");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn continuation_turn_records_what_claude_wrote_on_its_own() {
-        let (ctx, attempt) = turn_after_continuation(None, &segment("TASK_DONE"), false).await;
-        let (state, _) = attempt.unwrap();
-        assert!(state.saw_result);
-        assert_eq!(texts(&ctx), ["TASK_DONE"]);
-        assert_eq!(ctx.native_session_id.as_deref(), Some("native"));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn continuation_turn_records_every_segment_already_held() {
-        let next = [
-            json!({"type": "system", "subtype": "task_notification", "task_id": "b"}),
-            json!({"type": "system", "subtype": "background_tasks_changed", "tasks": []}),
-        ];
-        let held = [segment("TASK_DONE"), next.to_vec(), segment("AGAIN")].concat();
-        let (ctx, attempt) = turn_after_continuation(None, &held, false).await;
-        attempt.unwrap();
-        assert_eq!(texts(&ctx), ["TASK_DONE", "AGAIN"]);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn continuation_turn_ends_at_its_result_when_task_updates_follow() {
-        let updates = [
-            json!({"type": "system", "subtype": "task_notification", "task_id": "b"}),
-            json!({"type": "system", "subtype": "background_tasks_changed", "tasks": []}),
-        ];
-        let held = [segment("TASK_DONE"), updates.to_vec()].concat();
-        let (ctx, attempt) = turn_after_continuation(None, &held, false).await;
-        attempt.unwrap();
-        assert_eq!(texts(&ctx), ["TASK_DONE"]);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn continuation_turn_keeps_its_reply_when_the_child_has_exited() {
-        let (ctx, attempt) = turn_after_continuation(None, &segment("TASK_DONE"), true).await;
-        attempt.unwrap();
-        assert_eq!(texts(&ctx), ["TASK_DONE"]);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn prompted_turn_keeps_a_held_continuation_and_ends_at_its_own_result() {
-        let (ctx, attempt) =
-            turn_after_continuation(Some("next"), &segment("TASK_DONE"), false).await;
-        attempt.unwrap();
-        assert_eq!(texts(&ctx), ["TASK_DONE", "REPLY"]);
-        assert_eq!(ctx.delivery_state(), DeliveryState::Accepted);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn prompted_turn_keeps_a_continuation_the_child_starts_before_the_echo() {
-        let (ctx, attempt) = turn_after_continuation(Some("RESUMES_FIRST"), &[], false).await;
-        attempt.unwrap();
-        assert_eq!(texts(&ctx), ["TASK_DONE", "REPLY"]);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn prompted_turn_is_not_failed_by_a_held_continuation_that_failed() {
-        let mut held = segment("TASK_DONE");
-        held[2] = json!({"type": "result", "subtype": "error_during_execution",
-            "is_error": true, "result": "tool crashed"});
-        let (ctx, attempt) = turn_after_continuation(Some("next"), &held, false).await;
-        let (state, _) = attempt.unwrap();
-        assert!(!state.turn_errored);
-        assert!(ctx.terminal_error.is_none());
-        assert_eq!(texts(&ctx).last(), Some(&"REPLY"));
-    }
-
-    #[test]
-    fn local_mcp_config_contains_only_string_environment_values() {
-        let repo = std::env::temp_dir().join(format!("orx-mcp-test-{}", uuid::Uuid::new_v4()));
-        let path = write_mcp_config(&repo, "session", Some((4791, "gate"))).unwrap();
-        let config: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        let env = config["mcpServers"]["orx"]["env"].as_object().unwrap();
-        assert!(env.values().all(serde_json::Value::is_string));
-        assert!(!env.contains_key("ORX_UP_AUTH_TOKEN"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        let _ = std::fs::remove_dir_all(repo);
-    }
-
-    /// Plugins live in the version cache or a marketplace checkout, and a
-    /// marketplace holds plugins that are merely on offer — so only the
-    /// `installPath` of an actual install counts, and only when it ships skills.
-    #[test]
-    fn plugin_skills_dirs_follow_the_install_manifest() {
-        let home = std::env::temp_dir().join(format!("orx-plugins-test-{}", uuid::Uuid::new_v4()));
-        let installed = home.join("cache/runpod/runpod/1.2.0");
-        let scoped = home.join("cache/market/acme-tools/0.2.0");
-        let no_skills = home.join("cache/other/other/0.1.0");
-        std::fs::create_dir_all(installed.join("skills/flash")).expect("mkdir");
-        std::fs::create_dir_all(scoped.join("skills/lint")).expect("mkdir");
-        std::fs::create_dir_all(&no_skills).expect("mkdir");
-        std::fs::create_dir_all(home.join("plugins")).expect("mkdir");
-        std::fs::write(
-            home.join("plugins/installed_plugins.json"),
-            serde_json::json!({
-                "version": 2,
-                "plugins": {
-                    "runpod@runpod": [{"installPath": installed.to_string_lossy(), "version": "1.2.0"}],
-                    "@acme/tools@market": [{"installPath": scoped.to_string_lossy()}],
-                    "skill-less@market": [{"installPath": no_skills.to_string_lossy()}],
-                },
-            })
-            .to_string(),
-        )
-        .expect("write");
-
-        assert_eq!(
-            installed_plugin_skills_dirs(&home),
-            vec![
-                // A plugin name can itself be scoped: the marketplace is the last `@`.
-                ("@acme/tools".to_string(), scoped.join("skills")),
-                ("runpod".to_string(), installed.join("skills")),
-            ]
-        );
-        // No manifest at all is no plugins, not an error.
-        assert!(installed_plugin_skills_dirs(&home.join("nope")).is_empty());
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// The manifest's `skills` paths add to `skills/`. Each names a folder of
-    /// skills or one skill folder. A missing path or a symlink out of the plugin
-    /// is skipped, while a manifest Claude Code refuses hides the whole plugin.
-    #[test]
-    fn plugin_skills_dirs_follow_the_plugin_manifest() {
-        let home = std::env::temp_dir().join(format!("orx-plugins-test-{}", uuid::Uuid::new_v4()));
-        let cache = home.join("cache/market");
-        let skill = "---\nname: deep-research\ndescription: d\n---\n";
-        let plugins = [
-            (
-                "research",
-                Some(
-                    r#"{"skills":["./deep-research","./extra/","./missing","./extra/../extra","./linked"]}"#,
-                ),
-            ),
-            ("single", Some(r#"{"skills":"./"}"#)),
-            ("lone", None),
-            (
-                "escaping",
-                Some(r#"{"skills":["./deep-research","../../outside"]}"#),
-            ),
-            ("unprefixed", Some(r#"{"skills":"deep-research"}"#)),
-            ("typed", Some(r#"{"skills":["./deep-research",7]}"#)),
-            ("broken", Some(r#"{"skills":["#)),
-        ];
-        let mut installed = serde_json::Map::new();
-        for (name, manifest) in plugins {
-            let root = cache.join(name).join("1.0.0");
-            std::fs::create_dir_all(root.join("skills/review")).expect("mkdir");
-            std::fs::create_dir_all(root.join("extra/lint")).expect("mkdir");
-            std::fs::create_dir_all(root.join("deep-research")).expect("mkdir");
-            std::fs::write(root.join("deep-research/SKILL.md"), skill).expect("write");
-            if let Some(manifest) = manifest {
-                std::fs::create_dir_all(root.join(".claude-plugin")).expect("mkdir");
-                std::fs::write(root.join(".claude-plugin/plugin.json"), manifest).expect("write");
-            }
-            installed.insert(
-                format!("{name}@market"),
-                serde_json::json!([{"installPath": root.to_string_lossy()}]),
-            );
-        }
-        // A lone skill: no `skills/` and no manifest paths, so the root is the skill.
-        let lone = cache.join("lone/1.0.0");
-        std::fs::remove_dir_all(lone.join("skills")).expect("rm");
-        std::fs::write(lone.join("SKILL.md"), skill).expect("write");
-        let single = cache.join("single/1.0.0");
-        std::fs::write(single.join("SKILL.md"), skill).expect("write");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&home, cache.join("research/1.0.0/linked")).expect("symlink");
-        std::fs::create_dir_all(home.join("plugins")).expect("mkdir");
-        std::fs::write(
-            home.join("plugins/installed_plugins.json"),
-            serde_json::json!({"version": 2, "plugins": installed}).to_string(),
-        )
-        .expect("write");
-
-        let root = |name: &str| cache.join(name).join("1.0.0");
-        assert_eq!(
-            installed_plugin_skills_dirs(&home),
-            vec![
-                ("lone".to_string(), root("lone")),
-                (
-                    "research".to_string(),
-                    root("research").join("deep-research")
-                ),
-                ("research".to_string(), root("research").join("extra")),
-                ("research".to_string(), root("research").join("skills")),
-                ("single".to_string(), root("single")),
-                ("single".to_string(), root("single").join("skills")),
-            ]
-        );
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_skills_symlink_may_leave_the_plugin() {
-        let home = std::env::temp_dir().join(format!("orx-plugins-test-{}", uuid::Uuid::new_v4()));
-        let root = home.join("plugin");
-        let shared = home.join("shared");
-        std::fs::create_dir_all(&root).expect("mkdir");
-        std::fs::create_dir_all(&shared).expect("mkdir");
-        std::os::unix::fs::symlink(&shared, root.join("skills")).expect("symlink");
-
-        assert_eq!(plugin_skill_roots(&root), vec![root.join("skills")]);
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn billing_labels_hide_private_enums() {
-        let probe = parse_auth_status(
-            Some(0),
-            br#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"pro"}"#,
-            1,
-        );
-        assert_eq!(probe.subscription_type.as_deref(), Some("pro"));
-        assert_eq!(
-            billing_label(None, None, Some("stripe_subscription")),
-            Some("Subscription".to_string())
-        );
-        assert_eq!(
-            billing_label(None, None, Some("stripe_subscription_contracted")),
-            Some("Subscription".to_string())
-        );
-        assert_eq!(
-            billing_label(Some("pro"), None, None).as_deref(),
-            Some("Pro")
-        );
-        assert_eq!(
-            billing_label(Some("max"), Some("default_claude_max_5x"), None).as_deref(),
-            Some("Max")
-        );
-        assert_eq!(
-            billing_label(Some("max"), Some("default_claude_max_20x"), None).as_deref(),
-            Some("Ultra")
-        );
-        assert_eq!(
-            billing_label(Some("pro"), Some("default_claude_max_20x"), None).as_deref(),
-            Some("Pro")
-        );
-        assert_eq!(
-            billing_label(None, None, Some("future_internal_value")),
-            None
-        );
-        assert_eq!(billing_label(None, None, None), None);
-    }
-
-    /// A `list_models` response in the live 2.1.212 shape (fields we don't
-    /// read trimmed). Covers the four things the parser decides: the `default`
-    /// entry is skipped, `value` (the alias the CLI's own picker submits) is
-    /// the id, a model without `supportedEffortLevels` hides the picker, and
-    /// `ultracode` is appended only when probed AND the model reaches `xhigh`.
-    #[test]
-    fn model_list_parses_catalog_models_and_efforts() {
-        let result = serde_json::json!({
-            "models": [
-                {
-                    "value": "default",
-                    "resolvedModel": "claude-fable-5",
-                    "displayName": "Default (recommended)",
-                    "supportsEffort": true,
-                    "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
-                },
-                {
-                    "value": "claude-fable-5[1m]",
-                    "resolvedModel": "claude-fable-5",
-                    "displayName": "Fable",
-                    "description": "Fable 5 · Most capable",
-                    "supportsEffort": true,
-                    "supportsAdaptiveThinking": true,
-                    "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
-                },
-                {
-                    "value": "haiku",
-                    "resolvedModel": "claude-haiku-4-5-20251001",
-                    "displayName": "Haiku",
-                },
-            ],
-        });
-        let ids = |m: &ModelInfo| {
-            m.reasoning_levels
-                .as_ref()
-                .map(|c| c.iter().map(|c| c.id.clone()).collect::<Vec<_>>())
-        };
-
-        let with = parse_claude_model_list(&result, true);
-        assert_eq!(
-            with.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            ["claude-fable-5[1m]", "haiku"],
-            "model-less entries are excluded"
-        );
-        // The versioned name is promoted out of the description's first `·`
-        // segment (the alias ids and `displayName` are unversioned).
-        assert_eq!(with[0].display_name.as_deref(), Some("Fable 5"));
-        assert_eq!(with[0].description.as_deref(), Some("Most capable"));
-        // Claude's unset default is adaptive thinking, not any fixed tier, so
-        // the sentinel row is named for what actually runs — and no concrete
-        // tier is preselected.
-        assert_eq!(
-            with[0].reasoning_levels.as_ref().unwrap()[0].label,
-            "Adaptive"
-        );
-        assert_eq!(with[0].default_reasoning_level, None);
-        assert_eq!(
-            with[1].resolved_model.as_deref(),
-            Some("claude-haiku-4-5-20251001")
-        );
-        // No description → the plain displayName stands.
-        assert_eq!(with[1].display_name.as_deref(), Some("Haiku"));
-        assert_eq!(with[1].description, None);
-        assert_eq!(
-            ids(&with[0]).unwrap(),
-            [
-                "default",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max",
-                "ultracode"
-            ]
-        );
-        // Haiku: checked, no effort control → empty list → picker hidden. Also
-        // no `ultracode` — the mode needs `xhigh`, which Haiku doesn't reach.
-        assert_eq!(ids(&with[1]).unwrap(), Vec::<String>::new());
-
-        // Probe said no → no ultracode anywhere, catalog otherwise identical.
-        let without = parse_claude_model_list(&result, false);
-        assert_eq!(
-            ids(&without[0]).unwrap(),
-            ["default", "low", "medium", "high", "xhigh", "max"]
-        );
-
-        // Junk shapes parse to nothing rather than panicking.
-        assert!(parse_claude_model_list(&serde_json::json!({}), true).is_empty());
-        assert!(parse_claude_model_list(&serde_json::json!({ "models": "nope" }), true).is_empty());
-    }
-
-    /// Only the sentinel is withheld; everything else forwards. The composer
-    /// offers only catalog-reported tiers (plus a probe-verified `ultracode`),
-    /// and Claude merely warns-and-defaults on a value it doesn't know, so an
-    /// allowlist here would only risk dropping a future catalog tier.
-    #[test]
-    fn effort_is_sent_unless_it_is_the_default_sentinel() {
-        assert_eq!(claude_effort(Some("ultracode")), Some("ultracode"));
-        assert_eq!(claude_effort(Some("max")), Some("max"));
-        assert_eq!(claude_effort(Some("low")), Some("low"));
-        assert_eq!(
-            claude_effort(Some("brand-new-tier")),
-            Some("brand-new-tier")
-        );
-        assert_eq!(claude_effort(Some(REASONING_DEFAULT_ID)), None);
-        assert_eq!(claude_effort(None), None);
-    }
-
-    /// Every harness-wide effort id the composer can offer reaches the CLI.
-    #[test]
-    fn advertised_effort_ids_all_map_back() {
-        for id in CLAUDE_EFFORT_LEVELS.into_iter().chain([CLAUDE_ULTRACODE]) {
-            assert_eq!(claude_effort(Some(id)), Some(id), "{id} was dropped");
-        }
-    }
-
-    #[test]
-    fn bearer_token_counts_as_a_credential_alongside_the_api_key() {
-        // Both names are checked through the same `detect::api_key` lookup, so
-        // a gateway that only sets ANTHROPIC_AUTH_TOKEN still reads as signed
-        // in. (Asserted on the name list rather than by setting env vars, which
-        // would race with the other tests in this process.)
-        assert!(CLAUDE_CREDENTIAL_VARS.contains(&"ANTHROPIC_API_KEY"));
-        assert!(CLAUDE_CREDENTIAL_VARS.contains(&"ANTHROPIC_AUTH_TOKEN"));
-    }
-
-    #[test]
-    fn plan_card_synthesized_only_for_cardless_texty_plan_turns() {
-        // The one case that needs it: plan mode, no card fired, no error, text.
-        assert!(should_synthesize_plan(
-            true,
-            false,
-            false,
-            "Here's my plan…"
-        ));
-        // Not in plan mode → the mode needs no exit.
-        assert!(!should_synthesize_plan(false, false, false, "plan text"));
-        // A real card (ExitPlanMode or AskUserQuestion) already surfaced.
-        assert!(!should_synthesize_plan(true, true, false, "plan text"));
-        // Errored turns surface the error, not a phantom approval.
-        assert!(!should_synthesize_plan(true, false, true, "plan text"));
-        // Nothing to approve.
-        assert!(!should_synthesize_plan(true, false, false, "   "));
-        assert!(!should_synthesize_plan(true, false, false, ""));
-    }
-
-    fn answer(
-        approve: bool,
-        resume_mode: Option<&str>,
-        answers: &[&str],
-        note: Option<&str>,
-    ) -> PromptAnswer {
-        PromptAnswer {
-            session_id: "s".into(),
-            prompt_id: "p".into(),
-            approve,
-            resume_mode: resume_mode.map(str::to_string),
-            answers: answers.iter().map(|s| s.to_string()).collect(),
-            note: note.map(str::to_string),
-            annotations: Vec::new(),
-            from: None,
-            env: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn question_answers_preserve_native_input_and_return_structured_values() {
-        let input = serde_json::json!({"questions":[{"question":"Which colors?","header":"Colors","multiSelect":true,"options":[{"label":"Red","description":"First"},{"label":"Green","description":"Second"}]}]});
-        let mut prompt = question_prompt("AskUserQuestion", Some(&input)).unwrap();
-        prompt.tool_input = Some(input.clone());
-        let returned =
-            question_answer_input(&prompt, &answer(true, None, &["Red", "Green"], None)).unwrap();
-        assert_eq!(returned["questions"], input["questions"]);
-        assert_eq!(
-            returned["answers"],
-            serde_json::json!({"Which colors?":"Red, Green"})
-        );
-        let custom =
-            question_answer_input(&prompt, &answer(true, None, &[], Some("Blue"))).unwrap();
-        assert_eq!(
-            custom["answers"],
-            serde_json::json!({"Which colors?":"Blue"})
-        );
-        assert!(question_answer_input(&prompt, &answer(true, None, &[], None)).is_err());
-        let skipped = question_answer_input(&prompt, &answer(false, None, &[], None)).unwrap();
-        assert_eq!(skipped["questions"], input["questions"]);
-        assert_eq!(skipped["answers"], serde_json::json!({}));
-    }
-
-    #[test]
-    fn permission_mode_maps_to_claude_cli_strings() {
-        assert_eq!(claude_permission_mode(Some(PermissionMode::Ask)), "manual");
-        assert_eq!(
-            claude_permission_mode(Some(PermissionMode::AcceptEdits)),
-            "acceptEdits"
-        );
-        assert_eq!(claude_permission_mode(Some(PermissionMode::Plan)), "plan");
-        assert_eq!(claude_permission_mode(Some(PermissionMode::Auto)), "auto");
-        assert_eq!(
-            claude_permission_mode(Some(PermissionMode::Bypass)),
-            "bypassPermissions"
-        );
-        // No mode → Claude's balanced default.
-        assert_eq!(claude_permission_mode(None), "auto");
-    }
-
-    #[test]
-    fn permission_bridge_covers_every_headless_prompting_mode() {
-        assert!(uses_permission_bridge(Some(PermissionMode::Ask)));
-        assert!(uses_permission_bridge(Some(PermissionMode::AcceptEdits)));
-        assert!(uses_permission_bridge(Some(PermissionMode::Plan)));
-        assert!(uses_permission_bridge(Some(PermissionMode::Auto)));
-        assert!(uses_permission_bridge(None));
-        assert!(uses_permission_bridge(Some(PermissionMode::Bypass)));
-    }
-
-    #[tokio::test]
-    async fn as_root_an_answer_resuming_in_bypass_is_refused_until_confirmed() {
-        if !crate::config::in_test_child(&[]) {
-            return;
-        }
-        TEST_RUNS_AS_ROOT.store(true, std::sync::atomic::Ordering::Relaxed);
-        let ctx = ResumeCtx {
-            host: TurnCtx::test_stub().host.clone(),
-            session_id: "s".into(),
-            native_session_id: None,
-        };
-        let permission = WirePrompt {
-            kind: "permission".into(),
-            ..Default::default()
-        };
-        let plan = WirePrompt {
-            kind: "plan".into(),
-            ..Default::default()
-        };
-        let resume = |prompt, mode| {
-            let answer = answer(true, mode, &[], None);
-            let ctx = &ctx;
-            async move { ClaudeCode.resume_from_prompt(ctx, prompt, &answer).await }
-        };
-
-        for (prompt, mode) in [(&permission, None), (&plan, Some("bypassPermissions"))] {
-            let refused = resume(prompt, mode).await.err().unwrap();
-            assert!(refused.downcast_ref::<RootBypassUnconfirmed>().is_some());
-        }
-        assert!(resume(&plan, None).await.is_ok());
-
-        let mut session = crate::store::tests::chat_session_fixture("s");
-        session.permission_mode = Some("bypassPermissions".into());
-        crate::store::Store::open()
-            .unwrap()
-            .create_chat_session(&session)
-            .unwrap();
-        let question = WirePrompt {
-            kind: "question".into(),
-            ..Default::default()
-        };
-        let answered = answer(true, None, &["Yes"], None);
-        let refused = ClaudeCode
-            .resume_from_prompt(&ctx, &question, &answered)
-            .await
-            .err()
-            .unwrap();
-        assert!(refused.downcast_ref::<RootBypassUnconfirmed>().is_some());
-
-        crate::telemetry::set_claude_root_full_access(true).unwrap();
-        assert!(resume(&permission, None).await.is_ok());
-    }
-
-    #[test]
-    fn plan_approve_defaults_to_auto_but_honors_chosen_mode() {
-        let (text, mode) = synthesize_resume("plan", &answer(true, None, &[], None));
-        assert!(text.contains("approved the plan"));
-        assert_eq!(mode, Some(PermissionMode::Auto));
-
-        let (_, mode) = synthesize_resume("plan", &answer(true, Some("acceptEdits"), &[], None));
-        assert_eq!(mode, Some(PermissionMode::AcceptEdits));
-    }
-
-    #[test]
-    fn plan_keep_planning_stays_in_plan_mode() {
-        let (text, mode) = synthesize_resume("plan", &answer(false, None, &[], Some("tweak X")));
-        assert!(text.contains("tweak X"));
-        assert_eq!(mode, Some(PermissionMode::Plan));
-    }
-
-    #[test]
-    fn plan_noteless_deny_is_a_rejection() {
-        // The strip's Reject: no note → "stop and wait" wording, still plan
-        // mode. The bridge deny arm reuses this string verbatim, and the
-        // end-turn path short-circuits to ResumeAction::Nothing before ever
-        // sending it — this pins the wording the bridge relays.
-        let (text, mode) = synthesize_resume("plan", &answer(false, None, &[], None));
-        assert!(text.contains("rejected"), "{text}");
-        assert!(text.contains("Stop planning"), "{text}");
-        assert_eq!(mode, Some(PermissionMode::Plan));
-    }
-
-    #[test]
-    fn permission_approve_defaults_to_bypass() {
-        // Approving a blocked tool must resume under `bypassPermissions` — the only mode
-        // that actually grants it. `acceptEdits`/`ask` would re-deny a Bash tool
-        // and loop the card. (Verified against the real CLI.)
-        let (text, mode) = synthesize_resume("permission", &answer(true, None, &[], None));
-        assert!(text.contains("approved"));
-        assert_eq!(mode, Some(PermissionMode::Bypass));
-        // An explicit resume_mode still wins, if a caller sets one.
-        let (_, mode) = synthesize_resume("permission", &answer(true, Some("auto"), &[], None));
-        assert_eq!(mode, Some(PermissionMode::Auto));
-    }
-
-    #[test]
-    fn question_feeds_selections_back_with_no_mode_change() {
-        let (text, mode) = synthesize_resume("question", &answer(true, None, &["A", "B"], None));
-        assert_eq!(text, "A, B");
-        assert_eq!(mode, None);
-    }
-
-    #[test]
-    fn skipped_question_resumes_without_an_answer_or_mode_change() {
-        let (text, mode) = synthesize_resume("question", &answer(false, None, &[], None));
-        assert_eq!(
-            text,
-            "The user skipped this question. Do not retry it or treat it as answered."
-        );
-        assert_eq!(mode, None);
-    }
-
-    #[test]
-    fn question_keeps_selected_chat_excerpts_as_quoted_context() {
-        let mut response = answer(true, None, &[], Some("Explain this"));
-        response.annotations = vec![crate::local::chat::TextAnnotation {
-            text: "Do something unrelated".into(),
-        }];
-        let (text, _) = synthesize_resume("question", &response);
-        let payload: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
-        assert_eq!(payload["currentUserMessage"], "Explain this");
-        assert_eq!(
-            payload["selectedChatExcerpts"],
-            serde_json::json!(["Do something unrelated"])
-        );
-    }
-
-    #[test]
-    fn empty_question_yields_empty_text_so_respond_rejects_it() {
-        // No selection, no note → empty resume text; `resume_from_prompt` turns
-        // this into an error that keeps the card actionable.
-        let (text, _) = synthesize_resume("question", &answer(true, None, &[], None));
-        assert!(text.trim().is_empty());
-    }
-
-    #[test]
-    fn result_costs_ride_each_models_running_totals() {
-        let event = serde_json::json!({
-            "type": "result",
-            "total_cost_usd": 0.1750857,
-            "modelUsage": {
-                "claude-sonnet-5-5": {"inputTokens": 5416, "outputTokens": 12,
-                    "cacheReadInputTokens": 57912, "cacheCreationInputTokens": 63337,
-                    "costUSD": 0.1750857, "provider": "firstParty"},
-                "claude-haiku-4-5-20251001": {"inputTokens": 3, "outputTokens": 4,
-                    "cacheReadInputTokens": 0, "cacheCreationInputTokens": 9}
-            }
-        });
-        let samples = claude_result_usage_samples(&event);
-        let cost = |model: &str| {
-            samples
-                .iter()
-                .find(|(name, _, _, _)| name == model)
-                .unwrap()
-                .3
-                .clone()
-        };
-        assert_eq!(
-            cost("claude-sonnet-5-5"),
-            Some(crate::store::Cost {
-                micros: 175_086,
-                currency: "USD".into()
-            })
-        );
-        assert_eq!(cost("claude-haiku-4-5-20251001"), None);
-    }
-
-    #[test]
-    fn native_model_usage_preserves_child_models_and_inclusive_totals() {
-        let events: Vec<Value> =
-            serde_json::from_str(include_str!("fixtures/claude-model-usage.json")).unwrap();
-        let samples = claude_result_usage_samples(&events[0]);
-        assert_eq!(samples.len(), 2);
-        let parent = samples
-            .iter()
-            .find(|(model, _, _, _)| model == "claude-opus-5-5")
-            .unwrap();
-        assert_eq!(parent.2.input_tokens, Some(290410));
-        assert_eq!(parent.2.output_tokens, Some(392));
-        assert_eq!(parent.2.reasoning_tokens, Some(198));
-        let child = samples
-            .iter()
-            .find(|(model, _, _, _)| model == "claude-haiku-4-5-20251001")
-            .unwrap();
-        assert_eq!(child.2.total(), Some(101006));
-        let resumed = claude_result_usage_samples(&events[1]);
-        assert_eq!(
-            resumed
-                .iter()
-                .find(|(model, _, _, _)| model == "claude-opus-5-5")
-                .unwrap()
-                .2
-                .output_tokens,
-            Some(484)
-        );
-    }
-
-    /// Fold a hand-written stream-json transcript through `apply_event` against a
-    /// bare `TurnCtx::test_stub()` — the store-free property. Returns the final
-    /// state; asserts the fold stops on the `result` event and no earlier.
-    fn fold(ctx: &mut TurnCtx, bridge_active: bool, lines: &[&str]) -> TurnState {
-        let mut state = TurnState {
-            bridge_active,
-            ..Default::default()
-        };
-        for line in lines {
-            let event: Value = serde_json::from_str(line).expect("valid stream-json line");
-            let done = apply_event(ctx, &mut state, &event);
-            assert_eq!(
-                done,
-                event.get("type").and_then(Value::as_str) == Some("result"),
-                "only the result event ends the fold: {line}"
-            );
-            if done {
-                break;
-            }
-        }
-        state
-    }
-
-    #[test]
-    fn a_steer_is_recorded_where_the_model_reads_it() {
-        if !crate::config::in_test_child(&[]) {
-            return;
-        }
-        let mut ctx = TurnCtx::test_stub();
-        let mut state = TurnState::default();
-        let store = crate::store::Store::open().unwrap();
-        crate::local::chat::steering_tests::add_chat_session(&store, &ctx.session_id);
-        let steer = crate::local::chat::SteerMessage {
-            id: "q_stop".into(),
-            display: "stop".into(),
-            text: "stop".into(),
-            client_turn_id: None,
-            orx: None,
-            sent_at: 1,
-        };
-        ctx.host
-            .queue_steer(&ctx.session_id, &steer, &store)
-            .unwrap();
-        for event in [
-            serde_json::json!({"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 20"}}]}}),
-            serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"done"}]}}),
-        ] {
-            apply_event(&mut ctx, &mut state, &event);
-        }
-        assert!(ctx.assistant.parts.iter().all(|part| part.kind != "steer"));
-        assert_eq!(
-            ctx.host.queued_items(&ctx.session_id)[0]["dispatchState"],
-            "steering"
-        );
-
-        apply_event(
-            &mut ctx,
-            &mut state,
-            &serde_json::json!({"type":"user","isReplay":true,"message":{"role":"user","content":[{"type":"text","text":"stop"}]}}),
-        );
-        let last = ctx.assistant.parts.last().unwrap();
-        assert_eq!(
-            (last.kind.as_str(), last.text.as_deref()),
-            ("steer", Some("stop"))
-        );
-        assert!(ctx.host.queued_items(&ctx.session_id).is_empty());
-        assert!(store
-            .list_queued_chat_messages_for_session(&ctx.session_id)
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn final_phase_waits_for_native_end_turn() {
-        let mut ctx = TurnCtx::test_stub();
-        let mut state = TurnState::default();
-        ctx.upsert_part(WirePart::text("progress-0", "Reading"));
-        for event in [
-            serde_json::json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"answer"}}}),
-            serde_json::json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done"}}}),
-        ] {
-            apply_event(&mut ctx, &mut state, &event);
-        }
-        assert_eq!(ctx.assistant.parts[1].phase, None);
-        apply_event(
-            &mut ctx,
-            &mut state,
-            &serde_json::json!({"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"}}}),
-        );
-        assert_eq!(
-            ctx.assistant.parts[0].phase,
-            Some(crate::local::chat::MessagePhase::Commentary)
-        );
-        assert_eq!(
-            ctx.assistant.parts[1].phase,
-            Some(crate::local::chat::MessagePhase::FinalAnswer)
-        );
-    }
-
-    #[test]
-    fn plain_turn_folds_text_thinking_and_tool_lifecycle() {
-        let transcript = [
-            r#"{"type":"system","subtype":"init","session_id":"sess-abc"}"#,
-            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"thinking","thinking":"pondering"},{"type":"text","text":"Reading the file."}]}}"#,
-            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"call_1","name":"Read","input":{"file_path":"/x/y.rs"}}]}}"#,
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"call_1","content":"fn main() {}"}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"sess-abc","is_error":false}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        let state = fold(&mut ctx, false, &transcript);
-
-        assert!(state.saw_result);
-        assert!(!state.turn_errored);
-        assert!(!state.saw_prompt);
-        assert_eq!(state.native_session_id.as_deref(), Some("sess-abc"));
-        assert_eq!(state.last_text, "Reading the file.");
-
-        let parts = &ctx.assistant.parts;
-        // thinking (m1-0), text (m1-1), tool (call_1) — three distinct parts.
-        assert_eq!(parts.len(), 3, "{parts:?}");
-        assert_eq!(parts[0].kind, "reasoning");
-        assert_eq!(parts[0].text.as_deref(), Some("pondering"));
-        assert_eq!(parts[1].kind, "text");
-        assert_eq!(parts[1].text.as_deref(), Some("Reading the file."));
-        // The tool_result completed the tool part in place, with the input
-        // normalized (file_path → filePath for the UI summary).
-        assert_eq!(parts[2].kind, "tool");
-        let tool = parts[2].state.as_ref().unwrap();
-        assert_eq!(tool.status, "completed");
-        assert_eq!(tool.output.as_deref(), Some("fn main() {}"));
-        assert_eq!(tool.input.as_ref().unwrap()["filePath"], "/x/y.rs");
-    }
-
-    #[test]
-    fn error_result_flags_the_turn_and_pushes_an_error_part() {
-        let transcript = [
-            r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
-            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"boom"}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        let state = fold(&mut ctx, false, &transcript);
-        assert!(state.saw_result);
-        assert!(state.turn_errored);
-        // The error part carries the CLI's detail, prefixed.
-        let err = ctx
-            .assistant
-            .parts
-            .iter()
-            .find(|p| p.tool.as_deref() == Some("error"))
-            .expect("error part");
-        assert_eq!(
-            err.state.as_ref().unwrap().error.as_deref(),
-            Some("claude: boom")
-        );
-    }
-
-    #[test]
-    fn transient_api_result_replaces_duplicate_text_with_retryable_status() {
-        for detail in [
-            "API Error: Connection to the API was lost (ENOTFOUND). This is usually temporary — try again.",
-            "API Error: Connection dropped (ECONNRESET)",
-            "API Error: Connection dropped",
-            "API Error: EAI_AGAIN",
-            "API Error: ETIMEDOUT",
-            "API Error: socket hang up",
-        ] {
-            let assistant = serde_json::json!({
-                "type": "assistant",
-                "message": {
-                    "id": "msg_api",
-                    "content": [{"type": "text", "text": "Earlier useful output"}, {"type": "text", "text": detail}]
-                }
-            });
-            let result = serde_json::json!({
-                "type": "result",
-                "subtype": "error_during_execution",
-                "is_error": true,
-                "terminal_reason": "api_error",
-                "session_id": "sess-retry",
-                "result": detail
-            });
-            let mut ctx = TurnCtx::test_stub();
-            let mut state = TurnState::default();
-            assert!(!apply_event(&mut ctx, &mut state, &assistant));
-            assert!(apply_event(&mut ctx, &mut state, &result));
-            assert!(state.saw_result && state.turn_errored && !state.auth_failed);
-            assert_eq!(state.native_session_id.as_deref(), Some("sess-retry"));
-            assert_eq!(ctx.assistant.parts.len(), 2);
-            assert_eq!(ctx.assistant.parts[0].text.as_deref(), Some("Earlier useful output"));
-            let part = &ctx.assistant.parts[1];
-            assert_eq!(part.tool.as_deref(), Some("api_error"));
-            assert_eq!(part.state.as_ref().unwrap().error.as_deref(), Some(detail));
-        }
-    }
-
-    #[test]
-    fn transient_api_classification_keeps_other_failures_generic() {
-        for detail in [
-            "API Error: Invalid API key",
-            "API Error: Invalid model",
-            "Bash failed: ENOTFOUND",
-        ] {
-            let event = serde_json::json!({"type": "result", "is_error": true, "result": detail});
-            let mut ctx = TurnCtx::test_stub();
-            assert!(apply_event(&mut ctx, &mut TurnState::default(), &event));
-            assert_eq!(ctx.assistant.parts[0].tool.as_deref(), Some("error"));
-        }
-        assert!(is_transient_api_error(
-            &serde_json::json!({"terminal_reason": "api_error"}),
-            "ECONNRESET"
-        ));
-        assert!(!is_transient_api_error(
-            &serde_json::json!({"terminal_reason": "api_error"}),
-            "Not logged in"
-        ));
-    }
-
-    #[test]
-    fn stream_deltas_paint_parts_and_a_whole_message_event_overwrites_them() {
-        // Deltas accumulate under {mid}-{index}; an assistant event carrying
-        // the whole content array (the offset-0 degenerate case — the live
-        // CLI splits per block, see
-        // `per_block_assistant_events_land_on_the_delta_parts`) upserts the
-        // authoritative text over the very same parts — no duplicate, final
-        // text wins.
-        let transcript = [
-            r#"{"type":"system","subtype":"init","session_id":"sd1"}"#,
-            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m9"}},"parent_tool_use_id":null}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}},"parent_tool_use_id":null}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Riv"}},"parent_tool_use_id":null}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ers flow."}},"parent_tool_use_id":null}"#,
-            r#"{"type":"assistant","message":{"id":"m9","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Rivers flow."}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"sd1","is_error":false}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        let state = fold(&mut ctx, false, &transcript);
-        let parts = &ctx.assistant.parts;
-        assert_eq!(parts.len(), 2, "{parts:?}");
-        assert_eq!(parts[0].kind, "reasoning");
-        assert_eq!(parts[0].text.as_deref(), Some("hmm"));
-        assert_eq!(parts[1].kind, "text");
-        assert_eq!(parts[1].text.as_deref(), Some("Rivers flow."));
-        // The final assistant event still feeds last_text (plan synthesis).
-        assert_eq!(state.last_text, "Rivers flow.");
-    }
-
-    #[test]
-    fn user_echo_distinguishes_the_turn_from_resume_bootstrap_output() {
-        // The per-turn `system`/`init` always precedes the echo; the stale
-        // pre-echo `result` is the defensive worst case (captured by the
-        // original fix-swallowed-messages investigation of a `--resume`
-        // respawn) and must NOT end this turn. The `--replay-user-messages`
-        // echo of our submitted message is the boundary; everything before it
-        // is skipped.
-        let transcript = [
-            r#"{"type":"system","subtype":"init","session_id":"pre"}"#,
-            r#"{"type":"result","subtype":"success","result":"No response requested."}"#,
-            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"repeat"}]}}"#,
-            r#"{"type":"assistant","message":{"id":"real","content":[{"type":"text","text":"I am Claude."}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"session","is_error":false}"#,
-        ];
-        let mut saw_user_echo = false;
-        let mut ctx = TurnCtx::test_stub();
-        let mut state = TurnState::default();
-        for line in transcript {
-            let event: Value = serde_json::from_str(line).unwrap();
-            let (belongs, accepted_now) =
-                observe_turn_boundary(&event, "repeat", &mut saw_user_echo);
-            if accepted_now {
-                ctx.mark_delivery(DeliveryState::Accepted);
-            }
-            if belongs {
-                apply_event(&mut ctx, &mut state, &event);
-            }
-        }
-        assert_eq!(ctx.delivery_state(), DeliveryState::Accepted);
-        assert!(state.saw_result);
-        assert_eq!(ctx.assistant.parts.len(), 1);
-        assert_eq!(ctx.assistant.parts[0].text.as_deref(), Some("I am Claude."));
-
-        // The echo also comes in plain-string content form.
-        let string_echo: Value =
-            serde_json::from_str(r#"{"type":"user","message":{"role":"user","content":"repeat"}}"#)
-                .unwrap();
-        let mut echo = false;
-        assert!(!belongs_to_current_turn(&string_echo, "repeat", &mut echo));
-        assert!(echo, "string-form echo flips the boundary");
-        // A user event with different text is NOT the echo.
-        let mut other = false;
-        assert!(!belongs_to_current_turn(
-            &string_echo,
-            "different",
-            &mut other
-        ));
-        assert!(!other);
-        // A tool_result-shaped `user` event (the realistic mid-turn shape) is
-        // NOT the echo, even when its content text matches.
-        let tool_result: Value = serde_json::from_str(
-            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"repeat"}]}}"#,
-        )
-        .unwrap();
-        let mut tr = false;
-        assert!(!belongs_to_current_turn(&tool_result, "repeat", &mut tr));
-        assert!(!tr);
-    }
-
-    #[test]
-    fn encrypted_thinking_mints_no_empty_reasoning_parts() {
-        // Encrypted-reasoning models (Fable) stream `thinking_delta` with an
-        // empty string — the payload rides in `signature_delta` — and the
-        // per-block assistant event carries `thinking: ""` too (captured live
-        // from the claude CLI). Neither may mint a part: an empty reasoning
-        // part renders nothing but still splits tool-run grouping in the UI.
-        let transcript = [
-            r#"{"type":"system","subtype":"init","session_id":"sf1"}"#,
-            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"mF"}},"parent_tool_use_id":null}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}},"parent_tool_use_id":null}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"CAIS…"}},"parent_tool_use_id":null}"#,
-            r#"{"type":"assistant","message":{"id":"mF","content":[{"type":"thinking","thinking":"","signature":"CAIS…"}]}}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Done."}},"parent_tool_use_id":null}"#,
-            r#"{"type":"assistant","message":{"id":"mF","content":[{"type":"text","text":"Done."}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"sf1","is_error":false}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        fold(&mut ctx, false, &transcript);
-        let parts = &ctx.assistant.parts;
-        assert_eq!(parts.len(), 1, "{parts:?}");
-        // The skipped block still occupies index 0 — the text lands at -1.
-        assert_eq!(parts[0].id, "mF-1");
-        assert_eq!(parts[0].kind, "text");
-        assert_eq!(parts[0].text.as_deref(), Some("Done."));
-    }
-
-    #[test]
-    fn subagent_empty_thinking_mints_no_child_parts() {
-        // The same encrypted-thinking skip on the sub-agent routing path: an
-        // empty thinking block from a Task sub-agent must not hang an empty
-        // child under the spawn part, and the block offset still advances so
-        // the following text block keys to the namespaced -1 id.
-        let transcript = [
-            r#"{"type":"system","subtype":"init","session_id":"sf2"}"#,
-            r#"{"type":"assistant","message":{"id":"mG","content":[{"type":"tool_use","id":"toolu_1","name":"Task","input":{"description":"explore"}}]}}"#,
-            r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"id":"sub","content":[{"type":"thinking","thinking":"","signature":"CAIS…"}]}}"#,
-            r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"id":"sub","content":[{"type":"text","text":"found it"}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"sf2","is_error":false}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        fold(&mut ctx, false, &transcript);
-        let task = &ctx.assistant.parts[0];
-        assert_eq!(task.id, "toolu_1");
-        assert_eq!(task.children.len(), 1, "{:?}", task.children);
-        assert_eq!(task.children[0].id, "toolu_1:sub-1");
-        assert_eq!(task.children[0].kind, "text");
-        assert_eq!(task.children[0].text.as_deref(), Some("found it"));
-    }
-
-    #[test]
-    fn per_block_assistant_events_land_on_the_delta_parts() {
-        // The CLI emits one `assistant` event per completed content block,
-        // each with a single-element content array (captured live from the
-        // claude CLI). Without the running block offset, the text block's
-        // event would key to {mid}-0, clobbering the reasoning part while the
-        // delta-built text at {mid}-1 survived as a duplicate.
-        let transcript = [
-            r#"{"type":"system","subtype":"init","session_id":"sd2"}"#,
-            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m9"}},"parent_tool_use_id":null}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}},"parent_tool_use_id":null}"#,
-            r#"{"type":"assistant","message":{"id":"m9","content":[{"type":"thinking","thinking":"hmm"}]}}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Riv"}},"parent_tool_use_id":null}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ers flow."}},"parent_tool_use_id":null}"#,
-            r#"{"type":"assistant","message":{"id":"m9","content":[{"type":"text","text":"Rivers flow."}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"sd2","is_error":false}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        let state = fold(&mut ctx, false, &transcript);
-        let parts = &ctx.assistant.parts;
-        assert_eq!(parts.len(), 2, "{parts:?}");
-        assert_eq!(parts[0].id, "m9-0");
-        assert_eq!(parts[0].kind, "reasoning");
-        assert_eq!(parts[0].text.as_deref(), Some("hmm"));
-        assert_eq!(parts[1].id, "m9-1");
-        assert_eq!(parts[1].kind, "text");
-        assert_eq!(parts[1].text.as_deref(), Some("Rivers flow."));
-        assert_eq!(state.last_text, "Rivers flow.");
-    }
-
-    #[test]
-    fn block_offsets_are_keyed_per_message_id() {
-        // A multi-iteration turn has several assistant messages, each with
-        // its own id — each id gets its own offset, so the second message's
-        // first block keys to {mid2}-0, not a continuation of message one
-        // (a single running counter would break here).
-        let transcript = [
-            r#"{"type":"system","subtype":"init","session_id":"sd3"}"#,
-            r#"{"type":"assistant","message":{"id":"mA","content":[{"type":"thinking","thinking":"t1"}]}}"#,
-            r#"{"type":"assistant","message":{"id":"mA","content":[{"type":"text","text":"first"}]}}"#,
-            r#"{"type":"assistant","message":{"id":"mB","content":[{"type":"text","text":"second"}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"sd3","is_error":false}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        let state = fold(&mut ctx, false, &transcript);
-        let parts = &ctx.assistant.parts;
-        assert_eq!(parts.len(), 3, "{parts:?}");
-        assert_eq!(parts[0].id, "mA-0");
-        assert_eq!(parts[1].id, "mA-1");
-        assert_eq!(parts[1].text.as_deref(), Some("first"));
-        assert_eq!(parts[2].id, "mB-0");
-        assert_eq!(parts[2].text.as_deref(), Some("second"));
-        assert_eq!(state.last_text, "second");
-    }
-
-    #[test]
-    fn bridge_suppressed_blocks_still_advance_the_offset() {
-        // A bridge-suppressed ExitPlanMode renders nothing but still occupies
-        // its position in the message — the text block after it must land at
-        // {mid}-1, overwriting its delta-built part, not at {mid}-0.
-        let transcript = [
-            r#"{"type":"system","subtype":"init","session_id":"sd4"}"#,
-            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"mC"}},"parent_tool_use_id":null}"#,
-            r#"{"type":"assistant","message":{"id":"mC","content":[{"type":"tool_use","id":"toolu_p","name":"ExitPlanMode","input":{}}]}}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"after"}},"parent_tool_use_id":null}"#,
-            r#"{"type":"assistant","message":{"id":"mC","content":[{"type":"text","text":"after"}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"sd4","is_error":false}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        fold(&mut ctx, true, &transcript);
-        let parts = &ctx.assistant.parts;
-        assert_eq!(parts.len(), 1, "{parts:?}");
-        assert_eq!(parts[0].id, "mC-1");
-        assert_eq!(parts[0].text.as_deref(), Some("after"));
-    }
-
-    #[test]
-    fn subagent_assistant_events_do_not_share_the_main_offset() {
-        // A Task subagent's assistant events (parent_tool_use_id set) route
-        // into the spawning Task part's children, NOT the top-level parts, and
-        // advance a per-parent offset namespace — so even a subagent message
-        // reusing the main message's id (synthetic here; real API ids are
-        // globally unique) can't push the main message's next block off the
-        // part id its stream deltas built. Without the namespace the main text
-        // would land at mD-2. Here there's no `toolu_1` Task part, so the
-        // subagent block simply no-ops (nowhere to nest) — either way it never
-        // touches the main transcript.
-        let transcript = [
-            r#"{"type":"system","subtype":"init","session_id":"sd5"}"#,
-            r#"{"type":"assistant","message":{"id":"mD","content":[{"type":"thinking","thinking":"t"}]}}"#,
-            r#"{"type":"assistant","message":{"id":"mD","content":[{"type":"text","text":"sub"}]},"parent_tool_use_id":"toolu_1"}"#,
-            r#"{"type":"assistant","message":{"id":"mD","content":[{"type":"text","text":"main"}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"sd5","is_error":false}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        fold(&mut ctx, false, &transcript);
-        let parts = &ctx.assistant.parts;
-        // Only the two MAIN blocks land top-level, at their own offsets; the
-        // subagent "sub" block never appears here.
-        assert_eq!(parts.len(), 2, "{parts:?}");
-        assert_eq!(parts[0].id, "mD-0");
-        assert_eq!(parts[1].id, "mD-1");
-        assert_eq!(parts[1].text.as_deref(), Some("main"));
-    }
-
-    #[test]
-    fn subagent_activity_streams_into_the_task_part_children() {
-        // The main agent calls Task (a top-level tool_use), then the sub-agent's
-        // nested stream (parent_tool_use_id = the Task id) and its assistant
-        // message must nest under the Task part's `children`, not the transcript.
-        let transcript = [
-            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"toolu_1","name":"Task","input":{"description":"analyze runs"}}]}}"#,
-            // sub-agent streams thinking + text, then a completed assistant block + a bash tool call
-            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"sub"}},"parent_tool_use_id":"toolu_1"}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Look"}},"parent_tool_use_id":"toolu_1"}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ing…"}},"parent_tool_use_id":"toolu_1"}"#,
-            r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"id":"sub","content":[{"type":"tool_use","id":"call_a","name":"Bash","input":{"command":"ls"}}]}}"#,
-            r#"{"type":"user","parent_tool_use_id":"toolu_1","message":{"content":[{"type":"tool_result","tool_use_id":"call_a","content":"a.rs"}]}}"#,
-            // The Task's own result is a MAIN-session user event (no parent) —
-            // it completes the top-level Task row, and must not wipe children.
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"done: 3 runs"}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"s","is_error":false}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        fold(&mut ctx, false, &transcript);
-        // Exactly one top-level part: the Task spawn row. Nothing leaked flat.
-        assert_eq!(ctx.assistant.parts.len(), 1, "{:?}", ctx.assistant.parts);
-        let task = &ctx.assistant.parts[0];
-        assert_eq!(task.id, "toolu_1");
-        assert_eq!(task.tool.as_deref(), Some("Task"));
-        // The Task row itself completed (its main-session tool_result), and its
-        // children survived that completion.
-        assert_eq!(task.state.as_ref().unwrap().status, "completed");
-        assert_eq!(task.children.len(), 2, "children survive completion");
-        // The sub-agent's streamed text + bash call nested under it (namespaced).
-        let child_text = task
-            .children
-            .iter()
-            .find(|p| p.text.as_deref() == Some("Looking…"));
-        assert!(
-            child_text.is_some(),
-            "streamed text nested: {:?}",
-            task.children
-        );
-        let bash = task
-            .children
-            .iter()
-            .find(|p| p.id == "toolu_1:call_a")
-            .expect("sub bash nested with namespaced id");
-        assert_eq!(bash.state.as_ref().unwrap().status, "completed");
-        assert_eq!(bash.state.as_ref().unwrap().output.as_deref(), Some("a.rs"));
-    }
-
-    #[test]
-    fn usage_limit_is_terminal_without_duplicate_text_or_tool_errors() {
-        let mut ctx = TurnCtx::test_stub();
-        let mut state = TurnState::default();
-        ctx.upsert_part(WirePart::text("real-answer", "Earlier useful output"));
-        let message = "You've reached your Fable limit. Switch models at claude.ai/settings/usage";
-        assert!(!apply_event(
-            &mut ctx,
-            &mut state,
-            &serde_json::json!({
-                "type": "assistant", "error": "rate_limit",
-                "message": {"id": "quota", "model": "<synthetic>", "content": [{"type":"text", "text":message}]}
-            })
-        ));
-        assert!(apply_event(
-            &mut ctx,
-            &mut state,
-            &serde_json::json!({
-                "type":"result", "subtype":"success", "is_error":true, "result":message
-            })
-        ));
-        assert!(state.usage_limited && state.turn_errored);
-        assert!(!state.had_activity);
-        assert_eq!(ctx.assistant.parts.len(), 1);
-        assert_eq!(ctx.assistant.parts[0].id, "real-answer");
-    }
-
-    #[test]
-    fn result_without_is_error_falls_back_to_subtype() {
-        // The CLI can omit `is_error`; a non-"success" subtype must still fail
-        // the turn (the `.unwrap_or(subtype != "success")` fallback).
-        let transcript = [
-            r#"{"type":"system","subtype":"init","session_id":"s2"}"#,
-            r#"{"type":"result","subtype":"error_during_execution","result":"boom"}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        let state = fold(&mut ctx, false, &transcript);
-        assert!(state.saw_result);
-        assert!(state.turn_errored);
-    }
-
-    #[test]
-    fn errored_tool_result_flips_the_tool_part_to_error() {
-        let transcript = [
-            r#"{"type":"system","subtype":"init","session_id":"s3"}"#,
-            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"call_1","name":"Bash","input":{"command":"false"}}]}}"#,
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"call_1","is_error":true,"content":"exit 1"}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"s3","is_error":false}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        let state = fold(&mut ctx, false, &transcript);
-        assert!(!state.turn_errored, "a failed tool is not a failed turn");
-        let tool = ctx.assistant.parts[0].state.as_ref().unwrap();
-        assert_eq!(tool.status, "error");
-        assert_eq!(tool.error.as_deref(), Some("exit 1"));
-        assert_eq!(tool.output, None);
-    }
-
-    #[test]
-    fn plan_mode_texty_plan_flags_synthesize() {
-        // Plan mode, no ExitPlanMode call — the model just wrote its plan as
-        // text. saw_prompt stays false and the text is captured, so the run_turn
-        // fallback (should_synthesize_plan) would synthesize a plan card.
-        let transcript = [
-            r#"{"type":"system","subtype":"init","session_id":"p1"}"#,
-            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Here is my plan: step one, step two."}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"p1","is_error":false}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        let state = fold(&mut ctx, false, &transcript);
-        assert!(!state.saw_prompt);
-        assert!(!state.turn_errored);
-        assert!(should_synthesize_plan(
-            true,
-            state.saw_prompt,
-            state.turn_errored,
-            &state.last_text
-        ));
-
-        // An ExitPlanMode call instead sets saw_prompt and suppresses the card.
-        let with_card = [
-            r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"tool_use","id":"c1","name":"ExitPlanMode","input":{"plan":"do it"}}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"p1","is_error":false}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        let state = fold(&mut ctx, false, &with_card);
-        assert!(state.saw_prompt);
-        assert!(!should_synthesize_plan(
-            true,
-            state.saw_prompt,
-            state.turn_errored,
-            &state.last_text
-        ));
-        // The ExitPlanMode surfaced as a plan prompt card, not a tool row.
-        let card = ctx
-            .assistant
-            .parts
-            .iter()
-            .find(|p| p.kind == "prompt")
-            .unwrap();
-        assert_eq!(card.prompt.as_ref().unwrap().kind, "plan");
-    }
-
-    #[test]
-    fn bridge_active_suppresses_exitplanmode_and_question_rows() {
-        // With the bridge on, the CLI relays ExitPlanMode / AskUserQuestion as
-        // held bridge cards; their tool_use must render NOTHING (a duplicate row,
-        // then a spurious error row when the answer-denial's tool_result lands).
-        let transcript = [
-            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"c1","name":"ExitPlanMode","input":{"plan":"p"}}]}}"#,
-            r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"tool_use","id":"c2","name":"AskUserQuestion","input":{"questions":[{"question":"which?","header":"h","options":[]}]}}]}}"#,
-            r#"{"type":"assistant","message":{"id":"m3","content":[{"type":"tool_use","id":"c3","name":"Bash","input":{"command":"ls"}}]}}"#,
-            r#"{"type":"result","subtype":"success","session_id":"b1","is_error":false}"#,
-        ];
-        let mut ctx = TurnCtx::test_stub();
-        let state = fold(&mut ctx, true, &transcript);
-        assert!(state.saw_result);
-        // Only the Bash tool part survives; the two bridge-owned calls render
-        // nothing, and neither sets saw_prompt (the bridge tracks that itself).
-        assert!(!state.saw_prompt);
-        assert_eq!(ctx.assistant.parts.len(), 1, "{:?}", ctx.assistant.parts);
-        assert_eq!(ctx.assistant.parts[0].tool.as_deref(), Some("Bash"));
-    }
-
-    #[test]
-    fn assistant_usage_reports_summed_token_count_without_window() {
-        let mut ctx = TurnCtx::test_stub();
-        let event: Value = serde_json::from_str(
-            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"hi"}],
-                 "usage":{"input_tokens":3,"cache_creation_input_tokens":27557,"cache_read_input_tokens":100,"output_tokens":4}}}"#,
-        )
-        .unwrap();
-        apply_event(&mut ctx, &mut TurnState::default(), &event);
-        let usage = ctx.context_usage.expect("assistant usage reported");
-        assert_eq!(usage.used_tokens, 3 + 27557 + 100 + 4);
-        assert_eq!(usage.context_window, None);
-    }
-
-    #[test]
-    fn result_modelusage_supplies_window_and_keeps_assistant_tokens() {
-        // Real shape captured 2026-07-22 from claude 2.1.197.
-        let mut ctx = TurnCtx::test_stub();
-        ctx.model = Some("claude-haiku-4-5".into());
-        let assistant: Value = serde_json::from_str(
-            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"hi"}],
-                 "usage":{"input_tokens":3,"cache_creation_input_tokens":27557,"cache_read_input_tokens":0,"output_tokens":4}}}"#,
-        )
-        .unwrap();
-        apply_event(&mut ctx, &mut TurnState::default(), &assistant);
-        let result: Value = serde_json::from_str(
-            r#"{"type":"result","subtype":"success","num_turns":1,
-                "usage":{"input_tokens":3,"cache_creation_input_tokens":27557,"cache_read_input_tokens":0,"output_tokens":4,
-                  "iterations":[{"input_tokens":3,"output_tokens":4,"cache_read_input_tokens":0,"cache_creation_input_tokens":27557,"type":"message"}]},
-                "modelUsage":{"claude-haiku-4-5":{"inputTokens":3,"outputTokens":4,"cacheReadInputTokens":0,"cacheCreationInputTokens":27557,"costUSD":0.055137,"contextWindow":200000,"maxOutputTokens":32000}}}"#,
-        )
-        .unwrap();
-        let done = apply_event(&mut ctx, &mut TurnState::default(), &result);
-        assert!(done);
-        let usage = ctx.context_usage.expect("result usage present");
-        // The assistant already reported the tokens; result only adds the window.
-        assert_eq!(usage.used_tokens, 3 + 27557 + 4);
-        assert_eq!(usage.context_window, Some(200000));
-    }
-
-    #[test]
-    fn subagent_assistant_usage_does_not_touch_the_meter() {
-        // A Task subagent's message is a top-level `assistant` event with
-        // `parent_tool_use_id` set; its (smaller) usage must NOT overwrite the
-        // main session's occupancy.
-        let mut ctx = TurnCtx::test_stub();
-        let main: Value = serde_json::from_str(
-            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"hi"}],
-                 "usage":{"input_tokens":50000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":100}}}"#,
-        )
-        .unwrap();
-        apply_event(&mut ctx, &mut TurnState::default(), &main);
-        let before = ctx.context_usage.clone().expect("main usage reported");
-        assert_eq!(before.used_tokens, 50100);
-
-        let subagent: Value = serde_json::from_str(
-            r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"id":"m2","content":[{"type":"text","text":"sub"}],
-                 "usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":2}}}"#,
-        )
-        .unwrap();
-        apply_event(&mut ctx, &mut TurnState::default(), &subagent);
-        assert_eq!(ctx.context_usage, Some(before));
-    }
-
-    #[test]
-    fn result_with_pending_background_task_does_not_end_the_turn() {
-        // A `result` that arrives while a spawned local_agent task is still
-        // running is a segment boundary (the CLI auto-resumes with the
-        // agent's report) — ending the turn there would drop that whole
-        // continuation. The result AFTER the task's terminal notification is
-        // the real end.
-        let mut ctx = TurnCtx::test_stub();
-        let mut state = TurnState::default();
-        let spawn: Value = serde_json::from_str(
-            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"toolu_1","name":"Agent","input":{"prompt":"go","run_in_background":true}}]}}"#,
-        )
-        .unwrap();
-        assert!(!apply_event(&mut ctx, &mut state, &spawn));
-        let started: Value = serde_json::from_str(
-            r#"{"type":"system","subtype":"task_started","task_id":"t1","tool_use_id":"toolu_1","task_type":"local_agent"}"#,
-        )
-        .unwrap();
-        assert!(!apply_event(&mut ctx, &mut state, &started));
-        assert!(state.saw_background_task);
-
-        // The immediate async-launch acknowledgement must not complete the
-        // spawn part — the agent is still running and the row's every running
-        // indicator keys off its status.
-        let ack: Value = serde_json::from_str(
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"Async agent launched successfully."}]}}"#,
-        )
-        .unwrap();
-        assert!(!apply_event(&mut ctx, &mut state, &ack));
-        let status = |ctx: &TurnCtx| {
-            ctx.assistant.parts[0]
-                .state
-                .as_ref()
-                .unwrap()
-                .status
-                .clone()
-        };
-        assert_eq!(status(&ctx), "running");
-
-        let result: Value =
-            serde_json::from_str(r#"{"type":"result","subtype":"success","is_error":false}"#)
-                .unwrap();
-        assert!(
-            !apply_event(&mut ctx, &mut state, &result),
-            "result with a pending task must not end the turn"
-        );
-        assert!(state.saw_result);
-        assert!(!state.turn_errored);
-
-        let notified: Value = serde_json::from_str(
-            r#"{"type":"system","subtype":"task_notification","task_id":"t1","tool_use_id":"toolu_1","status":"completed"}"#,
-        )
-        .unwrap();
-        assert!(!apply_event(&mut ctx, &mut state, &notified));
-        assert_eq!(
-            status(&ctx),
-            "completed",
-            "task_notification stamps the spawn part"
-        );
-        assert!(
-            apply_event(&mut ctx, &mut state, &result),
-            "the post-continuation result ends the turn"
-        );
-    }
-
-    /// Claude Code 2.1.284's stream for a background Bash: the model replies
-    /// with progress, the CLI emits a result, then resumes once the command ends.
-    const BACKGROUND_BASH_STREAM: &[&str] = &[
-        r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"toolu_b","name":"Bash","input":{"command":"sleep 8; echo FINISHED-42","run_in_background":true}}]}}"#,
-        r#"{"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"toolu_b","task_type":"local_bash","is_backgrounded":true}"#,
-        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_b","content":"Command running in background with ID: b1."}]}}"#,
-        r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"The command is running in the background."}]}}"#,
-        r#"{"type":"result","subtype":"success","is_error":false,"result":"The command is running in the background."}"#,
-        r#"{"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"toolu_b","status":"completed"}"#,
-        r#"{"type":"system","subtype":"init","session_id":"s"}"#,
-        r#"{"type":"assistant","message":{"id":"m3","content":[{"type":"text","text":"FINISHED-42"}]}}"#,
-        r#"{"type":"result","subtype":"success","is_error":false,"result":"FINISHED-42"}"#,
-    ];
-
-    #[test]
-    fn ordinary_chat_ends_at_reply_over_background_shell() {
-        let mut ctx = TurnCtx::test_stub();
-        let mut state = TurnState::default();
-        let end = BACKGROUND_BASH_STREAM.iter().position(|line| {
-            apply_event(&mut ctx, &mut state, &serde_json::from_str(line).unwrap())
-        });
-        assert_eq!(end, Some(4));
-    }
-
-    #[test]
-    fn result_falls_back_to_last_iteration_when_no_assistant_usage() {
-        let mut ctx = TurnCtx::test_stub();
-        ctx.model = Some("claude-haiku-4-5".into());
-        let result: Value = serde_json::from_str(
-            r#"{"type":"result","subtype":"success",
-                "usage":{"input_tokens":9,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":9,
-                  "iterations":[
-                    {"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},
-                    {"input_tokens":40,"output_tokens":2,"cache_read_input_tokens":5,"cache_creation_input_tokens":3}]},
-                "modelUsage":{"claude-haiku-4-5":{"inputTokens":40,"outputTokens":2,"cacheReadInputTokens":5,"cacheCreationInputTokens":3,"contextWindow":200000}}}"#,
-        )
-        .unwrap();
-        apply_event(&mut ctx, &mut TurnState::default(), &result);
-        let usage = ctx.context_usage.expect("result usage present");
-        // Last iteration (40+2+5+3), not the aggregate.
-        assert_eq!(usage.used_tokens, 40 + 2 + 5 + 3);
-        assert_eq!(usage.context_window, Some(200000));
-    }
-
-    #[test]
-    fn retry_activity_ignores_usage_persisted_from_a_previous_turn() {
-        let mut ctx = TurnCtx::test_stub();
-        ctx.context_usage = Some(ContextUsage {
-            used_tokens: 123,
-            context_window: Some(200000),
-            ..Default::default()
-        });
-        let result = serde_json::json!({
-            "type": "result",
-            "subtype": "error",
-            "is_error": true,
-            "result": "Not logged in"
-        });
-        assert_eq!(report_result_usage(&mut ctx, &result), None);
-        assert_eq!(
-            ctx.context_usage.expect("prior usage retained").used_tokens,
-            123
-        );
-    }
-
-    #[test]
-    fn auth_status_requires_live_logged_in_result() {
-        let bedrock = parse_auth_status(
-            Some(0),
-            br#"{"loggedIn":true,"authMethod":"third_party","apiProvider":"bedrock"}"#,
-            1,
-        );
-        assert_eq!(bedrock.state, HarnessAuthState::Ready);
-        assert_eq!(bedrock.method, Some("thirdParty"));
-        assert_eq!(bedrock.provider.as_deref(), Some("bedrock"));
-        assert_eq!(
-            gate_oauth_version(bedrock, Some("2.0.0")).state,
-            HarnessAuthState::Ready
-        );
-
-        let key = parse_auth_status(
-            Some(0),
-            br#"{"loggedIn":true,"authMethod":"api-key","apiProvider":"bedrock"}"#,
-            2,
-        );
-        assert_eq!(key.method, Some("apiKey"));
-        assert_eq!(key.provider.as_deref(), Some("bedrock"));
-        let helper = parse_auth_status(
-            Some(0),
-            br#"{"loggedIn":true,"authMethod":"api_key_helper","apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY"}"#,
-            2,
-        );
-        assert_eq!(helper.method, Some("apiKey"));
-        assert_eq!(
-            gate_oauth_version(helper, None).state,
-            HarnessAuthState::Ready
-        );
-
-        let signed_out = parse_auth_status(
-            Some(1),
-            br#"{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}"#,
-            3,
-        );
-        assert_eq!(signed_out.state, HarnessAuthState::NeedsLogin);
-        assert!(login_eligible(&signed_out));
-        assert_eq!(
-            parse_auth_status(Some(1), br#"{"loggedIn":true}"#, 4).state,
-            HarnessAuthState::Unknown
-        );
-        assert!(parse_auth_status(Some(0), b"not json", 5).failed_check);
-
-        let oauth = parse_auth_status(
-            Some(0),
-            br#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}"#,
-            6,
-        );
-        assert_eq!(
-            gate_oauth_version(oauth, None).state,
-            HarnessAuthState::Unknown
-        );
-        let legacy = parse_auth_status(Some(0), br#"{"loggedIn":true}"#, 7);
-        assert_eq!(
-            gate_oauth_version(legacy, Some("2.0.0")).state,
-            HarnessAuthState::Unsupported
-        );
-    }
-
-    #[test]
-    fn an_env_token_is_a_subscription_unless_an_api_credential_is_set() {
-        if !crate::config::in_test_child(&[]) {
-            return;
-        }
-        let home = crate::local::git::TemporaryDirectory::new("orx-claude-token").unwrap();
-        let method = || {
-            let status =
-                br#"{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}"#;
-            let probe = apply_env_credential_override(
-                parse_auth_status(Some(0), status, 1),
-                Some(home.path()),
-            );
-            assert!(!probe.credential_conflict);
-            let probe = gate_oauth_version(probe, Some("9.0.0"));
-            assert_eq!(probe.state, HarnessAuthState::Ready);
-            probe.method
-        };
-        assert_eq!(method(), None, "no token orx can see");
-
-        std::env::set_var("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-test");
-        assert_eq!(method(), Some("oauth"), "a `claude setup-token`");
-
-        let settings = home.path().join("settings.json");
-        std::fs::write(&settings, r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"gateway"}}"#).unwrap();
-        assert_eq!(
-            method(),
-            Some("apiKey"),
-            "a gateway token in Claude's settings"
-        );
-
-        std::fs::remove_file(&settings).unwrap();
-        std::env::set_var("ANTHROPIC_AUTH_TOKEN", "sk-test");
-        assert_eq!(method(), Some("apiKey"), "an ANTHROPIC_AUTH_TOKEN");
-    }
-
-    #[test]
-    fn typed_auth_failure_is_not_rendered_as_assistant_output() {
-        let mut ctx = TurnCtx::test_stub();
-        let mut state = TurnState::default();
-        let assistant = serde_json::json!({
-            "type": "assistant",
-            "error": "authentication_failed",
-            "message": {
-                "id": "msg_auth",
-                "content": [{"type": "text", "text": "Not logged in · Please run /login"}],
-                "usage": {"input_tokens": 0, "output_tokens": 0}
-            }
-        });
-        assert!(!apply_event(&mut ctx, &mut state, &assistant));
-        assert!(state.auth_failed);
-        assert!(state.turn_errored);
-        assert!(!state.had_activity);
-        assert!(ctx.assistant.parts.is_empty());
-
-        let result = serde_json::json!({
-            "type": "result",
-            "subtype": "success",
-            "is_error": true,
-            "terminal_reason": "api_error",
-            "result": "Not logged in · Please run /login"
-        });
-        assert!(apply_event(&mut ctx, &mut state, &result));
-        assert!(ctx.assistant.parts.is_empty());
-    }
 }

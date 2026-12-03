@@ -3,7 +3,7 @@ import { runNoticeCopy } from "../components/RunContactNotice";
 import { statusLabel } from "../components/StatusBadge";
 import { autoDir, fmtNumber, ltr } from "../i18n";
 import { m } from "../paraglide/messages.js";
-import { runActive, runApiProvider, runConnectHost, runDisplay, runNeverStarted, runNotice, runResult, runStoppable, type RunNotice } from "../runDisplay";
+import { runActive, runApiProvider, runDisplay, runNeverStarted, runNotice, runResult, runStoppable, type RunNotice } from "../runDisplay";
 import { fillSentence, fmtMagnitude, fmtSignal, plainSentence, tokensOf } from "./format";
 import type { Bindings, Flag, FlagState, RunMonitor, RunMonitorSummary, ShownRun, SignalSpec, SignalValue, Signals, Versus, VersusBy } from "./types";
 import { tickText } from "./journal";
@@ -80,7 +80,7 @@ export interface RunModel {
   flag: { id: string; state: FlagState; handback?: number | null; record: Flag | null } | null;
   /** What the watcher found, in full, while the flag is unsettled. */
   flagDetail: string | null;
-  /** A Copilot flag waits on the user; the strip opens by itself. */
+  /** A flag waiting on the user opens the strip by itself. */
   needsChoice: boolean;
   /** What only the strip says under the sentence: a rule's detail, or that the agent is revising. */
   note: string | null;
@@ -88,7 +88,6 @@ export interface RunModel {
   notice: RunNotice | null;
   /** The run's view is older than it looks: when it was last seen, and in its state's own words why. */
   stale: { state: "stale" | "rebuilding" | "unavailable" | "failed"; age: string | null; why: string } | null;
-  connectHost: string | null;
   canStop: boolean;
   canDismiss: boolean;
 }
@@ -144,7 +143,7 @@ const flat = (text: string) => text.replace(/\s+/g, " ").replaceAll("*", "∗").
 /** A log line as one line of a sentence, shortened. */
 function quoted(line: string): string {
   const text = flat(line);
-  const chars = [...text];
+  const chars = Array.from(text);
   return ltr(chars.length > SETUP_LINE ? `${chars.slice(0, SETUP_LINE - 1).join("")}…` : text);
 }
 
@@ -188,6 +187,7 @@ export function statedFlag(run: Run, fetched: RunMonitor | null): RunMonitorSumm
 export function runTone(run: Run, monitor: RunMonitor | null = null): Tone {
   const live = runActive(run.status);
   if (run.status === "lost" || (live && run.contact !== null && run.contact.type !== "stopping")) return "lost";
+  if (runNotice(run)?.kind === "monitoring") return "lost";
   if (monitor) {
     if (!live && monitor.revising && run.status === "cancelled") return "revising";
     // A flag no one settled outlasts the run, and colours one that finished.
@@ -295,7 +295,7 @@ export function runModel({ item, monitor: fetched, monitorFailed = false, shown,
   const logLine = setup?.line;
   const setupStage = settingUp && rawName.toLowerCase() !== setupName.toLowerCase() ? rawName : "";
   const setupDetail = setupStage ? m.run_stage_started({ stage: autoDir(setupStage) })
-      : logLine && !/^\s*(?:[{}\[\]]|["']?[\w.-]+["']?\s*[:=])/.test(logLine) ? quoted(logLine) : "";
+      : logLine && !/^\s*(?:[{}[\]]|["']?[\w.-]+["']?\s*[:=])/.test(logLine) ? quoted(logLine) : "";
   const detail = count ? setupStage : setupDetail;
   const stageSlots = { name: detail ? `${stageLabel} · ${autoDir(detail)}` : count ? `${stageLabel} ·` : stageLabel, count };
   const statusText = [stageSlots.name, count].filter(Boolean).join(" ");
@@ -307,9 +307,9 @@ export function runModel({ item, monitor: fetched, monitorFailed = false, shown,
   let speaking: string | null = null;
   let sentence: RunModel["sentence"];
   if (notice) {
-    const { lead } = runNoticeCopy(notice, null, runApiProvider(run), bold);
+    const { lead } = runNoticeCopy(notice, nextRetryMs, runApiProvider(run), bold);
     const seen = progressText && live ? ` ${m.run_progress_last_seen({ progress: autoDir(progressText) })}.` : "";
-    sentence = { text: lead + seen, key: `notice:${notice.kind}`, at: null };
+    sentence = { text: lead + seen, key: `notice:${notice.kind}:${lead}`, at: null };
   } else if (display.waiting) {
     const text = `${statusLabel(display.status)} · ${autoDir(display.waiting)}`;
     sentence = { text, key: `pre:waiting:${display.waiting}`, at: null };
@@ -362,13 +362,12 @@ export function runModel({ item, monitor: fetched, monitorFailed = false, shown,
     : "";
   if (neverStarted) eta = m.run_not_started();
   else if (!live) eta = ended;
-  else if (notice?.kind === "unreachable") eta = nextRetryMs === null ? "" : m.run_notice_retry_at({ time: clockText(nextRetryMs) });
   else if (notice || degraded) eta = "";
   else if (pre) {
     etaElapsed = !monitor;
     eta = monitor ? m.run_eta_none() : m.run_elapsed({ duration: durationText(now - run.createdAt) });
-  } else if (settingUp && (setup?.startsAt != null || (!etaFloor && !estimate?.pending))) {
-    const startsAt = setup?.startsAt;
+  } else if (settingUp && (setup.startsAt != null || (!etaFloor && !estimate?.pending))) {
+    const { startsAt } = setup;
     eta = startsAt == null ? m.run_eta_none() : startsAt > now ? m.run_setup_starts_in({ duration: remainingText(startsAt - now) }) : m.run_setup_starting();
   } else if (open && limitEndsAt !== null) {
     eta = m.run_eta_to_limit({ duration: durationText(limitEndsAt - now) });
@@ -472,7 +471,6 @@ export function runModel({ item, monitor: fetched, monitorFailed = false, shown,
     note,
     notice,
     stale,
-    connectHost: live ? runConnectHost(run) : null,
     canStop: runStoppable(run) && tone !== "revising",
     canDismiss: shown && !live && tone !== "revising" && !(notice && UNDISMISSABLE.has(notice.kind)),
   };
@@ -526,7 +524,7 @@ export function sessionRunMark(runs: readonly ShownRun[], sessionId: string): Se
  */
 export function sessionLeadRun(runs: readonly ShownRun[], sessionId: string, last: Run | null | undefined): ShownRun | null {
   const monitored = runs.filter((item) => item.run.monitor).sort((a, b) => b.run.createdAt - a.run.createdAt);
-  return monitored.find((item) => item.run.monitor!.flag) ?? monitored.find((item) => runActive(item.run.status)) ?? monitored[0]
+  return monitored.find((item) => item.run.monitor!.flag) ?? monitored.find((item) => runActive(item.run.status)) ?? monitored.at(0)
     // A live run is always among the shown ones; one listed live here is a stale read of a run that has since ended.
     ?? (last?.monitor && !runActive(last.status) ? { sessionId, run: last, experimentName: null } : null);
 }

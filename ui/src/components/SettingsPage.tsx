@@ -6,6 +6,7 @@ import {
   useContext,
   useCallback,
   useEffect,
+  useEffectEvent,
   useId,
   useLayoutEffect,
   useRef,
@@ -15,7 +16,7 @@ import {
 import { WorkspaceDomContext } from "../WorkspaceDom";
 import { useWorkspace } from "../workspace";
 import { cn } from "./ui/cn";
-import { type DialogContentProps } from "../dialog";
+import type { DialogContentProps } from "../dialog";
 import { DialogContent, DialogTitle } from "./ui";
 import { SkillsTab } from "./SkillsTab";
 import { confirmDeleteProject } from "./ProjectInfoCard";
@@ -49,6 +50,7 @@ import {
   mutRetryEngineHost,
   mutSaveAcpHarness,
   mutSaveHfToken,
+  mutSaveHfNamespace,
   mutSaveK8sSettings,
   mutSaveModalToken,
   mutSaveRaySettings,
@@ -62,6 +64,7 @@ import {
   mutSetGithubForNewProjects,
   mutSetReleaseChannel,
   mutSetTelemetry,
+  mutSetBugReports,
   mutSignOutOpenResearch,
   mutUpdateUiState,
 } from "../queries/settings";
@@ -103,8 +106,6 @@ import {
   type ComputeDefault,
   type ProjectSettingsEdit,
   type ProjectSettings,
-  type Autonomy,
-  DEFAULT_AUTONOMY,
   type ComputeTargetId,
   type ComputeTargetSummary,
   type EnvVar,
@@ -139,6 +140,8 @@ import {
 import { selectionHarness } from "../modelSelection";
 
 import { releaseNotesUrl, useRestartApp, useUpdateStatus } from "./UpdateBanner";
+import { bugReportsOffered } from "../bugReport";
+import { useRuntime } from "../RemoteRuntime";
 import { useColoredMarkdown, useThemePreference, type ThemePreference } from "../theme";
 import { useChatWidth, type ChatWidth } from "../chatWidth";
 import { m } from "../paraglide/messages.js";
@@ -420,10 +423,10 @@ export function harnessSetupPath(h: Harness, setup: HarnessSetupCommands | undef
   return `/api/harnesses/setup?${new URLSearchParams({ harness: h.id, action, shell: "true" })}`;
 }
 
-function AgentsTab({ remote }: { remote: boolean }) {
+function AgentsTab({ remote, onOpenEnvVar }: { remote: boolean; onOpenEnvVar: (name: string) => void }) {
   return (
     <>
-      <AgentList remote={remote} />
+      <AgentList remote={remote} onOpenEnvVar={onOpenEnvVar} />
       <NestedDelegationRow />
       <RunWatchingRow />
       <AutoReviewerRow />
@@ -437,8 +440,10 @@ function AgentsTab({ remote }: { remote: boolean }) {
  * runs, whether OpenResearch keeps them or the user set them up in OpenCode. Each has a switch, and Remove where it can
  * go. The onboarding also offers the recommended agents not set up yet.
  */
-export function AgentList({ remote, onboarding }: {
+export function AgentList({ remote, onboarding, onOpenEnvVar }: {
   remote: boolean;
+  /** Opens the Environment tab on a variable; none where that tab isn't reachable. */
+  onOpenEnvVar?: (name: string) => void;
   onboarding?: {
     /** The remote machine being set up, which warns before a Claude sign-in there. */
     host?: string;
@@ -455,12 +460,13 @@ export function AgentList({ remote, onboarding }: {
   const { workspaceKey, queryClient, api } = workspace;
 
   const harnessesOptions = getHarnessesQuery();
-  const { data: harnesses = null, error: harnessesError, isFetching: harnessesFetching } = useQuery(harnessesOptions);
+  const { data: harnesses = null, error: harnessesError } = useQuery(harnessesOptions);
   const refresh = useAgentRefresh();
   const providersOptions = getOpenCodeProvidersQuery();
   const providers = useQuery(providersOptions);
   const endpointsOptions = getLocalModelsQuery();
   const endpoints = useQuery(endpointsOptions);
+  const envVars = useQuery({ ...workspace.queries.getEnvVarsQuery(), enabled: Boolean(onOpenEnvVar) });
   const [active, setActive] = useState<string | null>(null);
   /** The row an open Add agent dialog set up, which lists once the dialog finishes. */
   const [adding, setAdding] = useState<string | null>(null);
@@ -631,20 +637,22 @@ export function AgentList({ remote, onboarding }: {
     const commands = setupCommands.data?.[h.id];
     const status = harnessStatus(h);
     const signedOut = !h.catalogPending && (!h.agentReady || Boolean(h.authCheckFailed));
+    const available = modelsAvailable(agentModelLines(h.id, h.models).length);
     const openSignIn = h.authState === "needsLogin" ? signIn(h) : undefined;
     const signInButton = openSignIn && (
       <Button size="small" onClick={openSignIn} aria-haspopup="dialog">{m.harness_setup_login()}</Button>
     );
     if (h.profile) {
-      const profile = h.profile;
+      const { profile } = h;
       const remove = () => confirmRemove(profile.name, () => api.removeAgentProfile(profile.id));
+      const account = [h.accountName ?? h.account, h.plan].filter(Boolean).join(" · ") || status.label;
       return (
         <RecordRow
           key={profile.id}
           {...rowProps(profile.id)}
           {...harnessMark(h)}
           name={profile.name}
-          detail={signedOut ? status.label : [h.accountName ?? h.account, h.plan].filter(Boolean).join(" · ") || status.label}
+          detail={signedOut ? status.label : h.agentReady && h.models.length > 0 ? `${account} · ${available}` : account}
           warn={signedOut}
           off={turnedOff.has(profile.id)}
           action={<>{signInButton}{agentSwitch(profile.id, profile.name)}</>}
@@ -669,14 +677,15 @@ export function AgentList({ remote, onboarding }: {
     const acp = definitions.data?.find((definition) => definition.id === h.id);
     const action = !openSignIn && !h.agentReady && !h.catalogPending && !h.id.startsWith("acp:") && Boolean(canConfigureHarness(h, remote, commands));
     const noModels = h.agentReady && !h.models.length;
+    const account = [h.accountName, h.plan].filter(Boolean).join(" · ") ||
+      (h.accountLoading
+        ? m.onboarding_loading_account()
+        : claudeProviderLabel(h) ||
+          (h.authMethod === "apiKey" ? m.onboarding_api_key() : h.authMethod === "local" ? m.projects_local() : status.label));
     const detail = h.authCheckFailed || !h.agentReady
         ? status.label
         : noModels ? m.settings_no_models()
-        : [h.accountName, h.plan].filter(Boolean).join(" · ") ||
-          (h.accountLoading
-            ? m.onboarding_loading_account()
-            : claudeProviderLabel(h) ||
-              (h.authMethod === "apiKey" ? m.onboarding_api_key() : h.authMethod === "local" ? m.projects_local() : status.label));
+        : `${account} · ${available}`;
     const ownName = presets.data?.find((preset) => preset.setupUrl === h.setupUrl)?.name ?? h.name;
     const name = h.label?.name ?? ownName;
     // OpenCode's own row stands for a fault its providers hit; their rows carry the switches.
@@ -774,11 +783,11 @@ export function AgentList({ remote, onboarding }: {
     const kind = provider.kind === "oauth" ? m.add_agent_signed_in() : key ? keyKind(key) : m.add_agent_api_key();
     const installs = !opencode?.installed && !remote && opencode && setupCommands.data?.opencode;
     const models = opencode?.models.filter((model) => model.id.startsWith(`${provider.id}/`)) ?? [];
-    const missing = Boolean(opencode?.installed && !opencode.catalogPending && !harnessesFetching && models.length === 0);
+    const missing = Boolean(opencode?.installed && !opencode.catalogPending && models.length === 0);
     const lineCount = agentModelLines("opencode", models).length;
     const remove = () => confirmRemove(provider.name, () => api.removeOpenCodeProvider(provider.id));
     const detail = !opencode?.installed ? m.settings_needs_opencode()
-      : opencode.catalogPending || harnessesFetching ? m.common_checking()
+      : opencode.catalogPending ? m.common_checking()
         : lineCount > 0 ? modelsAvailable(lineCount)
           : m.settings_no_models();
     return (
@@ -824,7 +833,7 @@ export function AgentList({ remote, onboarding }: {
       connection={connection}
       harnessReady={opencode?.agentReady ?? false}
       availableModels={opencode?.models.map((model) => model.id) ?? []}
-      checking={harnessesFetching || (opencode?.catalogPending ?? false)}
+      checking={opencode?.catalogPending ?? false}
       unknown={Boolean(harnessesError)}
       disabled={remote}
       off={turnedOff.has(`opencode:${connection.id}`)}
@@ -841,14 +850,15 @@ export function AgentList({ remote, onboarding }: {
     const lineCount = agentModelLines("opencode", models).length;
     const has = (source: FoundProvider["sources"][number]) => provider.sources.includes(source);
     const envVar = provider.env?.[0];
+    const savedHere = has("env") && envVar && onOpenEnvVar && envVars.data?.vars.some((v) => v.key === envVar && !v.inProcessEnv);
     const where = has("config") ? m.settings_found_config()
       : has("auth") ? m.settings_found_signed_in()
         : has("env") && envVar ? m.settings_found_env({ name: ltr(envVar) })
           : m.settings_found_opencode();
-    const count = opencode?.catalogPending || harnessesFetching ? m.common_checking()
+    const count = opencode?.catalogPending ? m.common_checking()
       : lineCount > 0 ? modelsAvailable(lineCount) : m.settings_no_models();
     const file = provider.configPath && <code className="wrap-anywhere">{provider.configPath}</code>;
-    const remove = provider.removable && !remote
+    const remove = provider.removable && !remote && !opencode?.catalogPending
       ? () => confirmRemove(look.name, () => api.removeFoundProvider(provider.id), m.settings_remove_found_description())
       : undefined;
     return (
@@ -868,12 +878,24 @@ export function AgentList({ remote, onboarding }: {
       >
         <div className={cn(KV_CLASS_NAME, "[&_.v]:text-sm")}>
           {provider.baseUrl && <><span className="k">{m.local_models_address()}</span><span className="v wrap-anywhere">{provider.baseUrl}</span></>}
-          {provider.env?.length ? <><span className="k">{m.onboarding_api_key()}</span><span className="v">{provider.env.join(", ")}</span></> : null}
+          {provider.env?.length ? (
+            <>
+              <span className="k">{m.onboarding_api_key()}</span>
+              <span className="v">
+                {savedHere ? (
+                  <>
+                    <button type="button" className="text-accent-blue-strong underline-offset-2 hover:underline" onClick={() => onOpenEnvVar(envVar)}>{envVar}</button>
+                    {provider.env.slice(1).map((name) => `, ${name}`)}
+                  </>
+                ) : provider.env.join(", ")}
+              </span>
+            </>
+          ) : null}
           {file && <><span className="k">{m.settings_found_config_file()}</span><span className="v">{file}</span></>}
           {models.length > 0 && <><span className="k">{m.settings_page_agent_models()}</span><span className="v"><ModelCount harness="opencode" models={models} /></span></>}
         </div>
         {!provider.removable && (has("env") && envVar
-          ? <p className={cn(SETTINGS_NOTE_CLASS_NAME, "text-sm")}>{m.settings_found_env_note({ name: ltr(envVar) })}</p>
+          ? <p className={cn(SETTINGS_NOTE_CLASS_NAME, "text-sm")}>{(savedHere ? m.settings_found_env_saved_note : m.settings_found_env_note)({ name: ltr(envVar) })}</p>
           : provider.configPath && <p className={cn(SETTINGS_NOTE_CLASS_NAME, "text-sm")}>{m.settings_found_config_note({ path: ltr(provider.configPath) })}</p>)}
         {remove && (
           <div className="mt-3 flex items-center gap-2">
@@ -1032,7 +1054,7 @@ function RecordRow({ expandable, expanded, controls, onToggle, icon, brand, logo
           <AgentIconTile icon={icon} brand={brand} outline={false} />
           <span className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="font-medium">{name}</span>
-            <span dir="auto" className={cn("wrap-anywhere text-sm", warn ? "text-accent-amber" : "text-subtext")}>{shownDetail}</span>
+            <span dir="auto" className="wrap-anywhere text-sm text-subtext">{shownDetail}</span>
           </span>
           {(action || onRemove) && (
             <div className="flex shrink-0 items-center gap-2">
@@ -1179,7 +1201,7 @@ function FreeModelsRow({ expandable = true, models, locked, install, onChange }:
   const slot = "\u0000";
   const sentence = m.settings_free_models_list({ first: slot, second: slot }).split(slot);
   const description = named.length === 2 ? sentence.flatMap((text, index) => {
-    const line = named[index];
+    const line = named.at(index);
     const model = line && (
       <span key={line.key} className="inline-flex items-center gap-1 align-bottom text-text">
         <ModelMark model={line.offers[0].model} harness="opencode" size={12} />{tidyModelName(line.label)}
@@ -1236,24 +1258,42 @@ function NestedDelegationRow() {
   );
 }
 
-/** Whether a cheap model watches runs; an older server has no watcher, and no row. */
-function RunWatchingRow() {
+/** Whether a cheap model watches runs and keeps chats' status, and whether new chats keep one; an older server has neither row. */
+export function RunWatchingRow() {
   const workspace = useWorkspace();
   const { data: uiState } = useQuery(workspace.queries.getUiStateQuery());
   if (uiState?.runWatching === undefined) return null;
+  const forNewChats = uiState.statusForNewChats;
   return (
-    <div className={cn(PROJECT_DEFAULT_ROW_CLASS_NAME, "mt-4")}>
-      <div>
-        <div className="project-default-title text-base font-medium">{m.settings_run_watching()}</div>
-        <p>{m.settings_run_watching_sends()}</p>
+    <>
+      <div className={cn(PROJECT_DEFAULT_ROW_CLASS_NAME, "mt-4")}>
+        <div>
+          <div className="project-default-title text-base font-medium">{m.settings_watch_runs()}</div>
+          <p>{m.settings_watch_runs_sends()}</p>
+        </div>
+        <Switch
+          type="button"
+          checked={uiState.runWatching}
+          aria-label={m.settings_watch_runs()}
+          onClick={() => mutUpdateUiState.run(workspace, { runWatching: !uiState.runWatching })}
+        />
       </div>
-      <Switch
-        type="button"
-        checked={uiState.runWatching}
-        aria-label={m.settings_run_watching()}
-        onClick={() => mutUpdateUiState.run(workspace, { runWatching: !uiState.runWatching })}
-      />
-    </div>
+      {forNewChats !== undefined && (
+        <div className={cn(PROJECT_DEFAULT_ROW_CLASS_NAME, "mt-4")}>
+          <div>
+            <div className="project-default-title text-base font-medium">{m.settings_status_new_chats()}</div>
+            <p>{uiState.runWatching ? m.settings_status_new_chats_description() : m.settings_status_new_chats_needs_watching({ setting: m.settings_watch_runs() })}</p>
+          </div>
+          <Switch
+            type="button"
+            checked={uiState.runWatching && forNewChats}
+            disabled={!uiState.runWatching}
+            aria-label={m.settings_status_new_chats()}
+            onClick={() => mutUpdateUiState.run(workspace, { statusForNewChats: !forNewChats })}
+          />
+        </div>
+      )}
+    </>
   );
 }
 
@@ -1336,7 +1376,7 @@ function K8sSection({
       context === (previous.context ?? "") && namespace.trim() === previous.namespace
     ))) {
       setContext(settings.context ?? "");
-      setNamespace(settings.namespace ?? "");
+      setNamespace(settings.namespace);
     }
   }, [settings, context, namespace]);
 
@@ -1403,7 +1443,7 @@ function K8sSection({
           {unchanged && !checking && !saving && settings.preflight.error && (
             <p className={`${COMPUTE_DIAGNOSTIC_CLASS_NAME} break-words`}>{settings.preflight.error}</p>
           )}
-          <form className="mt-5 flex flex-col gap-4" onSubmit={submit}>
+          <form className="mt-5 flex flex-col gap-4" onSubmit={(e) => void submit(e)}>
             <label className="flex flex-col gap-2 text-sm font-medium text-subtext">
               {m.settings_page_context()}
               <OptionPicker
@@ -1515,7 +1555,7 @@ function ModalSection() {
         </dl>
       )}
       {s?.processEnv && <p className="mt-2 mb-0 text-sm text-subtext">{m.settings_modal_env_override()}</p>}
-      <form className="mt-5 flex flex-col gap-4" onSubmit={submit}>
+      <form className="mt-5 flex flex-col gap-4" onSubmit={(e) => void submit(e)}>
         <label className="flex flex-col gap-2 text-sm font-medium text-subtext">
           {s?.tokenConfigured ? m.settings_modal_replace_id() : m.settings_modal_token_id()}
           <Input type="password" value={tokenId} onChange={(event) => setTokenId(event.target.value)}
@@ -1647,7 +1687,7 @@ function VercelSection() {
       </dl>
       {locked && <p className={SETTINGS_NOTE_CLASS_NAME}>{m.settings_vercel_env_override()}</p>}
       {!locked && s.oidc && <p className={SETTINGS_NOTE_CLASS_NAME}>{m.settings_vercel_replaces_oidc()}</p>}
-      <form className="mt-5 flex flex-col gap-4" onSubmit={submit}>
+      <form className="mt-5 flex flex-col gap-4" onSubmit={(e) => void submit(e)}>
         <label className="flex flex-col gap-2 text-sm font-medium text-subtext">
           {s.maskedToken ? m.settings_replace_token() : m.settings_vercel_access_token()}
           <Input
@@ -1800,8 +1840,8 @@ function SshSection() {
   const hostsOptions = getSshSettingsQuery();
   const hostsQuery = useQuery(hostsOptions);
   const hosts = hostsQuery.data?.hosts ?? (hostsQuery.isError ? [] : null);
-  const [tests, setTests] = useState<Record<string, SshExecutionPreflight>>({});
-  const [drafts, setDrafts] = useState<Record<string, string | null>>({});
+  const [tests, setTests] = useState<Partial<Record<string, SshExecutionPreflight>>>({});
+  const [drafts, setDrafts] = useState<Partial<Record<string, string | null>>>({});
   const activeAttempt = useRef(0);
   const [probing, setProbing] = useState(false);
   const [expandedHosts, setExpandedHosts] = useState<Record<string, boolean>>({});
@@ -1839,7 +1879,7 @@ function SshSection() {
     };
     take();
     return onHostConnectRequest(take);
-  }, []);
+  }, [takeHostConnect, onHostConnectRequest, elementId]);
 
   /** Retry and Test on key hosts: one request, its error shown under the host's row. */
   async function hostAction(host: string, action: () => Promise<void>) {
@@ -1892,7 +1932,8 @@ function SshSection() {
         <div className="border-y border-border-variant divide-y divide-border-variant">
           {hosts.map((h) => {
             // Session-local result wins; the persisted one covers restarts.
-            const reference = drafts[h.host] === undefined ? h.container ?? null : drafts[h.host];
+            const draft = drafts[h.host];
+            const reference = draft === undefined ? h.container ?? null : draft;
             const executionTest = tests[h.host];
             const containerTest = reference !== null && executionTest?.container?.reference === reference.trim()
               ? executionTest : undefined;
@@ -2095,7 +2136,7 @@ function SlurmSection() {
   const [requestOneTask, setRequestOneTask] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string[]>>({});
+  const [fieldErrors, setFieldErrors] = useState<Partial<Record<string, string[]>>>({});
   const [test, setTest] = useState<SlurmPreflight | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [connectionFailed, setConnectionFailed] = useState(false);
@@ -2149,10 +2190,11 @@ function SlurmSection() {
   const launchOptions = settings?.sbatchArgs !== undefined;
 
   const previousSettings = useRef<SlurmSettings | null>(null);
+  const editsMatch = useEffectEvent(matchesSaved);
   useEffect(() => {
     const previous = previousSettings.current;
     previousSettings.current = settings;
-    if (settings && (!previous || matchesSaved(previous))) showSaved(settings);
+    if (settings && (!previous || editsMatch(previous))) showSaved(settings);
   }, [settings]);
 
   const unchanged = settings !== null && matchesSaved(settings);
@@ -2197,7 +2239,7 @@ function SlurmSection() {
       ) : (
         <>
           {!connecting && test?.error && <p className={COMPUTE_DIAGNOSTIC_CLASS_NAME}>{test.error}</p>}
-          <form className={FORM_CLASS_NAME} onSubmit={submit}>
+          <form className={FORM_CLASS_NAME} onSubmit={(e) => void submit(e)}>
             <div className="max-w-xl">
               <label>
                 {m.settings_page_login_node()}
@@ -2479,7 +2521,7 @@ function RaySection() {
       ) : (
         <>
           {preflight?.error && <p className={COMPUTE_DIAGNOSTIC_CLASS_NAME}>{preflight.error}</p>}
-          <form className={FORM_CLASS_NAME} onSubmit={submit}>
+          <form className={FORM_CLASS_NAME} onSubmit={(e) => void submit(e)}>
             <label>
               {m.settings_page_jobs_dashboard_url()}
               <Input
@@ -3212,7 +3254,7 @@ function ComputeTab({
     const open = () => { if (pendingHostConnect()) setSelectedTarget("ssh"); };
     open();
     return onHostConnectRequest(open);
-  }, []);
+  }, [pendingHostConnect, onHostConnectRequest]);
   const needsConnect = [...worstPerAlias(useEngineHosts() ?? []).values()].filter((host) => host.status === "needs_auth");
 
   // Preserve server order except for the selected default, which leads its section.
@@ -3252,7 +3294,7 @@ function ComputeTab({
           },
           onConfirm: () => {},
           onCancel: () => {
-            if (editState.saving) return Promise.reject();
+            if (editState.saving) return Promise.reject(new Error("Quick setup is still saving"));
             if (!editState.dirty) return;
             return new Promise<void>((resolve, reject) => showConfirmDialog({
               title: TARGET_LABELS[target.id](),
@@ -3381,7 +3423,7 @@ function TinkerSection({ target }: { target: ComputeTargetSummary }) {
         </p>
       )}
       {settings?.processEnv && <p className="mt-2 mb-0 text-sm text-subtext">{m.settings_tinker_env_override()}</p>}
-      <form className="mt-5 flex flex-col gap-4" onSubmit={submit}>
+      <form className="mt-5 flex flex-col gap-4" onSubmit={(e) => void submit(e)}>
         <label className="flex flex-col gap-2 text-sm font-medium text-subtext">
           {target.configured || (settings !== null && settings.validationStatus !== "missing") ? m.settings_replace_key() : m.onboarding_api_key()}
           <Input
@@ -3435,7 +3477,7 @@ function HfStatusBadge({ settings }: { settings: HfSettings }) {
   return null;
 }
 
-function HfSection({ remote }: { remote: boolean }) {
+export function HfSection({ remote }: { remote: boolean }) {
   const workspace = useWorkspace();
   const { getHfSettingsQuery } = workspace.queries;
   const { queryClient } = workspace;
@@ -3447,10 +3489,26 @@ function HfSection({ remote }: { remote: boolean }) {
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [namespaceSaving, setNamespaceSaving] = useState(false);
+  const namespaceLabelId = useId();
   const login = useCommandRun();
+  const busy = saving || refreshing || namespaceSaving;
+
+  async function chooseNamespace(id: string) {
+    if (!settings?.username || busy) return;
+    setNamespaceSaving(true);
+    setError(null);
+    try {
+      await mutSaveHfNamespace.runAsHeadlessPromise(workspace, id === settings.username ? null : id, {});
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setNamespaceSaving(false);
+    }
+  }
 
   async function refresh() {
-    if (saving || refreshing || (!settings && !loadError)) return;
+    if (busy || (!settings && !loadError)) return;
     setRefreshing(true);
     setError(null);
     try {
@@ -3464,7 +3522,7 @@ function HfSection({ remote }: { remote: boolean }) {
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!token.trim() || saving || refreshing || (!settings && !loadError)) return;
+    if (!token.trim() || busy || (!settings && !loadError)) return;
     setSaving(true);
     setError(null);
     try {
@@ -3494,6 +3552,32 @@ function HfSection({ remote }: { remote: boolean }) {
                 {settings.username}
               </dd>
             </div>}
+            {settings.username && settings.orgs && settings.orgs.length > 0 && !(settings.namespaceError && settings.namespaceSource === "env") && (
+              <div className="flex items-center justify-between gap-4">
+                <dt id={namespaceLabelId} className="font-medium text-subtext">{m.settings_hf_namespace()}</dt>
+                <dd className="m-0 min-w-0">
+                  <OptionPicker
+                    choices={[
+                      { id: settings.username, label: m.settings_hf_namespace_personal({ name: ltr(settings.username) }) },
+                      ...settings.orgs.map((org) => ({
+                        id: org.name,
+                        label: org.plan
+                          ? m.settings_hf_namespace_org_plan({ name: ltr(org.name), plan: ltr(org.plan) })
+                          : org.name,
+                      })),
+                    ]}
+                    value={settings.namespaceError ? null : (settings.namespace ?? settings.username)}
+                    placeholder={m.settings_hf_namespace_choose()}
+                    ariaLabelledBy={namespaceLabelId}
+                    variant="field"
+                    floating
+                    dropDown
+                    disabled={settings.namespaceSource === "env" || busy}
+                    onSelect={(id) => void chooseNamespace(id)}
+                  />
+                </dd>
+              </div>
+            )}
             {(settings.validationStatus === "missing" || settings.validationStatus === "invalid" ||
               (settings.validationStatus === "valid" && (settings.jobsWrite !== null || settings.sourceStaging === false))) && (
                 <div className="flex items-center justify-between gap-4">
@@ -3505,6 +3589,20 @@ function HfSection({ remote }: { remote: boolean }) {
           {settings.validationStatus === "unreachable" && settings.validationError && (
             <p className={COMPUTE_DIAGNOSTIC_CLASS_NAME}>{settings.validationError}</p>
           )}
+          {settings.namespaceError && <p className={COMPUTE_DIAGNOSTIC_CLASS_NAME}>{settings.namespaceError}</p>}
+          {settings.namespaceError && settings.namespaceSource === "syncedEnv" && settings.username && (
+            <Button
+              type="button"
+              className="mt-2 self-start"
+              disabled={busy}
+              onClick={() => void chooseNamespace(settings.username!)}
+            >
+              {m.settings_hf_namespace_use_personal({ name: ltr(settings.username) })}
+            </Button>
+          )}
+          {settings.namespaceSource === "env" && (
+            <p className={SETTINGS_NOTE_CLASS_NAME}>{m.settings_hf_namespace_env_override()}</p>
+          )}
           {settings.sourceStaging === null && settings.sourceStagingError && (
             <p className={COMPUTE_DIAGNOSTIC_CLASS_NAME}>{settings.sourceStagingError}</p>
           )}
@@ -3513,7 +3611,7 @@ function HfSection({ remote }: { remote: boolean }) {
               {m.settings_page_hf_token_is_set_in_the_environment_and()}
             </p>
           )}
-          {settings.validationStatus === "valid" && settings.jobsWrite === null && (
+          {settings.validationStatus === "valid" && settings.jobsWrite === null && !settings.namespaceError && (
             <RunnableNote
               note={m.settings_hf_token_help({ login: "`hf auth login`", url: ltr("huggingface.co/settings/tokens") })}
               className={SETTINGS_NOTE_CLASS_NAME}
@@ -3524,7 +3622,7 @@ function HfSection({ remote }: { remote: boolean }) {
           <CommandRunTerminal run={login.run} onComplete={() => void settingsQuery.refetch()} onClose={login.clear} />
         </>
       )}
-      <form className="mt-5 flex flex-col gap-4" onSubmit={submit}>
+      <form className="mt-5 flex flex-col gap-4" onSubmit={(e) => void submit(e)}>
         <label className="flex flex-col gap-2 text-sm font-medium text-subtext">
           {settings?.configured ? m.settings_replace_token() : m.settings_new_token()}
           <Input
@@ -3537,10 +3635,10 @@ function HfSection({ remote }: { remote: boolean }) {
         </label>
         {error && <div className="error">{error}</div>}
         <div className="flex justify-end gap-2">
-          <Button type="button" disabled={saving || refreshing || (!settings && !loadError)} onClick={() => void refresh()}>
+          <Button type="button" disabled={busy || (!settings && !loadError)} onClick={() => void refresh()}>
             <RefreshCw size={14} /> {refreshing ? m.common_checking() : m.settings_check_again()}
           </Button>
-          <Button variant="primary" type="submit" disabled={!token.trim() || saving || refreshing || (!settings && !loadError)}>
+          <Button variant="primary" type="submit" disabled={!token.trim() || busy || (!settings && !loadError)}>
             {saving ? m.settings_validating() : m.common_save()}
           </Button>
         </div>
@@ -3629,6 +3727,7 @@ function EnvRow({
   setInProject?: boolean;
 }) {
   const workspace = useWorkspace();
+  const { id: elementId } = useContext(WorkspaceDomContext);
 
   const plain = entry?.value != null;
   const stored = entry?.value ?? "";
@@ -3665,7 +3764,7 @@ function EnvRow({
 
   return (
     <>
-      <tr>
+      <tr id={projectId ? undefined : elementId(`env-${name}`)} tabIndex={-1} className="outline-none focus:bg-highlight">
         <td>
           <div className="font-mono text-sm">{name}</div>
           {entry && <EnvDescription name={name} description={entry.description ?? ""} projectId={projectId} />}
@@ -3697,8 +3796,8 @@ function EnvRow({
               disabled={saving}
             />
           )}
-          {plain && entry?.inProcessEnv && <Badge>{m.settings_page_overridden_by_env()}</Badge>}
-          {plain && !entry?.inProcessEnv && setInProject && <Badge>{m.settings_env_set_in_project()}</Badge>}
+          {plain && entry.inProcessEnv && <Badge>{m.settings_page_overridden_by_env()}</Badge>}
+          {plain && !entry.inProcessEnv && setInProject && <Badge>{m.settings_env_set_in_project()}</Badge>}
         </td>
         <td>
           {entry && !(plain && dirty && value.trim()) ? (
@@ -3814,10 +3913,23 @@ function AddVarRow({ projectId, onDone }: { projectId?: string; onDone: () => vo
 
 const ENV_TABLE_CLASS_NAME = "env-table w-full table-fixed border-collapse text-base [&_td:first-child]:w-[32%] [&_td:first-child]:wrap-anywhere [&_.badge]:ms-2 [&_td]:h-12 [&_td]:pt-0 [&_td]:pe-2.5 [&_td]:pb-0 [&_td]:ps-0 [&_td]:align-middle [&_td]:border-b [&_td]:border-b-border-variant [&_tr:last-child_td]:border-b-0 [&_td:last-child]:w-29 [&_td:last-child]:whitespace-nowrap [&_td:last-child]:text-end [&_td[colspan]]:whitespace-normal [&_td[colspan]]:text-start [&_.icon-btn]:ms-2 [&_.icon-btn]:align-middle";
 
+/** The variable an agent row opened Environment for, until its row takes focus. Each tab mounts its own view. */
+let pendingEnvFocus: string | null = null;
+
 function EnvVarsSection({ project }: { project: Project | null }) {
+  const { id: elementId } = useContext(WorkspaceDomContext);
   const varsQuery = useQuery(useWorkspace().queries.getEnvVarsQuery(project?.id));
   const settings = varsQuery.data ?? null;
   const vars = settings?.vars ?? null;
+  const loaded = vars !== null;
+
+  useEffect(() => {
+    if (!pendingEnvFocus || !loaded) return;
+    const row = document.getElementById(elementId(`env-${pendingEnvFocus}`));
+    pendingEnvFocus = null;
+    row?.focus({ preventScroll: true });
+    row?.scrollIntoView({ block: "center" });
+  }, [loaded, elementId]);
   const projectVars = settings?.projectVars ?? [];
   const loadError = settings ? null : varsQuery.error?.message ?? null;
   const [adding, setAdding] = useState(false);
@@ -3972,6 +4084,7 @@ const LOCALE_CHOICES: { id: Locale; label: string }[] = [
   { id: "ru", label: "Русский" },
   { id: "tr", label: "Türkçe" },
   { id: "vi", label: "Tiếng Việt" },
+  { id: "te", label: "తెలుగు" },
 ];
 
 function AppearanceTab() {
@@ -4109,6 +4222,7 @@ function UpdatesTab() {
   const { showConfirmDialog } = workspace.dialogs;
 
   const { status, error: loadError } = useUpdateStatus();
+  const runtime = useRuntime();
   // Per-action only so the right button reads "Working…"; installing locks the
   // switches too, since its answer replaces the whole status.
   const [busy, setBusy] = useState<"apply" | "cli" | null>(null);
@@ -4194,7 +4308,7 @@ function UpdatesTab() {
               <p>
                 {restart.error
                   ? m.update_banner_restart_failed({ error: restart.error })
-                  : m.settings_restart_version({ installed: ltr(status.installedVersion ?? "—"), current: ltr(status.current ?? status.installedVersion ?? "—") })}
+                  : m.settings_restart_version({ installed: ltr(status.installedVersion ?? "—"), current: ltr(status.current) })}
               </p>
             </div>
             {status.canRestart && (
@@ -4308,10 +4422,37 @@ function UpdatesTab() {
         {status.channel === "app-bundle" && (
           <InstallCliRow busy={busy} disabled={locked} run={run} />
         )}
+        {bugReportsOffered(runtime, status) && <BugReportsRow />}
         {error && <div className="error">{error}</div>}
       </div>
     </>
   )}</>;
+}
+
+function BugReportsRow() {
+  const workspace = useWorkspace();
+  const settings = useQuery(workspace.queries.getBugReportsQuery());
+  const save = useMutate(mutSetBugReports);
+  const failure: unknown = save.error ?? settings.error;
+  const failureText = failure instanceof Error ? failure.message : String(failure);
+  const label = m.settings_bug_reports_linear();
+
+  return (
+    <div className={PROJECT_DEFAULT_ROW_CLASS_NAME}>
+      <div>
+        <div className="project-default-title text-base font-medium">{label}</div>
+        <p>{m.settings_bug_reports_linear_description()}</p>
+        {failure ? <div className="error">{failureText}</div> : null}
+      </div>
+      <Switch
+        type="button"
+        checked={settings.data?.linear ?? false}
+        aria-label={label}
+        disabled={!settings.data}
+        onClick={() => settings.data && save.run(workspace, !settings.data.linear)}
+      />
+    </div>
+  );
 }
 
 function TelemetryTab() {
@@ -4320,8 +4461,9 @@ function TelemetryTab() {
   const settingsQuery = useQuery(workspace.queries.getTelemetryQuery());
   const settings = settingsQuery.data ?? null;
   const save = useMutate(mutSetTelemetry);
-  const failure = save.error ?? settingsQuery.error;
-  const error = failure ? (failure instanceof Error ? failure.message : String(failure)) : null;
+  const failure: unknown = save.error ?? settingsQuery.error;
+  const failureText = failure instanceof Error ? failure.message : String(failure);
+  const error = failure ? failureText : null;
 
   return (
     <>
@@ -4385,10 +4527,11 @@ function InstallCliRow({
           setResult(r);
           setNeedsForce(false);
         })
-        .catch((e) => {
+        .catch((e: unknown) => {
           // Only the PATH-collision refusal is retryable with force; an
           // unrelated failure must not relabel the button "Replace anyway".
-          setNeedsForce(!force && String(e?.message ?? e).includes("--force"));
+          const message: unknown = typeof e === "object" && e !== null && "message" in e ? e.message : undefined;
+          setNeedsForce(!force && String(message ?? e).includes("--force"));
           throw e;
         }),
     );
@@ -4440,8 +4583,9 @@ function GithubSettings({ remote }: { remote: boolean }) {
   useQuery({ ...githubAccountQuery(), enabled: Boolean(settings?.githubAuthenticated) });
   useQuery({ ...githubOrganizationsQuery(), enabled: Boolean(settings?.githubAuthenticated) });
   const save = useMutate(mutSetGithubForNewProjects);
-  const failure = save.error ?? settingsQuery.error;
-  const error = failure ? (failure instanceof Error ? failure.message : String(failure)) : null;
+  const failure: unknown = save.error ?? settingsQuery.error;
+  const failureText = failure instanceof Error ? failure.message : String(failure);
+  const error = failure ? failureText : null;
 
   const load = async () => {
     await settingsQuery.refetch({ cancelRefetch: false });
@@ -4792,7 +4936,7 @@ const DATA_DIR_SOURCE_LABEL: Record<DataDirSettings["source"], () => string> = {
   default: m.storage_source_default,
 };
 
-const MOVE_PHASE_LABELS: Record<string, () => string> = {
+const MOVE_PHASE_LABELS: Partial<Record<string, () => string>> = {
   preparing: m.storage_preparing,
   copying: m.storage_copying,
   verifying: m.storage_verifying,
@@ -4847,11 +4991,11 @@ function StorageTab() {
         setValidation(null);
         // The acknowledged snapshot seeds the new path.
         setPath("");
-      } else if (ev.type === "error") {
+      } else {
         setMove({ kind: "error", message: ev.error });
       }
     });
-  }, []);
+  }, [onDataDirMove]);
 
   const envForced = settings?.source === "env";
   const trimmed = path.trim();
@@ -4871,7 +5015,7 @@ function StorageTab() {
     }
   }
 
-  async function startMove(e: React.FormEvent) {
+  function startMove(e: React.FormEvent) {
     e.preventDefault();
     if (move.kind === "moving" || !trimmed || unchanged) return;
     setError(null);
@@ -4944,7 +5088,7 @@ function StorageTab() {
                   {validation.sameFilesystem ? m.storage_same_disk() : ""}.
                 </p>
               )}
-              {validation && validation.ok === false && validation.error && (
+              {validation && ! validation.ok && validation.error && (
                 <div className="error">{validation.error}</div>
               )}
               {error && <div className="error">{error}</div>}
@@ -4980,7 +5124,7 @@ function StorageTab() {
                 <Button
                   type="button"
 
-                  onClick={check}
+                  onClick={() => void check()}
                   disabled={checking || !trimmed || unchanged || move.kind === "moving"}
                 >
                   {checking ? m.common_checking() : m.settings_check()}
@@ -5171,7 +5315,7 @@ const SETTINGS_TABS: SettingsTabItem[] = [
   { id: "environment", label: m.settings_page_environment, activeTabs: ["environment"] },
 ];
 
-export function SettingsHeader({ active, onSelect, leading }: { active: Tab; onSelect: (tab: Tab) => void; leading: ReactNode }) {
+export function SettingsHeader({ active, onSelect, onPreload, leading }: { active: Tab; onSelect: (tab: Tab) => void; onPreload?: (tab: Tab) => void; leading: ReactNode }) {
   return (
     <header className="mx-auto flex w-full max-w-readable shrink-0 flex-col gap-2 px-8 pt-2">
       <div className="flex items-center gap-2">
@@ -5195,6 +5339,8 @@ export function SettingsHeader({ active, onSelect, leading }: { active: Tab; onS
               tabIndex={selected ? 0 : -1}
               data-keyboard-horizontal-item
               className={cn("relative inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-md px-3 text-sm hover:text-text focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2", selected ? "font-medium text-text after:absolute after:inset-x-3 after:-bottom-1.25 after:h-0.5 after:bg-text" : "text-subtext")}
+              onMouseEnter={() => onPreload?.(item.id)}
+              onFocus={() => onPreload?.(item.id)}
               onClick={() => onSelect(item.id)}
             >
               {item.label()}
@@ -5230,12 +5376,6 @@ function DefaultedInput({ label, value, placeholder, onCommit }: { label: string
   );
 }
 
-const AUTONOMIES: Autonomy[] = ["agentic", "copilot"];
-
-function autonomyLabel(autonomy: Autonomy) {
-  return autonomy === "copilot" ? m.model_picker_autonomy_copilot() : m.model_picker_autonomy_agentic();
-}
-
 const SLURM_FIELDS = [
   { key: "account", label: m.settings_page_account },
   { key: "partition", label: m.settings_page_partition },
@@ -5249,7 +5389,7 @@ const SLURM_FIELDS = [
 function ProjectClusterDefaults({ compute, settings, save }: { compute: ComputeSettings; settings: ProjectSettings; save: (edit: ProjectSettingsEdit) => void }) {
   const { getSlurmSettingsQuery, getK8sSettingsQuery } = useWorkspace().queries;
   const own = settings.slurm ?? {};
-  const backend = (compute.projectDefault ?? machineDefault(compute)).backend;
+  const { backend } = (compute.projectDefault ?? machineDefault(compute));
   const showSlurm = backend === "slurm" || Object.keys(own).length > 0;
   const showK8s = backend === "k8s" || settings.k8sNamespace !== undefined;
   const slurm = useQuery({ ...getSlurmSettingsQuery(), enabled: showSlurm });
@@ -5271,7 +5411,7 @@ function ProjectClusterDefaults({ compute, settings, save }: { compute: ComputeS
                 key={key}
                 label={label()}
                 value={own[key] ?? ""}
-                placeholder={slurm.data?.[key] ?? m.settings_page_cluster_default()}
+                placeholder={slurm.data[key] ?? m.settings_page_cluster_default()}
                 onCommit={(value) => save({ slurm: { ...own, [key]: value || undefined } })}
               />
             ))}
@@ -5317,7 +5457,6 @@ function ProjectDefaults({ project, onOpenAgents }: { project: Project; onOpenAg
   }
 
   const agent = settings.data.agent ?? null;
-  const lastAutonomy = uiState?.preferredAutonomy ?? DEFAULT_AUTONOMY;
   const shownAgent = agent ?? uiState?.preferredAgent ?? null;
   const agentHarness = selectionHarness(harnesses, shownAgent);
   const reasoning = reasoningFor(agentHarness, shownAgent?.model);
@@ -5342,25 +5481,6 @@ function ProjectDefaults({ project, onOpenAgents }: { project: Project; onOpenAg
           defaultReasoningId={reasoning.defaultId}
           onSelectReasoning={(id) => { if (shownAgent) void save({ agent: { ...shownAgent, reasoningLevel: id } }); }}
         />
-      </ProjectSettingRow>
-      <ProjectSettingRow
-        title={m.project_settings_autonomy_title()}
-        own={settings.data.autonomy !== undefined}
-        defaultValue={autonomyLabel(lastAutonomy)}
-        onReset={() => void save({ autonomy: null })}
-      >
-        <div className="w-72 max-w-full">
-          <OptionPicker
-            choices={[
-              { id: DEFAULT_TARGET_ID, label: m.project_setting_default_choice({ value: autonomyLabel(lastAutonomy) }) },
-              ...AUTONOMIES.map((id) => ({ id, label: autonomyLabel(id) })),
-            ]}
-            value={settings.data.autonomy ?? DEFAULT_TARGET_ID}
-            variant="field"
-            dropDown
-            onSelect={(id) => void save({ autonomy: id === DEFAULT_TARGET_ID ? null : id as Autonomy })}
-          />
-        </div>
       </ProjectSettingRow>
       <ProjectSettingRow
         title={m.project_settings_lit_title()}
@@ -5526,7 +5646,7 @@ export function SettingsView({
           <p className="mt-0 mx-0 mb-5 text-base leading-relaxed text-text">{m.settings_agents_intro()}</p>
           <div className="settings-stack mt-4.5">
             <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
-              <AgentsTab remote={remote} />
+              <AgentsTab remote={remote} onOpenEnvVar={(name) => { pendingEnvFocus = name; onSelectTab("environment"); }} />
             </section>
             <section className={SETTINGS_STACK_SECTION_CLASS_NAME}>
               <h2>{m.skills_tab_customize()}</h2>

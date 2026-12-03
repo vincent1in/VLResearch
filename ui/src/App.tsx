@@ -69,7 +69,6 @@ import {
   FileCode,
   Filter,
   FlaskConical,
-  FolderGit2,
   FolderOpen,
   GitBranch,
   Maximize2,
@@ -88,8 +87,6 @@ import {
   isDemoProjectId,
   type FirstAction,
   type AgentSelection,
-  type Autonomy,
-  DEFAULT_AUTONOMY,
   type Project,
   type RuntimeInfo,
   type Run,
@@ -116,12 +113,13 @@ import { confirmFileDiscard, FileBufferSession } from "./fileSync";
 import { RailHeader, SidebarToggle } from "./components/Header";
 import { UpdateBanner, useUpdateStatus } from "./components/UpdateBanner";
 import { DesktopAppBanner } from "./components/DesktopAppBanner";
+import { AnnouncementBanner } from "./components/AnnouncementBanner";
 import { OfflineBanner } from "./components/OfflineBanner";
 import { NewProjectDialog } from "./components/ProjectsHome";
 import { ExperimentsTable } from "./components/ExperimentsTable";
 import { ResearchView } from "./flavor/ResearchView"; // VLResearch
 import { archiveActionsByExperiment } from "./components/ArchiveMenu";
-import { type HistoryOrder } from "./components/ExperimentLineage";
+import type { HistoryOrder } from "./components/ExperimentLineage";
 import { ChatImageScope, Md } from "./components/Md";
 import { SettingsView, type SettingsTab } from "./components/SettingsPage";
 import { DemoWelcomeModal } from "./components/Tour";
@@ -132,7 +130,7 @@ import { useHotkey, useHotkeys } from "@tanstack/react-hotkeys";
 import { commandRegion, subscribeCommandRegion } from "./keyboardRegion";
 import { appHotkeys, tabJumpHotkeys } from "./hotkeys";
 import { Button, IconButton, MenuItem, SEGMENTED_CLASS_NAME, showAlert, Spinner, Tooltip } from "./components/ui";
-import { CodeTabBody, TabBody } from "./components/layout/TabBody";
+import { TabBody } from "./components/layout/TabBody";
 import { WorkspaceConnection } from "./components/WorkspaceConnection";
 import { delegateModelLabel } from "./delegates";
 import { useModelName } from "./components/pickerAgents";
@@ -265,6 +263,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     openSideChat,
     sendChatMessage,
     citedMessage,
+    closeProjectTerminal,
   } = workspace.api;
   const {
     listChatSessionsQuery,
@@ -290,7 +289,13 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const { onChatEvent } = useWorkspace().events;
 
   const router = useRouter();
-  const location = useRouterState({ select: (state) => state.location });
+  // Hold the previous route during fast loads so defaultPendingMs suppresses skeleton flashes,
+  // then switch once the loader resolves or the router presents the pending lane.
+  const location = useRouterState({
+    select: (state) => (state.matches.some((match) => match.status === "pending")
+      ? state.location
+      : (state.resolvedLocation ?? state.location)),
+  });
   const destination = parseDestination(location.pathname);
   const mainView = destination?.kind === "skills" ? "agents" : destination?.kind === "settings" ? destination.section ?? "settings" : "chat";
   const rememberedSessionRef = useRef<string | null>(null);
@@ -311,14 +316,15 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const visitKey = `${location.href}\n${paneKey}\n${lineJump}`;
   const lineVisit = useRef({ key: "", value: 0 });
   if (lineVisit.current.key !== visitKey) lineVisit.current = { key: visitKey, value: lineVisit.current.value + 1 };
+  const lineVisitValue = lineVisit.current.value;
   // Counts changes of pane alone: the href can land a render before the pane it carries.
   const paneVisit = useRef({ key: paneKey, value: 0 });
   if (paneVisit.current.key !== paneKey) paneVisit.current = { key: paneKey, value: paneVisit.current.value + 1 };
   const rightTab = useMemo<RightTab>(() => {
     const tab = pane ? paneTab(pane) : "experiments";
-    return typeof tab === "object" && "path" in tab && tab.line && consumedLine !== lineVisit.current.value
-      ? { ...tab, lineScrollRequest: lineVisit.current.value } : tab;
-  }, [pane, consumedLine, location.href, lineJump]);
+    return typeof tab === "object" && "path" in tab && tab.line && consumedLine !== lineVisitValue
+      ? { ...tab, lineScrollRequest: lineVisitValue } : tab;
+  }, [pane, consumedLine, lineVisitValue]);
   const sessionsQuery = useQuery(listChatSessionsQuery(projectId));
   const sessions = useMemo(() => sessionsQuery.data?.map((session) => session.id) ?? null, [sessionsQuery.data]);
   const restoredFilesRef = useRef(new Set<string>());
@@ -328,7 +334,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const navigationRef = useRef({ projectId, activeSessionId, pane, isTask: destination?.kind === "task" });
   navigationRef.current = { projectId, activeSessionId, pane, isTask: destination?.kind === "task" };
   const navigatePane = useCallback((next: Pane | undefined, replace = false) => {
-    const current = navigationRef.current;
+    const { current } = navigationRef;
     if (current.projectId) void router.navigate({ href: taskLocation(current.projectId, current.activeSessionId, next), replace });
   }, [router]);
   const setRightTab = useCallback((tab: RightTab) => {
@@ -342,21 +348,12 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const setProjectId = useCallback((id: string | null) => {
     void router.navigate({ href: id ? `/projects/${encodeURIComponent(id)}` : "/projects" });
   }, [router]);
-  const setMainView = useCallback((view: "chat" | SettingsTab) => {
-    if (!projectId) return;
-    if (view === "chat") {
-      const id = rememberedSessionRef.current;
-      void router.navigate({ href: taskLocation(projectId, id, getTaskWorkspace(workspaceRef.current, id ?? "new")?.active) });
-    } else void router.navigate({ href: `/projects/${encodeURIComponent(projectId)}/settings/${view}` });
-  }, [router, projectId]);
 
   const locale = useLocale();
   const { status: updateStatus } = useUpdateStatus(runtime.kind === "local");
-  const projectsOptions = useMemo(() => listProjectsQuery(), [projectId]);
-  const projectsQuery = useQuery(projectsOptions);
+  const projectsQuery = useQuery(listProjectsQuery());
   const projects = projectsQuery.data ?? null;
-  const uiStateOptions = useMemo(() => getUiStateQuery(), [projectId]);
-  const uiStateQuery = useQuery(uiStateOptions);
+  const uiStateQuery = useQuery(getUiStateQuery());
   const uiState = uiStateQuery.data ?? null;
   const tourCompletedRef = useRef<boolean | undefined>(undefined);
   tourCompletedRef.current = uiState?.tourCompleted;
@@ -369,15 +366,11 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     : null;
   const projectSettingsQuery = useQuery(getProjectSettingsQuery(projectId));
   const projectSettings = projectSettingsQuery.data;
-  // "New chat with…" names the agent its draft starts with, over the project's.
-  const [draftAgent, setDraftAgent] = useState<{ projectId: string; agent: AgentSelection } | null>(null);
-  useEffect(() => { if (activeSessionId) setDraftAgent(null); }, [activeSessionId]);
-  const chosenDraftAgent = draftAgent?.projectId === projectId ? draftAgent.agent : null;
   const experimentsQuery = useQuery(listExperimentsQuery(projectId));
-  const experiments = experimentsQuery.data ?? [];
+  const experiments = useMemo(() => experimentsQuery.data ?? [], [experimentsQuery.data]);
   const experimentDataReady = !experimentsQuery.isPending;
   const runsQuery = useQuery(listRunsQuery(projectId));
-  const runs = runsQuery.data ?? [];
+  const runs = useMemo(() => runsQuery.data ?? [], [runsQuery.data]);
   const runDataReady = !runsQuery.isPending;
   // Latest runs/experiments, read by the stable openRunLogs/openFileTab so
   // evidence chips resolve ids without re-creating the callbacks on every poll
@@ -414,15 +407,15 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const archiveActions = useMemo(() => archiveActionsByExperiment(experiments), [experiments]);
   const archiveExperiment = useCallback((id: string, direction: Parameters<typeof mutSetExperimentArchived.run>[2], archived: boolean) => {
     mutSetExperimentArchived.run(workspace, { id, projectId }, direction, archived);
-  }, [projectId]);
+  }, [workspace, projectId]);
   const deleteExperimentNode = useCallback(async (id: string) => {
     await mutDeleteExperiment.runAsHeadlessPromise(workspace, { id, projectId }, {});
-  }, [projectId]);
+  }, [workspace, projectId]);
   const cancelRun = useCallback(async (runId: string) => {
     await mutCancelRun.runAsHeadlessPromise(workspace, { id: runId, projectId }, {});
-  }, [projectId]);
+  }, [workspace, projectId]);
   const restoreArchivedRegion = useCallback((id: string) => {
-    void archiveExperiment(id, effectiveScope === "agent" ? "taskRegion" : "region", false);
+    archiveExperiment(id, effectiveScope === "agent" ? "taskRegion" : "region", false);
   }, [archiveExperiment, effectiveScope]);
   // Runs are scoped by their experiment's owner, not by which session launched them.
   const scopedRuns = useMemo(() => {
@@ -442,6 +435,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const [filesTabOpen, setFilesTabOpen] = useState(false);
   const [artifactsTabOpen, setArtifactsTabOpen] = useState(false);
   const [terminalTabOpen, setTerminalTabOpen] = useState(false);
+  const [terminalId, setTerminalId] = useState<string | null>(null);
   // Which checkout has a live shell; a restored-but-unselected tab spawns nothing until selected.
   const [terminalStartedFor, setTerminalStartedFor] = useState<string | null>(null);
   // A setup command (e.g. an agent login) from a composer note; shown over the project shell until closed.
@@ -629,7 +623,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   }, [retireRightTab, setContentTabOrder, setPreviewTab, navigatePane]);
 
   const promoteRightTab = useCallback((tab: RightTab) => {
-    const current = previewTabRef.current;
+    const { current } = previewTabRef;
     if (current && rightTabKey(current) === rightTabKey(tab)) setPreviewTab(null);
   }, [setPreviewTab]);
 
@@ -673,8 +667,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     }
   }, [setContentTabOrder, setPreviewTab, setRightTab, closePanel]);
 
-  const selectMainView = setMainView;
-
   const rightPaneState = useMemo<RightPaneSessionState>(() => ({
     rightTab: persistentRightTab(rightTab),
     tabHistory,
@@ -682,14 +674,15 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     filesTabOpen,
     artifactsTabOpen,
     terminalTabOpen,
+    terminalId,
     expTabs,
     fileTabs,
     planTabs,
     subagentTabs,
     sideTabs,
     codeTabs,
-    contentTabOrder: contentTabOrderRef.current,
-    previewTab: previewTabRef.current,
+    contentTabOrder,
+    previewTab,
     filesView,
     filesToggled,
     selectedRunId,
@@ -697,7 +690,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     panelOpen,
     panelMax,
     treeViewport,
-  }), [rightTab, tabHistory, experimentsTabOpen, filesTabOpen, artifactsTabOpen, terminalTabOpen, expTabs, fileTabs, planTabs, subagentTabs, sideTabs, codeTabs, contentTabOrder, previewTab, filesView, filesToggled, selectedRunId, scope, panelOpen, panelMax, treeViewport]);
+  }), [rightTab, tabHistory, experimentsTabOpen, filesTabOpen, artifactsTabOpen, terminalTabOpen, terminalId, expTabs, fileTabs, planTabs, subagentTabs, sideTabs, codeTabs, contentTabOrder, previewTab, filesView, filesToggled, selectedRunId, scope, panelOpen, panelMax, treeViewport]);
   currentRightPaneStateRef.current = rightPaneState;
   const getFileScroll = useCallback(() => Object.fromEntries(fileScrollPositionsRef.current), []);
   const scrollSaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -713,6 +706,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     setFilesTabOpen(state.filesTabOpen);
     setArtifactsTabOpen(state.artifactsTabOpen);
     setTerminalTabOpen(state.terminalTabOpen);
+    setTerminalId(state.terminalId);
     setExpTabs(state.expTabs);
     setFileTabs(state.fileTabs);
     setPlanTabs((current) => current === state.planTabs ? current : state.planTabs.map((tab) => ({ ...tab, plan: current.find((item) => item.sessionId === tab.sessionId && item.promptId === tab.promptId)?.plan ?? "" })));
@@ -731,7 +725,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       for (const [key, position] of Object.entries(saved?.scroll ?? {})) fileScrollPositionsRef.current.set(key, position);
       Object.assign(sourceModesRef.current, saved?.sourceModes);
     }
-    const current = navigationRef.current;
+    const { current } = navigationRef;
     if (current.projectId) for (const tab of state.fileTabs) {
       const key = fileScrollKey(current.projectId, current.activeSessionId, tab);
       if (!intentionalFilesRef.current.has(key)) restoredFilesRef.current.add(key);
@@ -743,6 +737,13 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     apply: applyWorkspace, getScroll: getFileScroll,
     sourceModes: sourceModesRef.current, revision: metadataRevision,
   });
+  const selectMainView = useCallback((view: "chat" | SettingsTab) => {
+    if (!projectId) return;
+    if (view === "chat") {
+      const id = rememberedSessionRef.current;
+      void router.navigate({ href: taskLocation(projectId, id, getTaskWorkspace(workspaceRef.current, id ?? "new")?.active) });
+    } else void router.navigate({ href: `/projects/${encodeURIComponent(projectId)}/settings/${view}` });
+  }, [router, projectId, workspaceRef]);
   const previousTreeScope = useRef<{ projectId: string | undefined; taskId: string | null; scope: string } | null>(null);
   useLayoutEffect(() => {
     if (!workspaceReady || !experimentDataReady || destination?.kind !== "task") return;
@@ -752,7 +753,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     }
     previousTreeScope.current = { projectId, taskId: activeSessionId, scope: effectiveScope };
   }, [workspaceReady, experimentDataReady, destination?.kind, projectId, activeSessionId, effectiveScope]);
-  const onActiveSessionChange = useCallback((sessionId: string | null, options?: { replace?: boolean; projectId?: string }) => {
+  const onActiveSessionChange = useCallback((sessionId: string | null, options?: { replace?: boolean; projectId?: string; launching?: boolean }) => {
     // `/resume` reaches chats in other projects; everything below is per-project.
     const target = options?.projectId ?? projectId;
     if (!target) return;
@@ -766,8 +767,12 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     const saved = getTaskWorkspace(getCachedProjectWorkspace(target), sessionId ?? "new");
     const remembered = saved ? saved.active : (isDemoProjectId(target) ? defaultTaskWorkspace(sessionId ?? undefined, tourCompletedRef.current === false)?.active : undefined);
     const nextPane = sameProject && options?.replace && sessionId && activeSessionId === null ? navigationRef.current.pane : remembered;
-    void router.navigate({ href: taskLocation(target, sessionId, nextPane), replace: sameProject && options?.replace });
-  }, [router, projectId, activeSessionId, captureWorkspace]);
+    void router.navigate({
+      href: taskLocation(target, sessionId, nextPane),
+      replace: sameProject && options?.replace,
+      state: options?.launching ? { launching: true } : undefined,
+    });
+  }, [router, projectId, activeSessionId, captureWorkspace, inheritNewTaskWorkspace, getCachedProjectWorkspace]);
   useEffect(() => {
     if (workspaceReady && destination?.kind !== "task" && !rememberedSessionRef.current && workspaceRef.current.lastTaskId && sessions?.includes(workspaceRef.current.lastTaskId)) {
       rememberedSessionRef.current = workspaceRef.current.lastTaskId;
@@ -785,7 +790,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     if (!uiState || !workspaceReady || !preferencesLoaded || !savedLocation) return;
     globalWorkspaceWriter.queue({ lastLocation: savedLocation, railOpen, panelWidth, railWidth, experimentsView: view }, lastGlobalLocation.current === savedLocation ? 250 : 0);
     lastGlobalLocation.current = savedLocation;
-  }, [location.href, uiState, workspaceReady, preferencesLoaded, railOpen, panelWidth, railWidth, view]);
+  }, [location.href, uiState, workspaceReady, preferencesLoaded, railOpen, panelWidth, railWidth, view, globalWorkspaceWriter]);
   const onboarded = uiState?.onboardingCompleted ?? false;
   const [composerFocusNonce, setComposerFocusNonce] = useState(0);
   const closeDemoWelcome = useCallback(async (choice: "explore_demo" | "create_project" | "dismiss") => {
@@ -793,7 +798,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     await mutUpdateUiState.runAsHeadlessPromise(workspace, { tourCompleted: true }, {});
     if (firstClose) captureUiEvent({ name: "demo_welcome_choice", choice });
     if (choice === "explore_demo") setComposerFocusNonce((n) => n + 1);
-  }, []);
+  }, [workspace, captureUiEvent]);
   /** `importDraft` marks the form opened from a new project's composer, whose unsent text carries over. */
   const openNewProject = (importDraft?: string) => showCustomDialog({
     component: NewProjectDialog,
@@ -809,6 +814,8 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     onConfirm: () => {},
     onCancel: "close",
   });
+  const openNewProjectRef = useRef(openNewProject);
+  openNewProjectRef.current = openNewProject;
   const demoWelcomeShown = useRef(false);
 
   // Show the welcome once the bundled demo is first visible. User projects
@@ -819,6 +826,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     if (uiState?.tourCompleted) return;
     if (demoWelcomeShown.current) return;
     demoWelcomeShown.current = true;
+    const openNew = openNewProjectRef.current;
     showCustomDialog({
       component: DemoWelcomeModal,
       props: {},
@@ -828,11 +836,11 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
         } catch {
           throw new Error(m.tour_save_error());
         }
-        if (choice === "create_project") openNewProject();
+        if (choice === "create_project") openNew();
       },
       onCancel: () => closeDemoWelcome("dismiss"),
     });
-  }, [projectId, projects, onboarded, uiState?.tourCompleted]);
+  }, [projectId, projects, onboarded, uiState?.tourCompleted, showCustomDialog, closeDemoWelcome]);
 
   const activeProject = projects?.find((p) => p.id === projectId) ?? null;
 
@@ -857,8 +865,10 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
         action,
       });
     },
-    [projectId],
+    [projectId, captureUiEvent],
   );
+  const reportFirstActionRef = useRef(reportFirstAction);
+  reportFirstActionRef.current = reportFirstAction;
   useEffect(() => {
     if (mainView !== "chat") reportFirstAction("open_settings");
   }, [mainView, reportFirstAction]);
@@ -885,17 +895,15 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       setView(prefs.experimentsView === "tree" ? "tree" : "table");
     }
     setPreferencesLoaded(true);
-  }, [uiState, preferencesLoaded]);
+  }, [uiState, preferencesLoaded, getRememberedGlobalWorkspace]);
   useEffect(() => {
     if (sessions && rememberedSessionRef.current && !sessions.includes(rememberedSessionRef.current)) rememberedSessionRef.current = null;
   }, [sessions]);
 
-  const persistPreferredAgent = useCallback(async (selection: AgentSelection) => {
+  const persistPreferredAgent = useCallback((selection: AgentSelection) => new Promise<void>((resolve) => {
     mutUpdateUiState.run(workspace, { preferredAgent: selection });
-  }, []);
-  const persistPreferredAutonomy = useCallback((autonomy: Autonomy) => {
-    mutUpdateUiState.run(workspace, { preferredAutonomy: autonomy });
-  }, []);
+    resolve();
+  }), [workspace]);
 
   useEffect(() => {
     const onResize = () => {
@@ -920,7 +928,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     intent: TabOpenIntent = "preview",
     runId?: string,
   ) => {
-    reportFirstAction("open_experiment");
+    reportFirstActionRef.current("open_experiment");
     const tab = { id, view };
     setExpTabs((prev) => (prev.some((t) => sameExpTab(t, tab)) ? prev : [...prev, tab]));
     if (view !== "overview" && isDemoProjectId(projectIdRef.current)) {
@@ -936,6 +944,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
 
   const openTerminalTab = useCallback(() => {
     setTerminalTabOpen(true);
+    setTerminalId((current) => current ?? crypto.randomUUID());
     selectRightTab("terminal");
   }, [selectRightTab]);
   const runSetup = useCallback((command: string, path: string) => {
@@ -981,14 +990,14 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   );
 
   const nextExperimentNames = useMemo(
-    () => new Map(experiments.map((experiment) => [experiment.id, experiment.title?.trim() || experiment.slug || m.tree_experiment()])),
+    () => new Map(experiments.map((experiment) => [experiment.id, experiment.title?.trim() || experiment.slug || m.tree_experiment({}, { locale })])),
     [experiments, locale],
   );
   const experimentNames = useStableStringMap(nextExperimentNames);
   const nextRunExperimentNames = useMemo(() => {
     const names = new Map<string, string>();
     for (const run of runs) {
-      names.set(run.id, experimentNames.get(run.experimentId) ?? m.tree_experiment());
+      names.set(run.id, experimentNames.get(run.experimentId) ?? m.tree_experiment({}, { locale }));
     }
     return names;
   }, [experimentNames, runs, locale]);
@@ -1184,7 +1193,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       }
       forgetRightTab(tab, rightTabKey(rightTab) === rightTabKey(tab));
     },
-    [activeSessionId, fileTabs, forgetRightTab, projectId, rightTab],
+    [activeSessionId, fileTabs, forgetRightTab, projectId, rightTab, showConfirmDialog],
   );
 
   const consumeFileLineScrollRequest = useCallback((tab: FileViewDef) => {
@@ -1364,10 +1373,10 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     void citedMessage(cited).then(({ projectId: owner, sessionId, messageId }) => {
       if (owner && owner !== projectId) onActiveSessionChange(sessionId, { projectId: owner });
       else if (sessionsQuery.data?.some((session) => session.id === sessionId)) openDelegate(sessionId);
-      else return missing();
+      else { missing(); return; }
       setRequestedFocus({ sessionId, messageId, nonce: Date.now() });
     }, missing);
-  }, [projectId, sessionsQuery.data, openDelegate, onActiveSessionChange]);
+  }, [projectId, sessionsQuery.data, openDelegate, onActiveSessionChange, citedMessage]);
 
   const forgetSideTab = useCallback(
     (tab: SideChatViewDef) => {
@@ -1410,7 +1419,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     } catch (error) {
       showAlert(errorText(error), "error");
     }
-  }, [focusSideTab]);
+  }, [focusSideTab, workspaceScope, openSideChat, isCurrentScope, deletedSessionIds, setScopedQueryData, listChatSessionsQuery, queryClient, getChatMessagesQuery, sendChatMessage]);
   // VLResearch: the Research view's side chats branch off the chat that runs
   // the loop, so that chat comes to the front first.
   const openResearchSideChat = useCallback(async (sessionId: string, question: string) => {
@@ -1426,7 +1435,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   // Live title + running state for open sub-agent tabs, straight off the spawn
   // parts' message stream — so a tab is named for its task and shimmers while
   // the agent still works (the open-time `label` is only the seed/fallback).
-  const [spawnMeta, setSpawnMeta] = useState<Record<string, { label: string; running: boolean }>>({});
+  const [spawnMeta, setSpawnMeta] = useState<Partial<Record<string, { label: string; running: boolean }>>>({});
   useEffect(() => {
     // Closed tabs drop their metadata — the map only ever holds open tabs.
     setSpawnMeta((prev) => {
@@ -1492,7 +1501,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       live = false;
       off();
     };
-  }, [subagentTabs]);
+  }, [subagentTabs, refreshChatMessages, queryClient, getChatMessagesQuery, onChatEvent]);
 
   // One Git-backed code tab per branch. Reopening the same branch focuses it
   // at the requested subview; another branch gets its own tab.
@@ -1529,7 +1538,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       );
       if (patch.view) navigatePane(tabPane({ ...tab, ...patch }));
     },
-    [],
+    [navigatePane],
   );
 
   const closeCodeTab = useCallback(
@@ -1547,6 +1556,15 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     selectRightTab("files");
   }, [selectRightTab]);
 
+  const endTerminal = useCallback((id: string) => {
+    closeProjectTerminal(projectId, id).catch((error: unknown) =>
+      showAlert(m.workspace_terminal_close_failed({ error: errorText(error) }), "error"));
+  }, [closeProjectTerminal, projectId]);
+  const restartTerminal = useCallback(() => {
+    if (terminalId) endTerminal(terminalId);
+    setTerminalId(crypto.randomUUID());
+  }, [terminalId, endTerminal]);
+
   const closeHomeTab = useCallback(
     (tab: "experiments" | "files" | "artifacts" | "terminal") => {
       if (tab === "experiments") setExperimentsTabOpen(false);
@@ -1555,11 +1573,13 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
         setTerminalTabOpen(false);
         setTerminalStartedFor(null);
         setSetupRun(null);
+        if (terminalId) endTerminal(terminalId);
+        setTerminalId(null);
       }
       else setArtifactsTabOpen(false);
       forgetRightTab(tab, rightTab === tab);
     },
-    [forgetRightTab, rightTab],
+    [forgetRightTab, rightTab, terminalId, endTerminal],
   );
 
   const focusOpenedTab = (tab: RightTab, open: () => void) => {
@@ -1579,7 +1599,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     pendingViewFocus.current = currentView ? null : view;
     selectMainView(view);
   };
-  useEffect(() => onHostConnectRequest(() => selectMainView("compute")), [selectMainView]);
+  useEffect(() => onHostConnectRequest(() => selectMainView("compute")), [onHostConnectRequest, selectMainView]);
   const focusOpenedViewRef = useRef(focusOpenedView);
   focusOpenedViewRef.current = focusOpenedView;
   useEffect(() => {
@@ -1605,7 +1625,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       if (rightTab.kind === "plan") closePlanTab(rightTab);
       else if (rightTab.kind === "side") closeSideTab(rightTab);
       else closeSubagentTab(rightTab);
-    } else if ("path" in rightTab) closeFileTab(rightTab);
+    } else if ("path" in rightTab) void closeFileTab(rightTab);
     else closeExperimentTab(rightTab);
   }, { enabled: focusedRegion === "right" ? panelOpen && mainView === "chat" : focusedRegion === "left" && (mainView !== "chat" || activeSessionId !== null) });
 
@@ -1748,7 +1768,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     const part = planQuery.data.messages.flatMap((message) => {
       const found = findPartById(message.parts, planPromptId);
       return found ? [found] : [];
-    })[0];
+    }).at(0);
     return { key: `${planSessionId}:${planPromptId}`, text: part?.prompt?.plan ?? null };
   }, [planSessionId, planPromptId, planQuery.data]);
   const subagentTab =
@@ -1761,7 +1781,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       : null;
   const sideSession = sideTab ? sessionsQuery.data?.find((session) => session.id === sideTab.sessionId) : undefined;
   const sideParentSession = sessionsQuery.data?.find((session) => session.id === activeSessionId);
-  const sideDraftAgent = useMemo(() => sideParentSession ? {
+  const sideDraftAgent = useMemo(() => sideParentSession?.harness ? {
     harness: sideParentSession.harness,
     profile: sideParentSession.profile ?? null,
     model: sideParentSession.model,
@@ -1834,7 +1854,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       preview={isPreviewTab(tab)}
       onSelect={() => selectRightTab(tab)}
       onPromote={() => promoteRightTab(tab)}
-      onClose={() => closeFileTab(tab)}
+      onClose={() => { void closeFileTab(tab); }}
     />
   );
   const tabExperiment = expTab ? (experiments.find((e) => e.id === expTab.id) ?? null) : null;
@@ -1986,6 +2006,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       </div>}
       {runtime.kind === "local" && <OfflineBanner hasSidebar={Boolean(projectId)} />}
       {runtime.kind === "local" && <UpdateBanner status={updateStatus} hasSidebar={Boolean(projectId)} />}
+      {runtime.kind === "local" && <AnnouncementBanner hasSidebar={Boolean(projectId)} />}
       {/* Pointing at the desktop app is noise on the dev server. */}
       {!import.meta.env.DEV && <DesktopAppBanner />}
       {workspaceError && <div role="alert" className="flex items-center gap-2 px-4 mac-titlebar:ps-titlebar-sidebar-controls mac-titlebar:min-h-titlebar win-titlebar:pe-win-controls py-2 text-subtext"><span>{workspaceError}</span><Button onClick={retryWorkspace}>{m.app_retry()}</Button></div>}
@@ -2036,11 +2057,8 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
             runtime={runtime}
             activeSessionId={activeSessionId}
             onActiveSessionChange={(...args) => { setMobileRailOpen(false); onActiveSessionChange(...args); }}
-            preferredAgent={chosenDraftAgent ?? (projectSettingsQuery.isSuccess ? projectSettings?.agent ?? uiState.preferredAgent : null)}
+            preferredAgent={projectSettingsQuery.isSuccess ? projectSettings?.agent ?? uiState.preferredAgent : null}
             onPreferredAgentChange={persistPreferredAgent}
-            onStartHarnessDraft={(agent) => { setDraftAgent({ projectId, agent }); onActiveSessionChange(null, { projectId }); }}
-            preferredAutonomy={projectSettings?.autonomy ?? uiState.preferredAutonomy ?? DEFAULT_AUTONOMY}
-            onPreferredAutonomyChange={persistPreferredAutonomy}
           >
             {mainView !== "chat" ? (
               <SettingsView
@@ -2125,26 +2143,24 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
             </div>
             <div data-workspace-content role="region" aria-labelledby={elementId("active-workspace-tab")} tabIndex={-1} onKeyDown={navigateKeyboardList} className="relative flex min-h-0 flex-1 flex-col focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-50 focus-visible:after:border-2 focus-visible:after:border-focus focus-visible:after:content-['']">
             {/* The terminal body is the standalone TabBody after this chain. */}
-            {rightTab === "terminal" && terminalTabOpen ? null : !workspaceReady || ((pane?.kind === "experiment" || pane?.kind === "code") && !experimentDataReady) || (pane?.kind === "experiment" && pane.runId && !runDataReady) ? (
+            {rightTab === "terminal" && terminalTabOpen ? null : !workspaceReady || ((pane.kind === "experiment" || pane.kind === "code") && !experimentDataReady) || (pane.kind === "experiment" && pane.runId && !runDataReady) ? (
               <TabBody><Spinner /></TabBody>
             ) : (expTab && (!tabExperiment || (selectedRunId && !runs.some((run) => run.id === selectedRunId && run.experimentId === expTab.id))))
               || (requestedCodeTab && !codeExperiment)
-              || (pane && "sessionId" in pane && pane.sessionId && !sessions?.includes(pane.sessionId)) ? (
+              || ("sessionId" in pane && pane.sessionId && !sessions?.includes(pane.sessionId)) ? (
               <TabBody><div className="p-6 text-subtext">{m.model_picker_unavailable()}</div></TabBody>
             ) : rightTab === "artifacts" ? (
               <TabBody>
-                {activeProject && (
-                  <ArtifactsTab
-                    key={activeProject.id}
-                    project={activeProject}
-                    artifacts={artifacts}
-                    onOpenFile={openArtifactFileTab}
-                    remote={runtime.kind === "ssh"}
-                    canRenameFile={(path) => !fileBuffersRef.current.get(
-                      fileScrollKey(activeProject.id, activeSessionId, { path, source: "artifacts" }),
-                    )?.needsProtection}
-                  />
-                )}
+                <ArtifactsTab
+                  key={activeProject.id}
+                  project={activeProject}
+                  artifacts={artifacts}
+                  onOpenFile={openArtifactFileTab}
+                  remote={runtime.kind === "ssh"}
+                  canRenameFile={(path) => !fileBuffersRef.current.get(
+                    fileScrollKey(activeProject.id, activeSessionId, { path, source: "artifacts" }),
+                  )?.needsProtection}
+                />
               </TabBody>
             ) : rightTab === "experiments" ? (
               <TabBody>
@@ -2270,7 +2286,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
                   </div>
                 </div>
                 <div className="pane-content flex-1 min-h-0 relative bg-background">
-                  {vlrResearch && activeProject ? (
+                  {vlrResearch ? (
                     <ResearchView
                       projectId={activeProject.id}
                       activeSessionId={activeSessionId}
@@ -2279,25 +2295,23 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
                       onOpenSettings={() => selectMainView("research")}
                     />
                   ) : view === "tree" ? (
-                    activeProject && (
-                      <TreeView
-                        experiments={experiments}
-                        archiveActions={archiveActions}
-                        showArchived={showArchivedExperiments}
-                        runs={scopedRuns}
-                        project={activeProject}
-                        onOpenView={openExperimentTab}
-                        onOpenCode={openCodeTabForExperiment}
-                        onArchive={archiveExperiment}
-                        onDelete={deleteExperimentNode}
-                        agentSessionId={effectiveScope === "agent" ? activeSessionId : null}
-                        onShowProjectScope={showProjectScope}
-                        onRestoreRegion={restoreArchivedRegion}
-                        viewport={treeViewport}
-                        onViewportChange={setTreeViewport}
-                      />
-                    )
-                  ) : view === "table" ? (
+                    <TreeView
+                      experiments={experiments}
+                      archiveActions={archiveActions}
+                      showArchived={showArchivedExperiments}
+                      runs={scopedRuns}
+                      project={activeProject}
+                      onOpenView={openExperimentTab}
+                      onOpenCode={openCodeTabForExperiment}
+                      onArchive={archiveExperiment}
+                      onDelete={deleteExperimentNode}
+                      agentSessionId={effectiveScope === "agent" ? activeSessionId : null}
+                      onShowProjectScope={showProjectScope}
+                      onRestoreRegion={restoreArchivedRegion}
+                      viewport={treeViewport}
+                      onViewportChange={setTreeViewport}
+                    />
+                  ) : (
                     <ExperimentsTable
                       showLineage={showTableLineage && tableOrder === "lineage"}
                       order={tableOrder}
@@ -2331,50 +2345,39 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
                       onDelete={deleteExperimentNode}
                       onCancel={cancelRun}
                     />
-                  ) : null}
+                  )}
                 </div>
               </TabBody>
             ) : rightTab === "files" ? (
               <TabBody>
-                {activeProject ? (
-                  <WorktreeTab
-                    key={`files:${activeSessionId ?? `project:${activeProject.id}`}`}
-                    sessionId={activeSessionId ?? undefined}
-                    project={activeProject}
-                    view={filesView}
-                    toggled={filesToggled}
-                    onViewChange={setFilesView}
-                    onToggledChange={setFilesToggled}
-                    remote={runtime.kind === "ssh"}
-                    canRenameFile={(path) => !fileBuffersRef.current.get(
-                      fileScrollKey(activeProject.id, activeSessionId, {
-                        path,
-                        source: "repo",
-                        sessionId: activeSessionId ?? undefined,
-                      }),
-                    )?.needsProtection}
-                    onOpenFile={(path, sessionId, ref, intent) =>
-                      openFileTab(
-                        path,
-                        sessionId,
-                        ref,
-                        undefined,
-                        undefined,
-                        undefined,
-                        intent,
-                      )
-                    }
-                  />
-                ) : (
-                  <div className="code-tab flex flex-col h-full min-h-0 wt-tab">
-                    <CodeTabBody>
-                      <div className="wt-empty flex flex-col items-center gap-2.5 py-12 px-6 text-center text-muted [&_>_svg]:text-subtext [&_p]:m-0 [&_p]:max-w-80 [&_p]:text-sm">
-                        <FolderGit2 size={22} />
-                        <p>{m.app_select_a_project_to_browse_its_files()}</p>
-                      </div>
-                    </CodeTabBody>
-                  </div>
-                )}
+                <WorktreeTab
+                  key={`files:${activeSessionId ?? `project:${activeProject.id}`}`}
+                  sessionId={activeSessionId ?? undefined}
+                  project={activeProject}
+                  view={filesView}
+                  toggled={filesToggled}
+                  onViewChange={setFilesView}
+                  onToggledChange={setFilesToggled}
+                  remote={runtime.kind === "ssh"}
+                  canRenameFile={(path) => !fileBuffersRef.current.get(
+                    fileScrollKey(activeProject.id, activeSessionId, {
+                      path,
+                      source: "repo",
+                      sessionId: activeSessionId ?? undefined,
+                    }),
+                  )?.needsProtection}
+                  onOpenFile={(path, sessionId, ref, intent) =>
+                    openFileTab(
+                      path,
+                      sessionId,
+                      ref,
+                      undefined,
+                      undefined,
+                      undefined,
+                      intent,
+                    )
+                  }
+                />
               </TabBody>
             ) : fileTab ? (
               <TabBody>
@@ -2404,7 +2407,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
                     }
                     gitRef={fileTab.ref}
                     line={fileTab.line}
-                    branchLabel={fileBranchLabel(fileTab, activeProject?.baselineBranch)}
+                    branchLabel={fileBranchLabel(fileTab, activeProject.baselineBranch)}
                     artifactVersion={artifactVersion}
                     artifactEntries={fileTab.source === "artifacts" ? artifacts?.entries : undefined}
                     bufferSession={getFileBufferSession(fileScrollKey(projectId, activeSessionId, fileTab))}
@@ -2471,7 +2474,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
                       embedded
                       composerFocusNonce={sideComposerFocusNonce}
                       projectId={projectId}
-                      projectName={activeProject ? projectLabel(activeProject) : ""}
+                      projectName={projectLabel(activeProject)}
                       railOpen={false}
                       onShowRail={() => setRailOpen(true)}
                       mainView="chat"
@@ -2523,11 +2526,8 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
                         if (sessionId === null && deleted) forgetSideTab(sideTab);
                         else onActiveSessionChange(sessionId, options);
                       }}
-                      onStartHarnessDraft={(agent) => { setDraftAgent({ projectId, agent }); onActiveSessionChange(null, { projectId }); }}
                       preferredAgent={sideTab.sessionId === null ? sideDraftAgent : uiState.preferredAgent}
                       onPreferredAgentChange={persistPreferredAgent}
-                      preferredAutonomy={sideTab.sessionId === null ? sideParentSession?.autonomy ?? DEFAULT_AUTONOMY : uiState.preferredAutonomy ?? DEFAULT_AUTONOMY}
-                      onPreferredAutonomyChange={persistPreferredAutonomy}
                     />
                   </div>
                 ) : (
@@ -2568,7 +2568,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
               />
             ) : codeTab ? (
               <TabBody>
-                {projectId && activeProject && codeTab && codeExperiment && (
+                {projectId && codeExperiment && (
                   <CodeTab
                     key={`code:${codeTab.branch}`}
                     projectId={projectId}
@@ -2596,13 +2596,18 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
               </TabBody>
             ) : (
               <TabBody>
-                {expTab && tabExperiment && activeProject && (
+                {expTab && tabExperiment && (
                   <DetailDrawer
                     key={`${expTab.id}:${expTab.view}`}
                     experiment={tabExperiment}
                     experiments={experiments}
                     onOpenExperiment={(id, intent) =>
                       openFromRightTab(expTab, () => openExperimentTab(id, "overview", intent))
+                    }
+                    onOpenFile={(path, sessionId, line, exp, ref, intent) =>
+                      openFromRightTab(expTab, () =>
+                        openChatFile(path, sessionId ?? undefined, line, exp, ref, intent),
+                      )
                     }
                     project={activeProject}
                     view={expTab.view}
@@ -2649,13 +2654,15 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
               </TabBody>
             )}
             {/* Hidden rather than unmounted so the shell survives tab switches within the panel. */}
-            {terminalTabOpen && terminalStartedFor !== null && terminalStartedFor === terminalKey && activeProject && (
+            {terminalTabOpen && terminalId && terminalStartedFor !== null && terminalStartedFor === terminalKey && (
               <TabBody className={rightTab === "terminal" && !setupRun ? undefined : "hidden"}>
                 <ProjectTerminal
                   key={terminalKey}
                   projectId={activeProject.id}
                   sessionId={activeSessionId}
+                  terminalId={terminalId}
                   active={rightTab === "terminal" && !setupRun}
+                  onRestart={restartTerminal}
                 />
               </TabBody>
             )}
