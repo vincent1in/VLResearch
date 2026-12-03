@@ -23,7 +23,7 @@ export function isChecklistTool(tool: string | undefined): boolean {
 /** The items a todo tool call carries, or null when the input has none. */
 export function checklistFromInput(input: unknown): ChecklistItem[] | null {
   if (typeof input !== "object" || input === null) return null;
-  const todos = (input as Record<string, unknown>).todos;
+  const { todos } = input as Record<string, unknown>;
   if (!Array.isArray(todos)) return null;
   const items: ChecklistItem[] = [];
   for (const todo of todos) {
@@ -47,7 +47,7 @@ function checklistFromPart(part: ChatPart): ChecklistItem[] | null {
 /** The agent's newest checklist on this transcript path, or null. */
 export function latestChecklist(messages: readonly ChatMessage[]): ChecklistItem[] | null {
   for (let m = messages.length - 1; m >= 0; m--) {
-    const parts = messages[m].parts;
+    const { parts } = messages[m];
     for (let p = parts.length - 1; p >= 0; p--) {
       const items = checklistFromPart(parts[p]);
       if (items) return items;

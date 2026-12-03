@@ -133,7 +133,7 @@ export function ResearchSetup({
   const agents = useMemo(() => readyAgents(harnesses.data), [harnesses.data]);
   const preferred = uiState.data?.preferredAgent ?? null;
   const [agent, setAgent] = useState<HarnessId | null>(null);
-  const chosen = agent ?? (preferred && agents.some((harness) => harness.id === preferred.harness) ? preferred.harness : agents[0]?.id ?? null);
+  const chosen = agent ?? (preferred && agents.some((harness) => harness.id === preferred.harness) ? preferred.harness : agents.at(0)?.id ?? null);
 
   const update = <K extends keyof SetupDraft>(key: K, value: SetupDraft[K]) =>
     setDraft((current) => ({ ...current, [key]: value }));
@@ -183,10 +183,10 @@ export function ResearchSetup({
         const sameAgent = preferred?.harness === chosen;
         started.current ??= (
           await api.createChatSession(projectId, chosen, {
-            model: sameAgent ? preferred?.model ?? null : null,
-            serviceTier: sameAgent ? preferred?.serviceTier ?? null : null,
-            permissionMode: sameAgent ? preferred?.permissionMode ?? null : null,
-            reasoningLevel: sameAgent ? preferred?.reasoningLevel ?? null : null,
+            model: sameAgent ? preferred.model ?? null : null,
+            serviceTier: sameAgent ? preferred.serviceTier ?? null : null,
+            permissionMode: sameAgent ? preferred.permissionMode ?? null : null,
+            reasoningLevel: sameAgent ? preferred.reasoningLevel ?? null : null,
           })
         ).id;
         const sessionId = started.current;

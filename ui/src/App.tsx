@@ -1423,7 +1423,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   // VLResearch: the Research view's side chats branch off the chat that runs
   // the loop, so that chat comes to the front first.
   const openResearchSideChat = useCallback(async (sessionId: string, question: string) => {
-    const current = navigationRef.current;
+    const { current } = navigationRef;
     if (current.activeSessionId !== sessionId && current.projectId) {
       await router.navigate({ href: taskLocation(current.projectId, sessionId, current.pane) });
     }

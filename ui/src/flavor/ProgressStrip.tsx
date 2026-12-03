@@ -101,7 +101,7 @@ export function ProgressStrip({
 
   return (
     <div className="vlr-progress flex flex-col gap-1 mb-1.5 py-1.5 px-2.5 text-sm text-subtext bg-background border border-border rounded-sm">
-      {showChecklist && checklist && counts && (
+      {showChecklist && (
         <div className="flex flex-col">
           <button
             type="button"

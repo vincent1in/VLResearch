@@ -176,7 +176,7 @@ function AskButton({ label, question, onAsk }: { label: string; question: string
 // --- the optimization surface ---------------------------------------------------------
 
 function Headline({ metrics }: { metrics: MetricsPayload }) {
-  const primary = metrics.primary;
+  const { primary } = metrics;
   if (!primary) {
     return (
       <Note>
@@ -192,8 +192,8 @@ function Headline({ metrics }: { metrics: MetricsPayload }) {
     primary.noiseFloor !== null ? `noise floor ${formatValue(primary.noiseFloor)}` : null,
     metrics.guards.length > 0 ? `guards: ${metrics.guards.map(guardText).join("; ")}` : null,
   ].filter(Boolean).join(" · ");
-  const best = metrics.best;
-  const baseline = metrics.baseline;
+  const { best } = metrics;
+  const { baseline } = metrics;
   const change = best?.score != null && baseline ? best.score - baseline.score : null;
   return (
     <div className="flex flex-col gap-1">
@@ -298,7 +298,7 @@ function bar(row: WaterfallRow, domain: [number, number]): { left: string; width
 }
 
 function Waterfall({ metrics, onAsk }: { metrics: MetricsPayload; onAsk?: Ask }) {
-  const primary = metrics.primary;
+  const { primary } = metrics;
   const rows = useMemo(
     () => (primary ? waterfall(metrics.path, primary.direction, primary.noiseFloor) : []),
     [metrics.path, primary],
@@ -609,7 +609,7 @@ function StartCard({ onStart, onOpenSettings }: { onStart: () => void; onOpenSet
 }
 
 function BriefPanel({ data, onEdit }: { data: BriefPayload; onEdit: () => void }) {
-  const brief = data.brief;
+  const { brief } = data;
   if (!brief) {
     return (
       <Note>
@@ -843,9 +843,9 @@ export function ResearchView({
           <ResearchSetup
             projectId={projectId}
             optimizationId={editing ? selectedId : null}
-            initial={editing && selected ? draftFromBrief(selected) : emptyDraft()}
+            initial={editing ? draftFromBrief(selected) : emptyDraft()}
             editing={editing}
-            startable={!editing || !selected?.brief?.chatSessionId}
+            startable={!editing || !selected.brief?.chatSessionId}
             keys={list.data?.keys ?? []}
             queued={editing ? queued : []}
             onClose={() => setSetup(null)}
