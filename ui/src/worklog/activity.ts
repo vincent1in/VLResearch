@@ -27,32 +27,21 @@ export interface ToolActivity {
   kind: ToolActivityKind;
   label: string;
   progressLabel?: string;
-  /** The row's glyph, when the kind's own says too little. */
   icon?: Glyph;
-  /** What an approval card asks to do, when the kind's verb alone says too little. */
   approvalLabel?: string;
-  /** Files the label names, each a link where its name appears. */
   files?: ActivityFile[];
-  /** What else a compound shell call did, after the step its label names. */
   more?: string[];
-  /** The command a shell call ran, for the row's tooltip. */
   command?: string;
   litCall?: OrxLitCall;
-  /** Every paper an `orx paper` call reads, when it reads more than one or reads them in a loop. */
   paperIds?: string[];
   queries?: string[];
   runIds?: string[];
   experimentIds?: string[];
-  /** Chats the call started, such as with `orx agent spawn` or `delegate`. */
   spawnedSessionIds?: string[];
-  /** The label naming the experiment of the call's one run, in place of `label` and `progressLabel`. */
   runLabel?: (experiment: string) => string;
   runProgressLabel?: (experiment: string) => string;
-  /** A row about the chat itself, such as a compaction, which stays out of the research summary. */
   aside?: boolean;
-  /** Reads one of orx's research guides. */
   guide?: boolean;
-  /** The project an `orx project create` call proposed, once the command accepted it. */
   projectProposal?: ProjectProposal;
 }
 
@@ -113,7 +102,6 @@ function nativeOrxSkillPath(tool: string, skillName: string): string | null {
   return null;
 }
 
-/** What loading each of orx's research guides prepares the agent to do. */
 const GUIDE_LABELS: Record<string, [done: () => string, progress: () => string] | undefined> = {
   "orx-agent-delegation": [m.activity_guide_delegation, m.activity_guide_delegation_progress],
   "orx-compute": [m.activity_guide_compute, m.activity_guide_compute_progress],
@@ -133,7 +121,6 @@ const GUIDE_LABELS: Record<string, [done: () => string, progress: () => string] 
   "orx-results": [m.activity_guide_results, m.activity_guide_results_progress],
 };
 
-/** A skill read or loaded: orx's own are research guides, each named for what it prepares the agent to do. */
 function skillActivity(skillName: string, label: string, progressLabel: string, path?: string | null): ToolActivity {
   const activity: ToolActivity = {
     kind: "skill",
@@ -149,7 +136,6 @@ function skillActivity(skillName: string, label: string, progressLabel: string, 
     : { ...activity, guide: true, progressLabel: m.activity_loading_research_guide() };
 }
 
-/** A file read by a file tool: an image viewed, a skill or guide loaded, a harness's saved output, or a file. */
 function readActivity(path: string | null): ToolActivity {
   if (!path) return { kind: "read", icon: "file-text", label: m.chat_panel_read_a_file(), progressLabel: m.activity_reading_a_file() };
   const skillName = skillNameFromPath(path);
@@ -167,7 +153,6 @@ function readActivity(path: string | null): ToolActivity {
 
 type EditVerb = "edited" | "created" | "deleted" | "wrote";
 
-/** Files a call changed, each with what happened to it. */
 function editActivity(changes: Array<{ path: string; verb: EditVerb }>): ToolActivity {
   if (changes.length === 0) return { kind: "edit", icon: "file-pen", label: m.chat_panel_edited_a_file(), progressLabel: m.activity_editing_a_file() };
   const verbs = new Set(changes.map((change) => change.verb));
@@ -181,7 +166,6 @@ function editActivity(changes: Array<{ path: string; verb: EditVerb }>): ToolAct
     wrote: [m.activity_wrote_target({ target }), m.activity_writing_target({ target }), "file-pen"],
   };
   const [label, progressLabel, icon] = phrasing[verb];
-  // A deleted file has nothing left to open.
   return { kind: "edit", icon, label, progressLabel, files: verb === "deleted" ? undefined : files };
 }
 
@@ -199,7 +183,6 @@ function codexChanges(input: Record<string, unknown>): Array<{ path: string; ver
   return result;
 }
 
-/** User-facing activity inferred from a tool call's structured input. */
 const toolActivities = new WeakMap<ChatPart, { locale: string; activity: ToolActivity }>();
 
 export function toolActivity(part: ChatPart): ToolActivity {
@@ -215,7 +198,6 @@ export function toolActivity(part: ChatPart): ToolActivity {
     activity = plainActivity(part);
   }
 
-  // Stream updates replace parts; weak keys release labels with their transcript.
   toolActivities.set(part, { locale, activity });
   return activity;
 }
@@ -230,7 +212,6 @@ function computeToolActivity(part: ChatPart): ToolActivity {
   const normalizedInput: Record<string, unknown> = { ...input, ...argumentsInput };
   const filePath = inputString(normalizedInput, "filePath", "file_path", "notebookPath", "notebook_path", "path");
   const description = inputString(normalizedInput, "description");
-  // A sub-agent's row is its identity, the same while it runs; liveness is the shimmer.
   const subagent = (label: string): ToolActivity => ({ kind: "agent", icon: "users", label, progressLabel: label });
   if (part.state?.title === "subagent") return subagent(description ?? m.activity_ran_subagent());
   const toolNames = [tool, part.state?.title];
@@ -371,7 +352,6 @@ function computeToolActivity(part: ChatPart): ToolActivity {
         icon: "shrink",
         label: part.state?.status === "error"
           ? m.activity_compacting_failed()
-          // A row left running (the host died mid-compaction) is not a success.
           : part.state?.status === "running"
             ? m.activity_compacting_context()
             : m.activity_compacted_context(),
@@ -395,7 +375,6 @@ const TOOL_ALIASES = new Map([
   ["run_shell_command", "bash"],
   ["agent", "task"],
   ["collabagenttoolcall", "subagent"],
-  // orx's own compaction marker reads as the agents' automatic one.
   ["compacted", "contextcompaction"],
   ["imported", "importedchat"],
   ["subagentactivity", "subagent"],
@@ -405,7 +384,6 @@ const TOOL_ALIASES = new Map([
   ["web_search", "websearch"],
 ]);
 
-/** A tool orx has no words for: an MCP tool by its server, an agent's own titled call, or the tool's name. */
 function otherActivity(tool: string, title: string | undefined, input: Record<string, unknown>, detail: string | null): ToolActivity {
   const mcp = /^mcp__(.+?)__(.+)$/.exec(tool) ?? /^([\w-]+):([\w.-]+)$/.exec(tool);
   if (mcp) {
@@ -443,7 +421,6 @@ function codexWebActivity(input: Record<string, unknown>): ToolActivity {
   return web(m.chat_panel_browsed_the_web(), m.activity_browsing());
 }
 
-/** A call as it reads without the recognizers, for one they trip on: its command, or its tool and what it was given. */
 export function plainActivity(part: ChatPart): ToolActivity {
   const input = part.state?.input ?? {};
   const command = shellBody(inputString(input, "command", "cmd") ?? "").replace(/\s+/g, " ").trim();
@@ -452,7 +429,6 @@ export function plainActivity(part: ChatPart): ToolActivity {
   return otherActivity(part.tool ?? "tool", part.state?.title, input, detail || null);
 }
 
-/** A command named as it was typed, for one no recognizer describes. */
 function ranCommand(command: string): ToolActivity {
   const shown = ltr(command.length > 160 ? `${command.slice(0, 159)}…` : command);
   return { kind: "command", icon: "terminal", label: m.activity_ran_command({ command: shown }), progressLabel: m.activity_running_command({ command: shown }), command };
@@ -465,7 +441,6 @@ function shellActivity(part: ChatPart, input: Record<string, unknown>): ToolActi
   const output = part.state?.output || part.state?.error;
   const background = input.run_in_background === true;
   if (!rawCommand && !commandArgv?.length) {
-    // ACP agents may name the command only in the call's title.
     const titled = part.state?.title ? withVariables(meaningfulCommand(part.state.title)) : "";
     const orx = titled ? orxShellActivity({ command: titled, commandArgv: null, output, completed: part.state?.status === "completed", runIds: [], experimentIds: [], legacyIds: [] }) : null;
     if (orx?.projectProposal || orx?.kind === "project") return orx;
@@ -473,7 +448,6 @@ function shellActivity(part: ChatPart, input: Record<string, unknown>): ToolActi
   }
   const script = shellBody(rawCommand ?? commandArgv?.join(" ") ?? "");
   const { text, bodies } = extractHeredocs(script);
-  // orx's recognizers read the script on one line; steps read it as written, so quoted names keep their spaces.
   const command = withVariables(text.replace(/[\t\r ]+/g, " ").trim());
   const inBackground = (activity: ToolActivity): ToolActivity => background
     ? { ...activity, label: m.activity_in_background({ activity: activity.label }), progressLabel: m.activity_in_background({ activity: activity.progressLabel ?? activity.label }) }
@@ -503,7 +477,6 @@ function shellActivity(part: ChatPart, input: Record<string, unknown>): ToolActi
   });
 }
 
-/** orx's own tools for working with other chats, by any harness's name for them. */
 const ORX_TOOL = /^(?:tool: )?(?:mcp__)?orx(?:__|[:/_])([a-z_]+)$/i;
 const ORX_TOOLS = new Set(["models", "delegate", "subscribe", "unsubscribe", "wait", "status", "read", "chats", "send", "answer"]);
 
@@ -542,10 +515,6 @@ function orxToolActivity(tool: string, input: Record<string, unknown>, output: s
   }
 }
 
-/** The tool of an alphaXiv MCP call: Claude names it `mcp__alphaxiv__x`, Codex
- * `alphaxiv:x` (`orx_alphaxiv:x` when the user configured their own `alphaxiv`),
- * OpenCode `orx_alphaxiv_x`; ACP agents put such a name, or `Tool: alphaxiv/x`,
- * in the title. Anchored so commands and URLs never match. */
 export const ALPHAXIV_TOOL = /^(?:tool: )?(?:mcp__)?(?:orx_)?alphaxiv(?:__|[:/_])([a-z0-9_]+)$/i;
 
 function alphaxivActivity(tool: string, input: Record<string, unknown>): ToolActivity {
@@ -554,9 +523,7 @@ function alphaxivActivity(tool: string, input: Record<string, unknown>): ToolAct
     label,
     progressLabel,
     approvalLabel,
-    // Paper arguments may be full titles, which have no page to link.
     litCall: { kind: "paper", source: "alphaxiv", id: paper && !/\s/.test(paper) ? paper : undefined },
-    // Saving a paper or reading notes on it does not read it.
     paperIds: [],
   });
   const read = (label: string, paper: string | null): ToolActivity => ({
@@ -658,7 +625,6 @@ function alphaxivActivity(tool: string, input: Record<string, unknown>): ToolAct
   }
 }
 
-/** What an alphaXiv write asks to do, naming its folders once `folders` has them. */
 export function alphaxivApprovalLabel(
   tool: string,
   input: Record<string, unknown>,
@@ -688,17 +654,10 @@ export function alphaxivApprovalLabel(
   }
 }
 
-/** Readable one-liner for a Codex sub-agent spawn/activity row, from the
- * collab item fields the backend put in `state.input`. The model-assigned
- * agent name (`nickname`) is the row's identity when present, matching how
- * Claude rows show the task description, with the generic verb phrasing as
- * the fallback. */
 function subagentLine(input: Record<string, unknown>): string {
   const nickname = typeof input.nickname === "string" && input.nickname
     ? input.nickname.replace(/[_-]+/g, " ")
     : "";
-  // Sentence-cased for label-initial use; the bare snake_case name stays
-  // lowercase when composed mid-sentence ("Sent input to audit experiments").
   const nickLabel = nickname && nickname.charAt(0).toUpperCase() + nickname.slice(1);
   if (nickLabel) return nickLabel;
   switch (typeof input.tool === "string" ? input.tool : "") {
@@ -717,8 +676,6 @@ function subagentLine(input: Record<string, unknown>): string {
     case "started":
       return m.activity_subagent_started();
     case "interacted":
-      // Codex's cross-agent interaction marker: in practice, the agent
-      // handing its report up when it finishes.
       return m.activity_agent_reported_back();
     case "interrupted":
       return m.activity_subagent_interrupted();
@@ -726,7 +683,6 @@ function subagentLine(input: Record<string, unknown>): string {
   return m.activity_subagent();
 }
 
-/** The activity as it reads while its call runs. */
 export function activityInProgress(activity: ToolActivity): ToolActivity {
   const label = activity.progressLabel ?? {
     skill: m.activity_loading(),
@@ -743,7 +699,6 @@ export function activityInProgress(activity: ToolActivity): ToolActivity {
   return { ...activity, label, runLabel: activity.runProgressLabel };
 }
 
-/** The verb an approval card leads with for a call it asks about. */
 export function permissionActivityLabel(tool: string | undefined, input: Record<string, unknown> | undefined): string {
   const activity = toolActivity({
     id: "permission-preview",

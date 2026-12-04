@@ -18,9 +18,7 @@ export interface TaskWorkspace {
   filesView: "files" | "changes";
   scope: "agent" | "project";
   panelMax: boolean;
-  /** Last React Flow viewport for the experiments tree, if it was opened. */
   treeViewport?: { x: number; y: number; zoom: number } | null;
-  /** The terminal tab's shell on the server, so a reload returns to it. */
   terminalId?: string;
 }
 
@@ -44,10 +42,10 @@ export interface GlobalWorkspace {
 }
 
 // VLResearch: "research", the Research settings section.
-export const settingsTabs = ["settings", "agents", "compute", "integrations", "openresearch", "instances", "environment", "storage", "project", "research"] as const;
+export const settingsTabs = ["general", "appearance", "settings", "agents", "compute", "integrations", "openresearch", "instances", "environment", "storage", "project", "research"] as const;
 export type SettingsSection = typeof settingsTabs[number];
 /** Sections earlier versions linked to and saved as the last location. */
-const renamedSettingsSections: Record<string, SettingsSection | undefined> = { harnesses: "agents", projects: "integrations" };
+const renamedSettingsSections: Record<string, SettingsSection | undefined> = { harnesses: "agents", projects: "integrations", settings: "general" };
 export const isSettingsSection = (value: unknown): value is SettingsSection =>
   settingsTabs.some((tab) => tab === value);
 
@@ -139,7 +137,6 @@ export function taskLocation(projectId: string, sessionId: string | null, pane?:
 
 export const emptyProjectWorkspace = (): ProjectWorkspace => ({ version: 1, lastTaskId: null, lastLocation: null, tasks: {} });
 
-// ponytail: one serialized writer per mounted workspace; add multi-window coordination only if needed.
 export function createWorkspaceWriter<T>(save: (value: T, unloading: boolean) => Promise<unknown>, onError: (error: unknown) => void) {
   let pending: T | undefined;
   let failed: T | undefined;

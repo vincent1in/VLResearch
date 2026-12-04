@@ -1,5 +1,3 @@
-//! Local implementations of project, experiment, run, and log commands.
-
 use std::time::{Duration, Instant};
 
 use super::{CreateExperimentSpec, DescInput, ProjectEdit, Run, RunListing};
@@ -9,9 +7,6 @@ use crate::local::model::{LocalExperiment, LocalProject};
 use crate::store::{is_db_locked, Store};
 use crate::ExpRunArgs;
 
-/// The local-store plane. `project`/`experiment` carry the row the resolver
-/// already fetched (present for project-/experiment-keyed commands); `id` is the
-/// resolved project/experiment/run id for the run-keyed and re-lookup paths.
 pub struct LocalPlane {
     pub(super) store: Store,
     pub(super) project: Option<LocalProject>,
@@ -20,22 +15,18 @@ pub struct LocalPlane {
 }
 
 impl LocalPlane {
-    /// The resolved project row, or an error when called on a plane built by a
-    /// different keyed resolver.
     pub(crate) fn project(&self) -> Result<&LocalProject> {
         self.project
             .as_ref()
             .ok_or_else(|| anyhow!("internal: local plane missing its project row"))
     }
 
-    /// The resolved experiment row, analogous to `project`.
     fn experiment(&self) -> Result<&LocalExperiment> {
         self.experiment
             .as_ref()
             .ok_or_else(|| anyhow!("internal: local plane missing its experiment row"))
     }
 
-    /// Demo analytics label for a launch, keyed on the experiment's owning project.
     pub(super) fn demo_run_label(&self) -> Option<&'static str> {
         self.experiment
             .as_ref()
@@ -66,7 +57,7 @@ impl LocalPlane {
             .as_deref()
             .filter(|c| !c.trim().is_empty())
         {
-            Some(cmd) => println!("  command: {}", cmd),
+            Some(cmd) => println!("  command: {cmd}"),
             None => println!(
                 "  command: — (not set — `orx project edit {} --run-command '<cmd>'`)",
                 project.id
@@ -126,13 +117,11 @@ impl LocalPlane {
         println!("  id:      {}", project.id);
         println!("  name:    {}", project.name);
         match project.run_command.as_deref() {
-            Some(cmd) => println!("  command: {}", cmd),
+            Some(cmd) => println!("  command: {cmd}"),
             None => println!("  command: — (empty)"),
         }
         Ok(())
     }
-
-    // --- experiment -------------------------------------------------------
 
     pub async fn experiment_status(
         &self,
@@ -211,7 +200,6 @@ impl LocalPlane {
             println!("{}", serde_json::to_string_pretty(&status)?);
             return Ok(());
         }
-        // The run's own line below says its state; an experiment's `agent_status` is never set.
         println!("{}  [local]", exp.display_name());
         println!("  id:       {}", exp.id);
         println!("  branch:   {}", exp.branch_name);
@@ -223,7 +211,7 @@ impl LocalPlane {
                 Some(parent) => {
                     println!("  parent:   {} (branch {})", parent_id, parent.branch_name)
                 }
-                None => println!("  parent:   {}", parent_id),
+                None => println!("  parent:   {parent_id}"),
             },
             None => println!("  parent:   — (root experiment)"),
         }
@@ -310,12 +298,11 @@ impl LocalPlane {
                     println!("  {detail}");
                 }
                 if let Some(sha) = &run.commit_sha {
-                    println!("  commit:   {}", sha);
+                    println!("  commit:   {sha}");
                 }
             }
             None => println!("  last run: — (never run)"),
         }
-        // A forced relaunch can leave an older run live; monitoring alerts send agents here.
         for older in store.list_runs_by_experiment(&exp.id)?.iter().skip(1) {
             let run = Run::from_store(store, older)?;
             if matches!(run.contact, crate::store::Contact::Stopping { .. })
@@ -369,8 +356,6 @@ impl LocalPlane {
     pub async fn launch(&self, mut args: ExpRunArgs) -> Result<()> {
         // VLResearch: pass a probe request on to the gate, and remind about briefs.
         let _vlr_launch = crate::flavor::scope::before_launch(&args.exp_id);
-        // Resolved before validation so e.g. `--host box1` with a default of `ssh` is valid,
-        // and before telemetry records the backend.
         let experiment = self.experiment()?;
         crate::local::apply_compute_default(
             &self.store,
@@ -391,11 +376,8 @@ impl LocalPlane {
             eprintln!("{warning}");
         }
         ApiClient::discover().await?.launch(args).await?;
-        // Key event, fired only on a successful launch. Coarse backend only.
         if backend != "openresearch" {
             crate::telemetry::capture_experiment_started("run", true, Some(&backend));
-            // A launch out of the bundled demo is the clearest signal the demo
-            // converted into real work, so it is counted separately.
             if let Some(label) = self.demo_run_label() {
                 crate::telemetry::capture_demo_experiment_started("run", label);
                 crate::telemetry::capture_first_action("demo", "run_experiment");
@@ -415,7 +397,6 @@ impl LocalPlane {
             .await
     }
 
-    /// One SSE request held until the condition; nothing polls.
     pub async fn wait(&self, deadline: Instant) -> Result<()> {
         let filter = crate::commands::up::api_v2::Filter {
             experiment: self
@@ -434,8 +415,6 @@ impl LocalPlane {
         .map_err(|_| anyhow!("Timed out waiting for the OpenResearch server to start."))??;
         client.wait(filter, deadline).await
     }
-
-    // --- create-experiment ------------------------------------------------
 
     pub async fn create_experiment(&self, spec: CreateExperimentSpec) -> Result<()> {
         let store = &self.store;
@@ -495,7 +474,7 @@ impl LocalPlane {
             }
         }
 
-        println!("\u{2713} Created local {} experiment", kind);
+        println!("\u{2713} Created local {kind} experiment");
         if defaulted_to_root {
             let root = parent_exp.as_ref().unwrap();
             println!("  parent:  {} (project root, defaulted)", root.id);
@@ -524,10 +503,6 @@ impl LocalPlane {
     }
 }
 
-/// The status line's progress: `[<percent>%  ][<phase> · ]step <done>[ of <of>]`. A run with
-/// several detected bars has no whole-run percentage.
-/// The run's monitor as `orx up` serves it, at the `rev` the page shows; read from the store
-/// and the run's signals when no server is running, which publishes nothing.
 async fn run_monitor(store: &Store, run: &crate::store::StoredRun) -> Result<serde_json::Value> {
     use crate::commands::remote_host::{canonical_data_dir, ServerDescriptor};
     let server = match ServerDescriptor::agent_session(
@@ -544,7 +519,6 @@ async fn run_monitor(store: &Store, run: &crate::store::StoredRun) -> Result<ser
             .await;
         match response {
             Ok(response) if response.status().is_success() => return Ok(response.json().await?),
-            // An older server has no monitors to serve.
             Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {}
             Ok(response) => eprintln!(
                 "orx up could not serve run {}'s monitor ({}); reading it from disk.",
@@ -594,7 +568,6 @@ fn warn_unreachable_trackio(store: &Store, project_id: &str, backend: &str) -> R
             "warning: {} is {url}, which a {backend} run may not reach, so its Trackio metrics may not arrive. Save an address the remote machine can reach.",
             trackio::SERVER_URL
         ),
-        // Only for someone already using Trackio, so non-users see no noise.
         Target::Local if trackio::used_locally() => eprintln!(
             "warning: no {} or {} is saved, so this {backend} run's Trackio metrics stay on that machine and orx will not show them.",
             trackio::SPACE_ID,
@@ -612,16 +585,12 @@ fn note_db_locked(notified: &mut bool) {
     }
 }
 
-/// Lock wait for the next store call: the connection default, shrunk to the
-/// time left before `deadline` so one blocked operation can't overshoot it.
 pub(crate) fn busy_timeout_left(deadline: Instant) -> Duration {
     deadline
         .saturating_duration_since(Instant::now())
         .min(crate::store::BUSY_TIMEOUT)
 }
 
-/// Run `attempt`, retrying while the store reports a transient lock, until
-/// `deadline` — after which it reports the wait's usual timeout error.
 pub(crate) async fn retry_on_db_lock<T>(
     mut attempt: impl FnMut() -> Result<T>,
     interval: Duration,
@@ -633,7 +602,6 @@ pub(crate) async fn retry_on_db_lock<T>(
             Err(error) if is_db_locked(&error) => note_db_locked(&mut notified),
             Err(error) => return Err(error),
             Ok(value) => {
-                // An attempt that finished only after the deadline timed out.
                 sleep_until_or_timeout(Duration::ZERO, deadline).await?;
                 return Ok(value);
             }
@@ -681,10 +649,6 @@ impl ApiClient {
             .bearer_auth(&self.server.token)
     }
 
-    /// Sends a request, waiting out a restarting server: a request refused before it was sent,
-    /// or turned away by a server on its way out, goes to whichever server answers next, for up
-    /// to [`RELAUNCH_WAIT`] or until `deadline`. One the connection dropped after sending is sent
-    /// again only when `repeatable`, since the server may have acted on it.
     async fn send_waiting(
         &self,
         repeatable: bool,
@@ -952,9 +916,6 @@ impl ApiClient {
         Ok(())
     }
 
-    /// Follows `filter` until a run it waits for ends, or fails at `deadline` with what it was
-    /// waiting on: a server to reach, or a state change. The deadline covers every step,
-    /// rediscovery and response headers included.
     pub async fn wait(
         &self,
         filter: crate::commands::up::api_v2::Filter,
@@ -1122,7 +1083,6 @@ impl ApiClient {
 
     pub async fn logs(&self, id: &str, follow: bool) -> Result<()> {
         let result = self.logs_to(id, follow, &mut std::io::stdout()).await;
-        // Of this call's I/O, only writing stdout can break a pipe.
         if let Err(error) = &result {
             if error
                 .downcast_ref::<std::io::Error>()

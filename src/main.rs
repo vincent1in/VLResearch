@@ -1,23 +1,11 @@
-//! OpenResearch CLI (`orx`) — Rust port entry point.
-//!
-//! A clap-derive command tree mirroring the USAGE
-//! block, dispatched from an async `tokio::main`. Each subcommand routes to one
-//! module fn in `commands::<name>`. The six fs verbs (read/write/str-replace/
-//! ls/grep/rm) all route into `commands::fs`.
-//!
-//! Error handling: command fns return `anyhow::Result<()>`. `main` prints the
-//! error's `Display` to stderr and exits 1 — matching the TS
-//! `main().catch(err => { console.error(err.message); process.exit(1) })`.
-
 mod alphaxiv;
 mod browser;
-mod editors;
-// DTOs faithfully mirror every API wire field; not all are read by the CLI yet.
 #[allow(dead_code)]
 mod client;
 mod commands;
 mod compute;
 mod config;
+mod editors;
 mod engine;
 mod error;
 mod file_lock;
@@ -27,7 +15,6 @@ mod folder_picker;
 mod invocation;
 mod jobs;
 mod keep;
-// Local mode (`orx up`): builds out across stages; not all of it is wired yet.
 #[allow(dead_code)]
 mod local;
 mod net;
@@ -51,8 +38,6 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     disable_help_subcommand = true
 )]
 struct Cli {
-    // Optional so a bare `orx` prints USAGE to stdout and exits 0 (like the TS
-    // `if (!command) { console.log(USAGE); return; }`) instead of clap's exit-2.
     #[command(subcommand)]
     command: Option<Command>,
 
@@ -130,6 +115,9 @@ enum Command {
 
     /// Print the instructions every OpenResearch agent follows, or propose new ones from a chat.
     Instructions(InstructionsArgs),
+
+    /// Interact with the active OpenResearch swarm board from an agent chat.
+    Swarm(SwarmArgs),
 
     /// Install the OpenResearch skill into local coding agents (Claude Code, Codex, OpenCode, Cursor, Antigravity).
     #[command(name = "install-skills")]
@@ -888,8 +876,6 @@ pub struct ExpRunArgs {
     pub caller_compute_settings: Option<crate::commands::up::LaunchSettings>,
 }
 
-/// Markers the native agent CLIs export to their shells; nested agents are `unknown`.
-/// Antigravity exports none.
 pub(crate) fn agent_origin() -> Option<String> {
     let found: Vec<_> = [
         ("CLAUDECODE", "claude-code"),
@@ -918,7 +904,6 @@ impl ExpRunArgs {
             .or_else(|| (!self.forwarded).then(|| std::env::var("ORX_INVOCATION_CONTEXT").ok())?);
         let identity: Option<crate::store::InvocationIdentity> = match context {
             Some(json) => Some(serde_json::from_str(&json)?),
-            // Codex exports only its thread id to shells; that thread's running turn invoked us.
             None if !self.forwarded && self.launching_chat_session().is_some() => {
                 std::env::var("CODEX_THREAD_ID")
                     .ok()
@@ -1050,6 +1035,44 @@ pub enum InstructionsCommand {
 }
 
 #[derive(Args, Debug)]
+pub struct SwarmArgs {
+    #[command(subcommand)]
+    pub command: SwarmCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SwarmCommand {
+    /// Read posts from the swarm board (defaults to posts after your last read).
+    Read {
+        #[arg(long)]
+        after: Option<i64>,
+        #[arg(long)]
+        limit: Option<u64>,
+    },
+    /// Post a message to the swarm board.
+    Post {
+        /// Optional structured signal for the Director (`breakthrough`, `blocker`, or `director`).
+        #[arg(long)]
+        signal: Option<String>,
+        #[arg(required = true, num_args = 1..)]
+        body: Vec<String>,
+    },
+    /// Reply to a specific post id on the swarm board.
+    Reply {
+        post_id: i64,
+        #[arg(required = true, num_args = 1..)]
+        body: Vec<String>,
+    },
+    /// Set your one-line status on the swarm roster.
+    Status {
+        #[arg(required = true, num_args = 1..)]
+        status: Vec<String>,
+    },
+    /// Show all swarm members and their current state.
+    Who,
+}
+
+#[derive(Args, Debug)]
 pub struct InstallSkillsArgs {
     /// Which agent(s) to install into: `claude`, `codex`, `opencode`, `cursor`,
     /// `antigravity`, or `all`. Defaults to every agent already set up on this machine.
@@ -1114,7 +1137,6 @@ pub enum FeedbackKind {
     Frustration,
 }
 
-/// Which corpus a literature command searches or reads from.
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 #[value(rename_all = "lower")]
 pub enum LitSource {
@@ -1129,9 +1151,6 @@ pub enum LitSource {
 }
 
 impl LitSource {
-    /// Lowercase wire name used to enforce against the Settings disable-set.
-    /// Matches the `--source` flag values (clap `rename_all = "lower"`) and the
-    /// `LitHit.source` JSON labels.
     pub fn as_str(&self) -> &'static str {
         match self {
             LitSource::Alphaxiv => "alphaxiv",
@@ -1141,7 +1160,6 @@ impl LitSource {
         }
     }
 
-    /// Human-facing name for error/UI text.
     pub fn display_name(&self) -> &'static str {
         match self {
             LitSource::Alphaxiv => "alphaXiv",
@@ -1305,7 +1323,6 @@ fn main() {
     commands::up::flush_stderr();
 }
 
-// Desktop app mode blocks the main thread while the dashboard runs on worker threads.
 #[tokio::main]
 async fn run_cli() {
     #[cfg(all(target_os = "macos", debug_assertions))]
@@ -1351,20 +1368,13 @@ async fn run_cli() {
         install_panic_reporter();
         updates::remove_retired_exes();
     }
-    // Double-clicked as the macOS .app? Enter GUI app mode (Dock icon, dashboard
-    // server, window) instead of parsing CLI args. Also require an empty argv so
-    // the bundled binary stays usable as a CLI (`…/MacOS/OpenResearch up`), since
-    // the bundle itself launches it with no arguments. See commands::app.
     #[cfg(target_os = "macos")]
     if commands::app::launched_as_app_bundle() && std::env::args_os().len() == 1 {
-        // Shell hydration may change XDG_CONFIG_HOME; settle it before telemetry or the lifecycle lock.
         commands::app::hydrate_shell_env().await;
         telemetry::set_flag(false);
         commands::app::run().await;
         return;
     }
-    // Started by the Windows app's launcher, OpenResearch.exe, or the Linux
-    // AppImage's AppRun. See commands::app.
     #[cfg(all(desktop_app, not(target_os = "macos")))]
     if commands::app::launched_with_app_arg() {
         telemetry::set_flag(std::env::var_os(commands::app::APP_NO_TELEMETRY_ENV).is_some());
@@ -1397,7 +1407,7 @@ async fn run_cli() {
             let commands = command
                 .get_subcommands()
                 .filter(|command| !command.is_hide_set())
-                .map(|command| command.get_name())
+                .map(clap::Command::get_name)
                 .collect::<Vec<_>>()
                 .join(", ");
             let hint = format!("Available commands: {commands}. Run `{path} --help` for usage.");
@@ -1410,14 +1420,12 @@ async fn run_cli() {
         }
         error.exit()
     });
-    // Double-clicked from Explorer: open the desktop app instead of a console session.
     #[cfg(windows)]
     if cli.command.is_none() && owns_its_console() {
         relaunch_as_app(cli.no_telemetry);
         return;
     }
     let Some(command) = cli.command else {
-        // Bare `orx`: print the command overview to stdout and exit 0.
         use clap::CommandFactory;
         Cli::command().print_help().ok();
         return;
@@ -1433,15 +1441,6 @@ async fn run_cli() {
     if ends_with_its_stdout(&command) {
         output::end_when_stdout_closes();
     }
-    // Outdated-version warning (skipped for the commands that manage updates
-    // themselves). `start` prints the cached warning to stderr *now*,
-    // before the command runs, so it shows even for commands that
-    // `std::process::exit` on their own (e.g. the "not logged in" path) instead
-    // of returning here. Never touches stdout or the exit code. Silence it with
-    // ORX_NO_UPDATE_CHECK / NO_UPDATE_NOTIFIER.
-    // `plan-gate` is a per-tool-call hook body (fires on every Bash call during
-    // plan mode): it must stay fast and touch neither stdout nor the network, so
-    // skip the update check and telemetry and run it directly.
     if matches!(command, Command::InvocationGate) {
         // Older Claude settings files still invoke this hook.
         return;
@@ -1456,9 +1455,6 @@ async fn run_cli() {
         }
         return;
     }
-    // `orx mcp` is the agent's stdio MCP child for the turn: stdout is the MCP
-    // channel (nothing else may write to it) and startup must be instant or
-    // Claude times the server out — skip the update check and telemetry.
     if matches!(command, Command::AntigravityGate) {
         if let Err(error) = commands::mcp::run_antigravity().await {
             eprintln!("orx antigravity-gate: {error}");
@@ -1475,7 +1471,6 @@ async fn run_cli() {
     }
     if matches!(command, Command::Mcp) {
         if let Err(err) = commands::mcp::run().await {
-            // stderr only; a failed bridge degrades plan mode, never the CLI.
             eprintln!("orx mcp: {err}");
             std::process::exit(1);
         }
@@ -1505,14 +1500,8 @@ async fn run_cli() {
         command,
         Command::Version(_) | Command::Update(_) | Command::Delete(_) | Command::Feedback(_)
     ))
-    // `orx up` updates from its own periodic pass, once it holds the backend lock that defers it.
     .then(|| updates::UpdateWarning::start(!matches!(command, Command::Up(_))));
 
-    // Anonymous usage analytics. Record the flag process-globally so command
-    // modules can fire events without threading it through, then fire the
-    // per-invocation event *before* dispatch so commands that exit on their own
-    // (e.g. the "not logged in" path) are still counted. Opt out with
-    // --no-telemetry or `orx telemetry off`.
     telemetry::set_flag(cli.no_telemetry);
     let session = telemetry::TelemetrySession::start(
         should_capture_command(&command).then(|| command_name(&command)),
@@ -1529,8 +1518,7 @@ async fn run_cli() {
     session.finish(result.is_ok()).await;
 
     if let Err(err) = result {
-        // Match the TS: print only the message, exit 1.
-        eprintln!("{}", err);
+        eprintln!("{err}");
         show_error_dialog(&err.to_string());
         // sysexits' EX_TEMPFAIL: the app's sign-in dialog says to try again in a moment.
         let code = if err.is::<client::AlphaXivUnavailable>() {
@@ -1543,7 +1531,6 @@ async fn run_cli() {
     }
 }
 
-/// Explorer gives a double-clicked exe a console of its own, which closes when it exits.
 #[cfg(windows)]
 fn owns_its_console() -> bool {
     use windows_sys::Win32::System::Console::GetConsoleProcessList;
@@ -1554,8 +1541,6 @@ fn owns_its_console() -> bool {
     count == 1
 }
 
-/// Restarts as `orx app` in a console no one sees, as OpenResearch.exe does, so
-/// the console Explorer opened closes when this process exits.
 #[cfg(windows)]
 fn relaunch_as_app(no_telemetry: bool) {
     use std::os::windows::process::CommandExt;
@@ -1568,7 +1553,6 @@ fn relaunch_as_app(no_telemetry: bool) {
             app.env(commands::app::APP_NO_TELEMETRY_ENV, "1");
         }
         app.arg(commands::app::APP_ARG)
-            // Inherited handles would tie the app to Explorer's console.
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1585,12 +1569,10 @@ fn relaunch_as_app(no_telemetry: bool) {
     }
 }
 
-/// A double-clicked exe's console closes with it, so repeat the error in a dialog.
 #[cfg(windows)]
 fn show_error_dialog(message: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
-    // orx's own children (the updater, the window's server) also own a console no one sees.
     let double_clicked = std::env::args_os().len() == 1 && owns_its_console();
     if !double_clicked && !commands::app::launched_with_app_arg() {
         return;
@@ -1623,8 +1605,6 @@ fn show_error_dialog(message: &str) {
         .output();
 }
 
-/// A launcher-started AppImage has no terminal to read, so show the error with
-/// whichever desktop's dialog tool is installed, as the folder picker does.
 #[cfg(all(desktop_app, target_os = "linux"))]
 fn show_error_dialog(message: &str) {
     if !commands::app::launched_with_app_arg() {
@@ -1650,7 +1630,6 @@ fn show_error_dialog(message: &str) {
 #[cfg(not(any(windows, target_os = "macos", all(desktop_app, target_os = "linux"))))]
 fn show_error_dialog(_message: &str) {}
 
-/// Main thread only: a worker's panic has a running dashboard to report through.
 #[cfg(windows)]
 fn install_panic_reporter() {
     let inner = std::panic::take_hook();
@@ -1662,8 +1641,6 @@ fn install_panic_reporter() {
     }));
 }
 
-/// Servers, protocol children and per-call hooks outlive a closed stdout; every other
-/// command ends with it, as `orx runs | head` expects.
 fn ends_with_its_stdout(command: &Command) -> bool {
     !matches!(
         command,
@@ -1691,8 +1668,6 @@ fn should_capture_command(command: &Command) -> bool {
     )
 }
 
-/// A stable, PII-free event label for each command, decoupled from the enum
-/// variant name so renames don't silently break analytics continuity.
 fn command_name(command: &Command) -> &'static str {
     match command {
         #[cfg(all(desktop_app, target_os = "linux"))]
@@ -1717,6 +1692,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Skills(_) => "skills",
         Command::Templates(_) => "templates",
         Command::Instructions(_) => "instructions",
+        Command::Swarm(_) => "swarm",
         Command::InstallSkills(_) => "install-skills",
         Command::Discover(_) => "discover",
         Command::Paper(_) => "paper",
@@ -1749,7 +1725,7 @@ async fn dispatch(command: Command) -> error::Result<()> {
     let lifecycle_lock = uses_lock.then(store::open_lifecycle_lock).transpose()?;
     let _lifecycle_guard = lifecycle_lock
         .as_ref()
-        .map(|lock| lock.read())
+        .map(fd_lock::RwLock::read)
         .transpose()?;
 
     match command {
@@ -1782,6 +1758,7 @@ async fn dispatch(command: Command) -> error::Result<()> {
         Command::Skills(args) => commands::library::skills(args),
         Command::Templates(args) => commands::library::templates(args),
         Command::Instructions(args) => commands::instructions::run(args).await,
+        Command::Swarm(args) => commands::swarm::run(args).await,
         Command::InstallSkills(args) => commands::install_skills::run(args).await,
         Command::Discover(args) => commands::discover::run(args).await,
         Command::Paper(args) => commands::paper::run(args).await,
@@ -1802,7 +1779,6 @@ async fn dispatch(command: Command) -> error::Result<()> {
         Command::Telemetry(args) => commands::telemetry::run(args).await,
         Command::Feedback(args) => commands::feedback::run(args).await,
         Command::Milestone(args) => commands::milestone::run(args).await,
-        // Handled before dispatch (fast path, no telemetry/update check).
         Command::PlanGate => commands::plan_gate::run().await,
         Command::InvocationGate => unreachable!("handled before dispatch"),
         Command::Mcp => commands::mcp::run().await,
@@ -1826,6 +1802,7 @@ fn command_uses_lifecycle_lock(command: &Command) -> bool {
             | Command::Agents(_)
             | Command::InstallSkills(_)
             | Command::Instructions(_)
+            | Command::Swarm(_)
             | Command::Discover(_)
             | Command::Paper(_)
             | Command::Version(_)

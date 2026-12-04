@@ -1,17 +1,12 @@
 use super::*;
 
-/// What a run's backend charges per unit of running time, read when the run launched, or at
-/// today's price for a run that finished before orx read prices. A later price change never
-/// rewrites it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Quote {
     pub amount_micros: u64,
     pub per: Per,
     pub currency: String,
-    /// Where the price came from, such as `huggingface.co`.
     pub source: String,
-    /// Unix millis.
     pub quoted_at: i64,
 }
 
@@ -31,45 +26,33 @@ impl Per {
     }
 }
 
-/// A run on a backend that bills for running time, as spend reads it.
 pub(crate) struct BilledRun {
+    pub id: String,
     pub backend: String,
+    pub created_at: i64,
     pub finished: bool,
-    /// Unix millis; None until the payload runs.
     pub started_at: Option<i64>,
-    /// Unix millis; for a finished run, its end or its last update.
     pub ended_at: Option<i64>,
-    /// None when the price couldn't be read, or was stored in a form this version can't read.
     pub quote: Option<Quote>,
-    /// What the provider billed for the whole run, which replaces the quote's estimate.
     pub billed: Option<Cost>,
 }
 
-/// A finished run whose provider bill hasn't been read.
 pub(crate) struct UnbilledRun {
     pub id: String,
-    /// The launch's `options.app`, the Modal app it ran in.
     pub app: Option<String>,
-    /// Unix millis.
     pub created_at: i64,
-    /// Unix millis; its end or its last update.
     pub ended_at: i64,
 }
 
-/// One usage sample as spend reads it.
 pub(crate) struct SpentSample {
     pub harness: String,
-    /// The chat's agent profile when it still runs this agent; None for the user's own sign-in,
-    /// an agent the chat switched away from, or a chat that is gone.
     pub profile: Option<String>,
-    /// `YYYY-MM-DD` in local time.
     pub day: String,
     pub usage: TokenUsage,
     pub cost: Option<Cost>,
 }
 
 impl Store {
-    /// Records the run's quote unless it already has one.
     pub(crate) fn record_run_price(&self, run_id: &str, quote: &Quote) -> Result<bool> {
         Ok(self.conn.execute(
             "UPDATE runs SET price_json = ?2 WHERE id = ?1 AND price_json IS NULL",
@@ -77,7 +60,6 @@ impl Store {
         )? > 0)
     }
 
-    /// Records what the run's provider billed unless that is already recorded.
     pub(crate) fn record_run_bill(&self, run_id: &str, billed: &Cost) -> Result<bool> {
         Ok(self.conn.execute(
             "UPDATE runs SET billed_json = ?2 WHERE id = ?1 AND billed_json IS NULL",
@@ -85,7 +67,6 @@ impl Store {
         )? > 0)
     }
 
-    /// Finished runs of `kind` that ended at or after `since` and have no bill yet.
     pub(crate) fn unbilled_runs(&self, kind: &str, since: i64) -> Result<Vec<UnbilledRun>> {
         let mut statement = self.conn.prepare(
             "SELECT id, status, json_extract(launch_spec, '$.options.app'), created_at,
@@ -115,7 +96,6 @@ impl Store {
         Ok(runs)
     }
 
-    /// Finished runs of `kinds` that ran and have no price.
     pub(crate) fn unpriced_finished(&self, kinds: &[&str]) -> Result<Vec<String>> {
         let mut statement = self.conn.prepare(
             "SELECT id, status FROM runs
@@ -135,7 +115,6 @@ impl Store {
         Ok(runs)
     }
 
-    /// The launch intent of a run that has no price yet.
     pub(crate) fn unpriced_launch(&self, run_id: &str) -> Result<Option<LaunchSpec>> {
         let launch: Option<String> = self
             .conn
@@ -149,7 +128,6 @@ impl Store {
         Ok(launch.map(|json| serde_json::from_str(&json)).transpose()?)
     }
 
-    /// Runs on `backends` still running at or after `since`, or only the ones `chat` launched.
     pub(crate) fn billed_runs(
         &self,
         backends: &[&str],
@@ -157,8 +135,8 @@ impl Store {
         chat: Option<&str>,
     ) -> Result<Vec<BilledRun>> {
         let mut statement = self.conn.prepare(
-            "SELECT kind, status, started_at, COALESCE(ended_at, updated_at), price_json, billed_json FROM (
-                 SELECT COALESCE(json_extract(launch_spec, '$.kind'),
+            "SELECT id, kind, created_at, status, started_at, COALESCE(ended_at, updated_at), price_json, billed_json FROM (
+                 SELECT id, created_at, COALESCE(json_extract(launch_spec, '$.kind'),
                                  json_extract(backend_json, '$.handle.descriptor.kind'),
                                  json_extract(backend_json, '$.kind')) AS kind,
                         status, started_at, ended_at, updated_at, price_json, billed_json,
@@ -174,19 +152,23 @@ impl Store {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             },
         )?;
         let mut runs = Vec::new();
         for row in rows {
-            let (backend, status, started_at, ended_at, price, billed) = row?;
+            let (id, backend, created_at, status, started_at, ended_at, price, billed) = row?;
             let finished = crate::local::is_terminal(&status);
             runs.push(BilledRun {
+                id,
                 backend,
+                created_at,
                 finished,
                 started_at,
                 ended_at: ended_at.filter(|_| finished),
@@ -197,8 +179,6 @@ impl Store {
         Ok(runs)
     }
 
-    /// Usage samples recorded in `[from, to)`. A sample from before samples had a time takes its
-    /// turn's.
     pub(crate) fn spent_samples(&self, from: i64, to: i64) -> Result<Vec<SpentSample>> {
         let mut statement = self.conn.prepare(
             "SELECT s.harness, date(s.recorded_at / 1000, 'unixepoch', 'localtime'),
@@ -249,7 +229,6 @@ impl Store {
         Ok(samples)
     }
 
-    /// The machine's local date `offset` days from `now`, and the Unix millis of its midnight.
     pub(crate) fn local_day(&self, now: i64, offset: i64) -> Result<(String, i64)> {
         let shift = format!("{offset} days");
         Ok(self.conn.query_row(

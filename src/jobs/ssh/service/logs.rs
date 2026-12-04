@@ -142,7 +142,6 @@ fn persist(
         .truncate(false)
         .write(true)
         .open(&path)?;
-    // Discard bytes written before a crash whose cursor was never committed.
     file.set_len(cursor.bytes)?;
     file.seek(SeekFrom::Start(cursor.bytes))?;
     file.write_all(&bytes)?;
@@ -271,12 +270,12 @@ pub(crate) fn open_current(base: PathBuf) -> Result<(std::fs::File, PathBuf, u64
             Err(error) => return Err(error.into()),
         };
     let (path, size) = if let Some(cursor) = engine_cursor {
-        (paths.base.clone(), cursor.offset)
+        (paths.base, cursor.offset)
     } else {
         match load(&paths.cursor())? {
             Some(cursor) => (paths.version(&cursor.generation)?, cursor.bytes),
             None => {
-                let path = paths.base.clone();
+                let path = paths.base;
                 let size = std::fs::metadata(&path)?.len();
                 (path, size)
             }

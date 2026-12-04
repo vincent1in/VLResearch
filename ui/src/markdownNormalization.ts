@@ -143,7 +143,6 @@ function looksLikeNumberLedMath(content: string, amountLength: number): boolean 
   return /^[A-Za-z][A-Za-z0-9]*$/.test(remainder);
 }
 
-/** Escape legacy currency markers without mutating stored transcript content. */
 export function normalizeCurrencyDollars(
   text: string,
   { predictMath = false }: NormalizationOptions = {},
@@ -230,7 +229,6 @@ export function normalizeCurrencyDollars(
   return normalized;
 }
 
-/** The prose between opaque regions `source[start, end)`, normalized. */
 function normalizeProse(source: string, start: number, end: number, options: NormalizationOptions): string {
   const startsLine = start === 0 || source[start - 1] === "\n";
   const endsLine = end === source.length || source[end] === "\n";
@@ -241,8 +239,6 @@ function normalizeProse(source: string, start: number, end: number, options: Nor
         .map((source) => `<${source}>`)
         .join(" "))
     .replace(/\\\[([\s\S]+?)\\\]/g, (_, inner: string) => `$$${inner}$$`)
-    // `$$x$$` alone on its line is display math; remark-math only treats `$$` on its own lines as a block.
-    // A match touching either end of the fragment shares its line with an opaque region, so it is not alone.
     .replace(/^([ \t]*)\$\$([^\n$]+?)\$\$[ \t]*$/gm, (match, indent: string, inner: string, offset: number) =>
       (offset === 0 && !startsLine) || (offset + match.length === end - start && !endsLine)
         ? match
@@ -257,23 +253,68 @@ function normalizeProse(source: string, start: number, end: number, options: Nor
   return normalizeCurrencyDollars(normalizedMath, options);
 }
 
-/** Normalize citations, math, and legacy currency while leaving code and mention tags opaque. */
+const GFM_TABLE_DELIM = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*(?::?-{3,}:?\s*\|?)?\s*$/;
+
+function separateTableTrailingProse(text: string): string {
+  if (!text.includes("|")) return text;
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let inTable = false;
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trimStart();
+    if (fenceChar) {
+      out.push(line);
+      if (trimmed.startsWith(fenceChar.repeat(fenceLen)) && trimmed.slice(fenceLen).trim() === "") {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const openFence = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (openFence) {
+      inTable = false;
+      fenceChar = openFence[1][0];
+      fenceLen = openFence[1].length;
+      out.push(line);
+      continue;
+    }
+
+    if (inTable) {
+      if (trimmed === "") {
+        inTable = false;
+      } else if (!line.includes("|")) {
+        out.push("");
+        inTable = false;
+      }
+    } else if (i > 0 && GFM_TABLE_DELIM.test(line) && lines[i - 1].includes("|")) {
+      inTable = true;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
 export function normalizeMarkdownForRendering(
   text: string,
   options: NormalizationOptions = {},
 ): string {
+  const source = separateTableTrailingProse(text);
   let normalized = "";
   let proseStart = 0;
   let index = 0;
 
-  while (index < text.length) {
+  while (index < source.length) {
     let opaqueEnd: number | null = null;
-    if (isFenceStart(text, index)) {
-      opaqueEnd = fencedRegionEnd(text, index);
-    } else if (text[index] === "`" && !isEscaped(text, index)) {
-      opaqueEnd = inlineCodeRegionEnd(text, index, options.predictMath === true);
-    } else if (text[index] === "<") {
-      opaqueEnd = mentionRegionEnd(text, index, options.predictMath === true);
+    if (isFenceStart(source, index)) {
+      opaqueEnd = fencedRegionEnd(source, index);
+    } else if (source[index] === "`" && !isEscaped(source, index)) {
+      opaqueEnd = inlineCodeRegionEnd(source, index, options.predictMath === true);
+    } else if (source[index] === "<") {
+      opaqueEnd = mentionRegionEnd(source, index, options.predictMath === true);
     }
 
     if (opaqueEnd == null) {
@@ -281,12 +322,12 @@ export function normalizeMarkdownForRendering(
       continue;
     }
 
-    normalized += normalizeProse(text, proseStart, index, options);
-    normalized += text.slice(index, opaqueEnd);
+    normalized += normalizeProse(source, proseStart, index, options);
+    normalized += source.slice(index, opaqueEnd);
     index = opaqueEnd;
     proseStart = opaqueEnd;
   }
 
-  normalized += normalizeProse(text, proseStart, text.length, options);
+  normalized += normalizeProse(source, proseStart, source.length, options);
   return normalized;
 }

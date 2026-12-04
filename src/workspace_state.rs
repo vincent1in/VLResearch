@@ -39,7 +39,6 @@ pub struct TaskWorkspace {
     panel_max: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tree_viewport: Option<TreeViewport>,
-    /// The page's id for the task's project terminal, so a reload finds the same shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     terminal_id: Option<String>,
 }
@@ -196,7 +195,6 @@ impl Pane {
     }
 }
 
-/// A terminal id the page chose: a UUID or anything of its alphabet.
 pub fn valid_terminal_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
@@ -207,7 +205,10 @@ pub fn valid_terminal_id(id: &str) -> bool {
 impl WorkspaceState {
     pub fn validate(&self) -> Result<()> {
         if self.version != 1
-            || self.last_task_id.as_ref().is_some_and(|id| id.is_empty())
+            || self
+                .last_task_id
+                .as_ref()
+                .is_some_and(std::string::String::is_empty)
             || !self.last_location.as_deref().is_none_or(valid_location)
             || self.tasks.iter().any(|(id, task)| {
                 id.is_empty()
@@ -261,7 +262,6 @@ impl GlobalWorkspaceState {
     }
 }
 
-/// Percent-decodes `part`, rejecting a malformed escape as the UI's decoder does.
 fn decode(part: &str) -> Option<std::borrow::Cow<'_, str>> {
     let well_formed = part.split('%').skip(1).all(|escape| {
         escape
@@ -301,7 +301,9 @@ fn valid_location(location: &str) -> bool {
                 && decode(tab).is_some_and(|tab| {
                     matches!(
                         tab.as_ref(),
-                        "settings"
+                        "general"
+                            | "appearance"
+                            | "settings"
                             | "agents"
                             | "integrations"
                             | "harnesses"

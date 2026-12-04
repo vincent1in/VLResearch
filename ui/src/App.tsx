@@ -92,6 +92,7 @@ import {
   type Run,
   type ChatMessage,
   type ChatSearchHit,
+  type SwarmDetail,
 } from "./api";
 import { WorkspaceTools } from "./components/WorkspaceTools";
 import { ProjectTerminal } from "./components/ProjectTerminal";
@@ -112,6 +113,11 @@ import { FileViewer, type FileScrollPosition } from "./components/FileViewer";
 import { confirmFileDiscard, FileBufferSession } from "./fileSync";
 import { RailHeader, SidebarToggle } from "./components/Header";
 import { UpdateBanner, useUpdateStatus } from "./components/UpdateBanner";
+import { DirectorCheckinBar } from "./components/swarm/DirectorCheckinBar";
+import type { SwarmLaunchRequest } from "./components/swarm/SwarmProposalDock";
+import { SwarmBoardView } from "./components/swarm/SwarmBoardView";
+import { SwarmDock } from "./components/swarm/SwarmDock";
+import { SwarmIcon } from "./components/swarm/SwarmIcon";
 import { DesktopAppBanner } from "./components/DesktopAppBanner";
 import { AnnouncementBanner } from "./components/AnnouncementBanner";
 import { OfflineBanner } from "./components/OfflineBanner";
@@ -132,8 +138,22 @@ import { appHotkeys, tabJumpHotkeys } from "./hotkeys";
 import { Button, IconButton, MenuItem, SEGMENTED_CLASS_NAME, showAlert, Spinner, Tooltip } from "./components/ui";
 import { TabBody } from "./components/layout/TabBody";
 import { WorkspaceConnection } from "./components/WorkspaceConnection";
+import { useMachines } from "./machineSelection";
 import { delegateModelLabel } from "./delegates";
 import { useModelName } from "./components/pickerAgents";
+import type { SwarmMember } from "./api";
+import { AgentShapeMark } from "./components/swarm/AgentShapeMark";
+import {
+  SwarmBoardContext,
+  findSwarmPostInTranscript,
+  type SwarmBoardContextValue,
+  type SwarmPostJumpTarget,
+} from "./components/swarm/SwarmBoardContext";
+import { SwarmMentions } from "./components/swarm/MentionChip";
+import { asAgentShape, memberToneClasses } from "./components/swarm/swarmConfig";
+
+type SwarmTab = { key: string; swarmId: string; member: SwarmMember | null };
+const SWARM_BOARD_TAB = "swarm:board";
 
 const EMPTY_STATE_CLASS_NAME = [
   "empty-state absolute inset-0 flex flex-col items-center",
@@ -144,19 +164,10 @@ const EMPTY_STATE_CLASS_NAME = [
   "[&_p.empty-state-hint]:text-lg [&_p.empty-state-hint]:text-subtext",
 ].join(" ");
 
-/** Escape a string for literal use inside a RegExp. */
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// Map a path an agent reported to a right-pane file tab. An artifact path under
-// the compatibility <data dir>/files/<slug>/ layout is stripped to a relative
-// path and tagged source:"artifacts". Otherwise it's a repo/worktree path stripped to
-// repo-relative, keeping the session id when it points into a per-session
-// worktree. Relative paths name files in the click context's checkout and
-// inherit `contextSessionId`; the regex fallbacks encode the
-// managed storage layouts from src/local/git.rs:
-// worktrees/<project-id>/<session>/… and the legacy repos/<owner>/<repo>/….
 function parseFilePath(
   rawPath: string,
   repoPath?: string,
@@ -172,8 +183,6 @@ function parseFilePath(
     path = path.slice("artifacts/".length);
     return path ? { path, source: "artifacts" } : null;
   }
-  // A home-anchored path (`~` or `~/…`) is disk, never a repo file — the backend
-  // expands the `~`, so hand it over verbatim.
   if (path === "~" || path.startsWith("~/") || isWindowsDrivePath(path)) return { path, source: "abs" };
   // `path` relative to `base` (`""` when equal), else null. macOS symlinks
   // `/tmp`→`/private/tmp` and `/var`→`/private/var`, so an agent-inlined path
@@ -184,23 +193,15 @@ function parseFilePath(
     if (p === b) return "";
     return p.startsWith(`${b}/`) ? p.slice(b.length).replace(/^\/+/, "") : null;
   };
-  // A relative path names a file in the click context's checkout; the absolute
-  // branches below are keyed off the (non-canonical) stored dirs.
   const artifactRel = path.startsWith("/") && artifacts ? relUnder(artifacts) : null;
   const cloneRel = path.startsWith("/") && clone ? relUnder(clone) : null;
   if (!path.startsWith("/")) {
     sessionId = contextSessionId;
   } else if (artifactRel !== null) {
-    // Artifact — prefix match against the non-canonical dir the backend
-    // surfaced, which mirrors what the agent inlines.
     return artifactRel ? { path: artifactRel, source: "artifacts" } : null;
   } else if (cloneRel !== null) {
     path = cloneRel;
   } else {
-    // Artifact fallback for a symlink-divergent path (e.g. /tmp vs
-    // /private/tmp) where the exact prefix missed: match the …/files/<slug>/<rel>
-    // layout, requiring the slug segment when we know it. (Legacy artifacts/ is
-    // migrated to files/ in place, so it never appears in a live path.)
     const slugPat = slug ? escapeRegExp(slug) : "[^/]+";
     const fd = path.match(new RegExp(`/files/${slugPat}/(.+)$`));
     const wt = fd ? null : path.match(/\/openresearch\/worktrees\/[^/]+\/([^/]+)\/(.+)$/);
@@ -215,18 +216,10 @@ function parseFilePath(
     }
   }
   if (!path) return null;
-  // An absolute path none of the checkout/artifacts branches recognized (e.g.
-  // /Users/me/.ssh/config) reads straight off disk — the repo /file endpoint
-  // only takes repo-relative paths and would reject it.
   if (path.startsWith("/")) return { path, source: "abs" };
   return { path, sessionId };
 }
 
-/** The git branch a code file tab is showing, for the header pill — a cited
- * experiment's branch (or any ref view) names that branch, and a worktree/clone
- * file falls back to the baseline branch, so a code tab always says which
- * branch its contents came from. Artifacts and absolute-path files have no
- * branch. */
 function fileBranchLabel(tab: FileViewDef, baselineBranch?: string): string | undefined {
   if (tab.source === "artifacts" || tab.source === "abs") return undefined;
   return tab.ref ?? tab.branchLabel ?? baselineBranch;
@@ -235,10 +228,7 @@ function fileBranchLabel(tab: FileViewDef, baselineBranch?: string): string | un
 type ExperimentsView = "tree" | "table";
 
 const WORKSPACE_CARD_MIN_WIDTH = 1420;
-// Once a drag pushes the panel past its usable max by this much, it snaps to
-// fullscreen — a bit of resistance you have to overcome deliberately.
 const FULLSCREEN_SNAP_SLOP = 80;
-// Inward drag needed before snapping back to the last non-fullscreen width.
 const FULLSCREEN_RESTORE_DRAG = 48;
 
 function useStableStringMap(next: Map<string, string>): Map<string, string> {
@@ -253,13 +243,15 @@ const errorText = (error: unknown) => ltr(error instanceof Error ? error.message
 
 export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo; projectId: string; pane?: Pane }) {
   const { id: elementId } = useContext(WorkspaceDomContext);
-  const { onHostConnectRequest, onComputeViewRequest, takeComputeView } = useWorkspace().events;
+  const { onHostConnectRequest, onSettingsViewRequest, takeSettingsView } = useWorkspace().events;
 
   const { showCustomDialog, showConfirmDialog } = useWorkspace().dialogs;
 
   const workspace = useWorkspace();
   const {
     captureUiEvent,
+    createSwarm,
+    controlSwarmCheckin,
     openSideChat,
     sendChatMessage,
     citedMessage,
@@ -274,6 +266,8 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     listRunsQuery,
     getArtifactsQuery,
     getChatMessagesQuery,
+    getSessionSwarmQuery,
+    listProjectSwarmsQuery,
     refreshChatMessages,
     readHarnesses,
   } = useWorkspace().queries;
@@ -287,10 +281,9 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const { useProjectWorkspace, inheritNewTaskWorkspace, getCachedProjectWorkspace } = useWorkspace().projects;
   const { globalWorkspaceWriter, getRememberedGlobalWorkspace } = useWorkspace().persistence;
   const { onChatEvent } = useWorkspace().events;
+  const machines = useMachines();
 
   const router = useRouter();
-  // Hold the previous route during fast loads so defaultPendingMs suppresses skeleton flashes,
-  // then switch once the loader resolves or the router presents the pending lane.
   const location = useRouterState({
     select: (state) => (state.matches.some((match) => match.status === "pending")
       ? state.location
@@ -306,18 +299,34 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   }
   const activeSessionId = destination?.kind === "task" ? destination.sessionId ?? null : rememberedSessionRef.current;
   if (destination?.kind === "task") rememberedSessionRef.current = activeSessionId;
-  const panelOpen = pane !== undefined;
+  const sessionsQuery = useQuery(listChatSessionsQuery(projectId));
+  const projectSwarmsQuery = useQuery(listProjectSwarmsQuery(projectId));
+  const routeSwarmId = sessionsQuery.data?.find((session) => session.id === activeSessionId)?.swarmId;
+  const routeSwarm = activeSessionId
+    ? (projectSwarmsQuery.data?.find((swarm) => swarm.sessionId === activeSessionId || swarm.companionSessionId === activeSessionId || swarm.id === routeSwarmId) ?? null)
+    : null;
+  const chatSessionId = routeSwarm?.companionSessionId ?? activeSessionId;
+  const routeSwarmQuery = useQuery({ ...getSessionSwarmQuery(routeSwarm?.sessionId ?? ""), enabled: Boolean(routeSwarm) });
+  const activeSwarmDetail = routeSwarm ? (routeSwarmQuery.data ?? null) : null;
+  const directorSessionId = activeSwarmDetail?.swarm.companionSessionId ?? null;
+  const swarmRouteLoading = Boolean(activeSessionId) && (projectSwarmsQuery.isPending || sessionsQuery.isPending || Boolean(routeSwarm && !routeSwarm.companionSessionId));
+  const [pendingSwarm, setPendingSwarm] = useState<{ detail: SwarmDetail; sourceSessionId: string | null } | null>(null);
+  const shownSwarm = pendingSwarm
+    ? { detail: pendingSwarm.detail, starting: true }
+    : activeSwarmDetail ? { detail: activeSwarmDetail, starting: false } : null;
+  const [swarmTabs, setSwarmTabs] = useState<SwarmTab[]>([]);
+  const [activeSwarmTabKey, setActiveSwarmTabKey] = useState<string | null>(null);
+  const shownSwarmTabs = swarmTabs.filter((tab) => tab.swarmId === shownSwarm?.detail.swarm.id);
+  const activeSwarmTab = shownSwarmTabs.find((tab) => tab.key === activeSwarmTabKey) ?? null;
+  const panelOpen = pane !== undefined || activeSwarmTab !== null;
   const selectedRunId = pane?.kind === "experiment" ? pane.runId ?? null : null;
   const [consumedLine, setConsumedLine] = useState<number | null>(null);
   const [lineJump, setLineJump] = useState(0);
-  // The href and the jump bump can both land before the pane carrying the new
-  // line, so keying on them alone spends the request on the previous line.
   const paneKey = JSON.stringify(pane ?? null);
   const visitKey = `${location.href}\n${paneKey}\n${lineJump}`;
   const lineVisit = useRef({ key: "", value: 0 });
   if (lineVisit.current.key !== visitKey) lineVisit.current = { key: visitKey, value: lineVisit.current.value + 1 };
   const lineVisitValue = lineVisit.current.value;
-  // Counts changes of pane alone: the href can land a render before the pane it carries.
   const paneVisit = useRef({ key: paneKey, value: 0 });
   if (paneVisit.current.key !== paneKey) paneVisit.current = { key: paneKey, value: paneVisit.current.value + 1 };
   const rightTab = useMemo<RightTab>(() => {
@@ -325,7 +334,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     return typeof tab === "object" && "path" in tab && tab.line && consumedLine !== lineVisitValue
       ? { ...tab, lineScrollRequest: lineVisitValue } : tab;
   }, [pane, consumedLine, lineVisitValue]);
-  const sessionsQuery = useQuery(listChatSessionsQuery(projectId));
   const sessions = useMemo(() => sessionsQuery.data?.map((session) => session.id) ?? null, [sessionsQuery.data]);
   const restoredFilesRef = useRef(new Set<string>());
   const intentionalFilesRef = useRef(new Set<string>());
@@ -372,9 +380,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const runsQuery = useQuery(listRunsQuery(projectId));
   const runs = useMemo(() => runsQuery.data ?? [], [runsQuery.data]);
   const runDataReady = !runsQuery.isPending;
-  // Latest runs/experiments, read by the stable openRunLogs/openFileTab so
-  // evidence chips resolve ids without re-creating the callbacks on every poll
-  // (they feed the memoized transcript, which needs stable props).
   const runsRef = useRef(runs);
   runsRef.current = runs;
   const experimentsRef = useRef(experiments);
@@ -387,8 +392,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const [showTableLineage, setShowTableLineage] = useState(false);
   const [tableOrder, setTableOrder] = useState<HistoryOrder>("lineage");
   const [showArchivedExperiments, setShowArchivedExperiments] = useState(false);
-  // Experiments pane scope: "agent" narrows to the open chat session's work.
-  // Falls back to "project" whenever there is no usable experiment attribution.
   const [scope, setScope] = useState<"agent" | "project">("project");
   const scopeTriggerRef = useRef<HTMLButtonElement>(null);
   const { open: scopeMenuOpen, setOpen: setScopeMenuOpen, ref: scopeMenuRef } =
@@ -417,17 +420,13 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const restoreArchivedRegion = useCallback((id: string) => {
     archiveExperiment(id, effectiveScope === "agent" ? "taskRegion" : "region", false);
   }, [archiveExperiment, effectiveScope]);
-  // Runs are scoped by their experiment's owner, not by which session launched them.
   const scopedRuns = useMemo(() => {
     if (effectiveScope !== "agent") return runs;
     const mine = new Set(scopedExperiments.map((experiment) => experiment.id));
     return runs.filter((r) => mine.has(r.experimentId));
   }, [runs, scopedExperiments, effectiveScope]);
 
-  // Right-panel tab strip: closable home and working tabs. The same experiment
-  // can keep both its overview and terminal open.
   const [tabHistory, setTabHistory] = useState<RightTab[]>([]);
-  // Taken by the opened run's log viewer, and only on the pane its open lands on: any other navigation or open drops it.
   const [logSeek, setLogSeek] = useState<(LogSeek & { runId: string; visit: number }) | null>(null);
   const openLogSeek = logSeek?.visit === paneVisit.current.value ? logSeek : null;
   const takeLogSeek = useCallback((taken: LogSeek) => setLogSeek((current) => current === taken ? null : current), []);
@@ -436,9 +435,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const [artifactsTabOpen, setArtifactsTabOpen] = useState(false);
   const [terminalTabOpen, setTerminalTabOpen] = useState(false);
   const [terminalId, setTerminalId] = useState<string | null>(null);
-  // Which checkout has a live shell; a restored-but-unselected tab spawns nothing until selected.
   const [terminalStartedFor, setTerminalStartedFor] = useState<string | null>(null);
-  // A setup command (e.g. an agent login) from a composer note; shown over the project shell until closed.
   const [setupRun, setSetupRun] = useState<{ command: string; path: string; attempt: number } | null>(null);
   const [expTabs, setExpTabs] = useState<ExpViewDef[]>([]);
   const [fileTabs, setFileTabs] = useState<FileViewDef[]>([]);
@@ -489,7 +486,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   const visiblePanelWidth = Math.min(panelWidth, panelMaxWidth(windowWidth, railVisible ? railWidth : 0));
   const bodyRef = useRef<HTMLDivElement>(null);
   const pendingTabFocus = useRef<string | null>(null);
-  const pendingViewFocus = useRef<"settings" | "compute" | null>(null);
+  const pendingViewFocus = useRef<SettingsTab | null>(null);
   useLayoutEffect(() => {
     if (pendingTabFocus.current && panelOpen && mainView === "chat" && pendingTabFocus.current === rightTabKey(rightTab)) {
       const content = bodyRef.current?.querySelector<HTMLElement>(".right-pane [data-workspace-content]");
@@ -551,8 +548,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     setPreviewTabState(tab);
   }, []);
 
-  // Retire content replaced out of the reusable preview slot. The caller owns
-  // the slot order because the replacement must land at this exact position.
   const retireRightTab = useCallback((tab: ContentTab) => {
     const key = rightTabKey(tab);
     if (typeof tab === "object" && "spawnPartId" in tab) subagentExpansions.current.delete(`${tab.sessionId}:${tab.spawnPartId}`);
@@ -575,6 +570,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   }, []);
 
   const selectRightTab = useCallback((tab: RightTab) => {
+    setActiveSwarmTabKey(null);
     const key = rightTabKey(tab);
     const next = [
       ...tabHistoryRef.current.filter((item) => rightTabKey(item) !== key),
@@ -586,6 +582,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   }, [setRightTab]);
 
   const openRightTab = useCallback((tab: ContentTab, intent: TabOpenIntent, runId?: string, focus = true) => {
+    setActiveSwarmTabKey(null);
     const key = rightTabKey(tab);
     setLogSeek(null);
     if (focus) {
@@ -754,7 +751,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     previousTreeScope.current = { projectId, taskId: activeSessionId, scope: effectiveScope };
   }, [workspaceReady, experimentDataReady, destination?.kind, projectId, activeSessionId, effectiveScope]);
   const onActiveSessionChange = useCallback((sessionId: string | null, options?: { replace?: boolean; projectId?: string; launching?: boolean }) => {
-    // `/resume` reaches chats in other projects; everything below is per-project.
     const target = options?.projectId ?? projectId;
     if (!target) return;
     const sameProject = target === projectId;
@@ -799,7 +795,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     if (firstClose) captureUiEvent({ name: "demo_welcome_choice", choice });
     if (choice === "explore_demo") setComposerFocusNonce((n) => n + 1);
   }, [workspace, captureUiEvent]);
-  /** `importDraft` marks the form opened from a new project's composer, whose unsent text carries over. */
   const openNewProject = (importDraft?: string) => showCustomDialog({
     component: NewProjectDialog,
     props: {
@@ -818,8 +813,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   openNewProjectRef.current = openNewProject;
   const demoWelcomeShown = useRef(false);
 
-  // Show the welcome once the bundled demo is first visible. User projects
-  // never open it automatically.
   useEffect(() => {
     if (!projectId || !isDemoProjectId(projectId) || !onboarded) return;
     if (!projects?.some((project) => project.id === projectId)) return;
@@ -843,19 +836,17 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
   }, [projectId, projects, onboarded, uiState?.tourCompleted, showCustomDialog, closeDemoWelcome]);
 
   const activeProject = projects?.find((p) => p.id === projectId) ?? null;
+  const { machineName } = machines;
 
-  // The home, error, and loading screens leave projects populated but show no project.
   useEffect(() => {
     const name = startupError || uiState === null || !activeProject ? null : projectLabel(activeProject);
-    const machine = runtime.kind === "ssh" ? `${autoDir(runtime.session.host)} — ` : "";
+    const machine = runtime.kind === "ssh" ? `${autoDir(machineName(runtime.session.host))} — ` : "";
     document.title = name ? `${machine}${autoDir(name)} — OpenResearch` : `${machine}OpenResearch`;
-  }, [startupError, uiState, activeProject, runtime]);
+  }, [startupError, uiState, activeProject, runtime, machineName]);
 
   const projectIdRef = useRef(projectId);
   projectIdRef.current = projectId;
 
-  // The CLI keeps only the earliest report per surface, so these are safe to
-  // fire on every open.
   const reportFirstAction = useCallback(
     (action: FirstAction) => {
       if (!projectId) return;
@@ -875,6 +866,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
 
   const openExperimentsTab = useCallback((replace = false) => {
     if (replace && (!navigationRef.current.isTask || navigationRef.current.pane)) return;
+    if (!replace) setActiveSwarmTabKey(null);
     reportFirstAction("open_experiment");
     setExperimentsTabOpen(true);
     navigatePane({ kind: "home", view: "experiments" }, replace);
@@ -920,8 +912,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     return () => window.removeEventListener("resize", onResize);
   }, [railOpen, railTemporarilyHidden, railWidth]);
 
-  // Open an experiment view as a right-panel tab (creating it if needed) and
-  // focus it.
   const openExperimentTab = useCallback((
     id: string,
     view: ExperimentView = "overview",
@@ -963,17 +953,12 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     else setTerminalStartedFor((current) => (current === terminalKey ? current : null));
   }, [panelOpen, rightTab, terminalKey]);
 
-  // Stable identity: in TreeView's layout-memo deps, so an inline arrow would
-  // recompute the graph on every render.
   const showProjectScope = useCallback(() => setScope("project"), []);
 
   const openRunPage = useCallback((run: Run, intent: TabOpenIntent) => {
     openExperimentTab(run.experimentId, "overview", intent, run.id);
   }, [openExperimentTab]);
 
-  // A `<run>` evidence chip in chat opens that run's logs — the only evidence
-  // channel for a metric. Run ids are globally unique, so resolve the run to its
-  // experiment and open the terminal view focused on it.
   const openRunLogs = useCallback(
     (runId: string, intent: TabOpenIntent = "preview", seek?: LogSeek) => {
       const matches = runsRef.current.filter((run) => run.id === runId || run.id.startsWith(runId));
@@ -1010,7 +995,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     return matches.length === 1 ? matches[0][1] : "";
   }, [runExperimentNames]);
 
-  // Rebuilt only when a title or harness changes, so transcripts do not re-render on every session update.
   const modelName = useModelName();
   const chatSessionsRef = useRef(sessionsQuery.data);
   chatSessionsRef.current = sessionsQuery.data;
@@ -1075,9 +1059,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     [openRightTab],
   );
 
-  // Resolve a reported path to a file tab. `contextSessionId` is the chat
-  // session (or viewed file's session) the click came from — see
-  // parseFilePath for how it resolves against the reported path.
   const resolveFileTab = useCallback(
     (
       rawPath: string,
@@ -1096,25 +1077,15 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
         project?.slug,
       );
       if (!tab) return null;
-      // A cited experiment pins the file to that node's committed branch, so the
-      // tab shows (and labels) the version behind the claim. Agents cite the
-      // short id (`orx` prints an 8-char prefix), so match the full id or prefix.
       const experiment = exp
         ? experimentsRef.current.find(
           (e) => e.id === exp || (exp.length >= 6 && e.id.startsWith(exp)),
         )
         : undefined;
       const effectiveRef = ref ?? experiment?.branchName;
-      // A branch ref only applies to repo files; artifacts and absolute-path
-      // files have no branch.
       const isRepoFile = tab.source == null || tab.source === "repo";
       if (effectiveRef && isRepoFile) tab.ref = effectiveRef;
-      // Label an editable (ref-less) checkout with its branch, so a worktree on
-      // a non-baseline branch still names it in the header.
       if (displayBranch && !tab.ref && isRepoFile) tab.branchLabel = displayBranch;
-      // Line is not part of tab identity: reopening a file at a new line reuses
-      // the tab but makes the new (line-carrying) def the active one so the
-      // viewer re-scrolls.
       if (line != null) {
         tab.line = line;
       }
@@ -1144,8 +1115,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     [openResolvedFileTab],
   );
 
-  // Chat file chips may carry a target line, cited experiment, or an exact Git
-  // ref from a `git show ref:path` tool call.
   const openChatFile = useCallback(
     (
       path: string,
@@ -1161,8 +1130,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     [openResolvedFileTab, resolveFileTab],
   );
 
-  // Following a chip or link out of a preview keeps the source open before the
-  // destination uses its own preview/keep-open intent.
   const openFromRightTab = useCallback(
     (host: RightTab, open: () => void) => {
       promoteRightTab(host);
@@ -1201,9 +1168,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     setConsumedLine(tab.lineScrollRequest);
   }, []);
 
-  // Open a proposed plan as a right-panel tab (the chat plan strip's "View
-  // plan"). One tab per plan card; re-opening the same card refreshes its
-  // text (a revised plan re-uses the strip but is a new promptId → new tab).
   const openPlanTab = useCallback((
     plan: string,
     sessionId: string,
@@ -1231,9 +1195,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     [forgetRightTab, planTabs, rightTab],
   );
 
-  // Open a sub-agent's transcript as a right-panel tab (a chat spawn row's
-  // "view"). One tab per spawn part; its parts stream live off the chat message,
-  // so the tab body just reads the current part and needs no fetch.
   const openSubagentTab = useCallback((
     sessionId: string,
     spawnPartId: string,
@@ -1270,7 +1231,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     openSideTab(sessionId);
   }, [openSideTab]);
 
-  // A delegate with its own worktree is a chat of its own, not a side chat.
   const openDelegate = useCallback((sessionId: string) => {
     const session = sessionsQuery.data?.find((row) => row.id === sessionId);
     const sideParentId = session?.sideParentSessionId;
@@ -1387,12 +1347,141 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     [forgetRightTab, rightTab, sideTabs],
   );
 
-  // Drop saved tabs only when their persisted session has been deleted.
   useEffect(() => {
     const live = sessionsQuery.data;
     if (!live) return;
     for (const tab of sideTabs) if (tab.sessionId !== null && !live.some((session) => session.id === tab.sessionId)) forgetSideTab(tab);
   }, [sessionsQuery.data, sideTabs, forgetSideTab]);
+
+  const [focusedSwarmPost, setFocusedSwarmPost] = useState<{ postId: number; nonce: number } | null>(null);
+  const swarmFocusNonceRef = useRef(0);
+  const nextSwarmFocusNonce = () => {
+    const nonce = Math.max(Date.now(), swarmFocusNonceRef.current + 1);
+    swarmFocusNonceRef.current = nonce;
+    return nonce;
+  };
+
+  const openSwarmTab = useCallback((tab: SwarmTab) => {
+    setSwarmTabs((prev) => {
+      const rest = prev.filter((item) => item.swarmId !== tab.swarmId || item.key !== tab.key);
+      return tab.member ? [...rest, tab] : [tab, ...rest];
+    });
+    setActiveSwarmTabKey(tab.key);
+    setPanelWidth((width) => Math.max(width, sideChatPanelWidth()));
+  }, []);
+
+  const closeSwarmTab = useCallback((swarmId: string, key: string) => {
+    setSwarmTabs((prev) => prev.filter((tab) => tab.swarmId !== swarmId || tab.key !== key));
+    setActiveSwarmTabKey((cur) => (cur === key ? null : cur));
+  }, []);
+
+  const jumpToSwarmBoardPost = useCallback((swarmId: string, postId: number) => {
+    setPanelMax(false);
+    openSwarmTab({ key: SWARM_BOARD_TAB, swarmId, member: null });
+    setFocusedSwarmPost({ postId, nonce: nextSwarmFocusNonce() });
+  }, [openSwarmTab]);
+
+  const focusSwarmPostInSession = useCallback(
+    async (sessionId: string, target: SwarmPostJumpTarget) => {
+      try {
+        const transcript = await queryClient.fetchQuery(getChatMessagesQuery(sessionId));
+        const match = findSwarmPostInTranscript(transcript.messages, target);
+        if (!match) return;
+        setRequestedFocus({ sessionId, messageId: match.messageId, partId: match.partId, nonce: nextSwarmFocusNonce() });
+      } catch {
+      }
+    },
+    [getChatMessagesQuery, queryClient],
+  );
+
+  const openSwarmMember = useCallback((member: SwarmMember, target?: SwarmPostJumpTarget) => {
+    openSwarmTab({ key: `swarm:member:${member.sessionId}`, swarmId: member.swarmId, member });
+    if (target) void focusSwarmPostInSession(member.sessionId, target);
+  }, [focusSwarmPostInSession, openSwarmTab]);
+
+  const openSwarmExperiment = useCallback((experimentId: string, runId?: string) => {
+    setActiveSwarmTabKey(null);
+    openExperimentTab(experimentId, "overview", "preview", runId);
+  }, [openExperimentTab]);
+
+  const focusDirectorPost = useCallback((target?: SwarmPostJumpTarget) => {
+    if (target && directorSessionId) void focusSwarmPostInSession(directorSessionId, target);
+    else setComposerFocusNonce((nonce) => nonce + 1);
+  }, [directorSessionId, focusSwarmPostInSession]);
+
+  useEffect(() => {
+    if (!routeSwarm || routeSwarm.companionSessionId) return;
+    const scope = workspaceScope();
+    controlSwarmCheckin(routeSwarm.id, "ensure").then(
+      () => { if (isCurrentScope(scope)) void queryClient.invalidateQueries({ queryKey: listProjectSwarmsQuery(routeSwarm.projectId).queryKey }); },
+      (error: unknown) => showAlert(errorText(error), "error"),
+    );
+  }, [routeSwarm, controlSwarmCheckin, isCurrentScope, listProjectSwarmsQuery, queryClient, workspaceScope]);
+
+  useEffect(() => {
+    if (destination?.kind !== "task" || !routeSwarm?.companionSessionId || activeSessionId === routeSwarm.companionSessionId) return;
+    const member = activeSwarmDetail?.members.find((item) => item.sessionId === activeSessionId);
+    if (activeSessionId !== routeSwarm.sessionId && !member) return;
+    onActiveSessionChange(routeSwarm.companionSessionId, { replace: true });
+    if (member) openSwarmMember(member);
+  }, [destination?.kind, routeSwarm, activeSessionId, activeSwarmDetail, onActiveSessionChange, openSwarmMember]);
+
+  const mainSwarmCtx = useMemo<SwarmBoardContextValue | null>(() => activeSwarmDetail && chatSessionId
+    ? {
+      detail: activeSwarmDetail,
+      viewerSessionId: chatSessionId,
+      onJumpToBoardPost: (postId) => jumpToSwarmBoardPost(activeSwarmDetail.swarm.id, postId),
+    }
+    : null, [activeSwarmDetail, chatSessionId, jumpToSwarmBoardPost]);
+
+  const activeSwarmMemberCtx = useMemo<SwarmBoardContextValue | null>(
+    () =>
+      activeSwarmDetail && activeSwarmTab?.member
+        ? {
+          detail: activeSwarmDetail,
+          viewerSessionId: activeSwarmTab.member.sessionId,
+          onJumpToBoardPost: (postId) => jumpToSwarmBoardPost(activeSwarmDetail.swarm.id, postId),
+        }
+        : null,
+    [activeSwarmDetail, activeSwarmTab, jumpToSwarmBoardPost],
+  );
+
+  const openStartedSwarm = useCallback((detail: SwarmDetail) => {
+    const scope = workspaceScope();
+    const { swarm } = detail;
+    setMobileRailOpen(false);
+    queryClient.setQueryData(getSessionSwarmQuery(swarm.sessionId).queryKey, detail);
+    queryClient.setQueryData(listProjectSwarmsQuery(swarm.projectId).queryKey, (prev) => [swarm, ...(prev ?? []).filter((item) => item.id !== swarm.id)]);
+    void queryClient.invalidateQueries({ queryKey: listChatSessionsQuery(swarm.projectId).queryKey });
+    openSwarmTab({ key: SWARM_BOARD_TAB, swarmId: swarm.id, member: null });
+    if (!isCurrentScope(scope) || swarm.companionSessionId === activeSessionId) return;
+    onActiveSessionChange(swarm.companionSessionId ?? swarm.sessionId);
+  }, [activeSessionId, getSessionSwarmQuery, isCurrentScope, listChatSessionsQuery, listProjectSwarmsQuery, onActiveSessionChange, openSwarmTab, queryClient, workspaceScope]);
+
+  const launchSwarm = useCallback((request: SwarmLaunchRequest) => {
+    const scope = workspaceScope();
+    const pendingId = request.optimistic.swarm.id;
+    setMobileRailOpen(false);
+    setPendingSwarm({ detail: request.optimistic, sourceSessionId: request.sourceSessionId });
+    openSwarmTab({ key: SWARM_BOARD_TAB, swarmId: pendingId, member: null });
+    void createSwarm(request.projectId, {
+      ...(request.sourceSessionId ? { sourceSessionId: request.sourceSessionId } : {}),
+      title: request.title,
+      goal: request.goal,
+      config: request.config,
+    }).then((detail) => {
+      request.onCreated?.(detail);
+      if (!isCurrentScope(scope)) return;
+      openStartedSwarm(detail);
+      setSwarmTabs((prev) => prev.filter((tab) => tab.swarmId !== pendingId));
+      setPendingSwarm(null);
+    }).catch((err: unknown) => {
+      if (!isCurrentScope(scope)) return;
+      setPendingSwarm(null);
+      closeSwarmTab(pendingId, SWARM_BOARD_TAB);
+      showAlert(errorText(err), "error");
+    });
+  }, [closeSwarmTab, createSwarm, isCurrentScope, openStartedSwarm, openSwarmTab, workspaceScope]);
 
   const startSideChat = useCallback(async (parentSessionId: string, question: string) => {
     if (!question.trim()) {
@@ -1413,7 +1502,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     if (navigationRef.current.activeSessionId === parentSessionId) focusSideTab(session.id);
     if (!question) return;
     try {
-      // Seed the transcript first so the live stream has a cache to land the question in.
       await queryClient.fetchQuery(getChatMessagesQuery(session.id));
       await sendChatMessage(session.id, question);
     } catch (error) {
@@ -1432,12 +1520,8 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
 
   const closeSideTab = forgetSideTab;
 
-  // Live title + running state for open sub-agent tabs, straight off the spawn
-  // parts' message stream — so a tab is named for its task and shimmers while
-  // the agent still works (the open-time `label` is only the seed/fallback).
   const [spawnMeta, setSpawnMeta] = useState<Partial<Record<string, { label: string; running: boolean }>>>({});
   useEffect(() => {
-    // Closed tabs drop their metadata — the map only ever holds open tabs.
     setSpawnMeta((prev) => {
       const open = new Set(subagentTabs.map((t) => t.spawnPartId));
       if (Object.keys(prev).every((id) => open.has(id))) return prev;
@@ -1470,8 +1554,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
         return next;
       });
     };
-    // Generation token: a reconnect starts fresh seeds, and a stale in-flight
-    // response from an earlier generation must not land after them.
     let seedGen = 0;
     const seed = (afterGap = false) => {
       const gen = ++seedGen;
@@ -1487,8 +1569,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     seed();
     const off = onChatEvent((ev) => {
       if (ev.type === "reconnected") {
-        // Frames lost during the outage may include the terminal update —
-        // refetch, letting the fresh seed overwrite everything.
         liveUpdated.clear();
         seed(true);
         return;
@@ -1503,8 +1583,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     };
   }, [subagentTabs, refreshChatMessages, queryClient, getChatMessagesQuery, onChatEvent]);
 
-  // One Git-backed code tab per branch. Reopening the same branch focuses it
-  // at the requested subview; another branch gets its own tab.
   const openCodeTabForExperiment = useCallback(
     (
       experimentId: string,
@@ -1592,23 +1670,29 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     open();
   };
 
-  const focusOpenedView = (view: "settings" | "compute") => {
+  const focusOpenedView = (view: SettingsTab) => {
     pendingTabFocus.current = null;
     const currentView = mainView === view ? bodyRef.current?.querySelector<HTMLElement>(".chat-pane h1") : null;
     if (currentView) currentView.focus();
     pendingViewFocus.current = currentView ? null : view;
     selectMainView(view);
   };
-  useEffect(() => onHostConnectRequest(() => selectMainView("compute")), [onHostConnectRequest, selectMainView]);
+  const { setSettingsMachine } = machines;
+  const ownMachine = runtime.kind === "ssh" ? runtime.session.host : null;
+  useEffect(() => onHostConnectRequest(() => {
+    setSettingsMachine(ownMachine);
+    selectMainView("compute");
+  }), [onHostConnectRequest, selectMainView, setSettingsMachine, ownMachine]);
   const focusOpenedViewRef = useRef(focusOpenedView);
   focusOpenedViewRef.current = focusOpenedView;
   useEffect(() => {
     const take = () => {
-      if (takeComputeView()) focusOpenedViewRef.current("compute");
+      const requested = takeSettingsView();
+      if (requested) focusOpenedViewRef.current(requested);
     };
     take();
-    return onComputeViewRequest(take);
-  }, [onComputeViewRequest, takeComputeView]);
+    return onSettingsViewRequest(take);
+  }, [onSettingsViewRequest, takeSettingsView]);
 
   const focusedRegion = useSyncExternalStore(subscribeCommandRegion, commandRegion);
   useHotkey(appHotkeys["tab.close"], () => {
@@ -1638,7 +1722,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       if (railTemporarilyHidden) closePanel();
     }
   };
-  useHotkey(appHotkeys["settings.open"], () => focusOpenedView("settings"), { enabled: !!projectId, requireReset: true, capture: true });
+  useHotkey(appHotkeys["settings.open"], () => focusOpenedView("general"), { enabled: !!projectId, requireReset: true, capture: true });
   useHotkey(appHotkeys["compute.open"], () => focusOpenedView("compute"), { enabled: !!projectId, requireReset: true, capture: true });
   useHotkey(appHotkeys["experiments.open"], () => focusOpenedTab("experiments", openExperimentsTab), { enabled: !!projectId && workspaceReady, requireReset: true, capture: true, ignoreInputs: false });
   const openWorkspaceShortcut = (event: KeyboardEvent, open: () => void) => {
@@ -1656,11 +1740,8 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     window.ipc?.postMessage(`menu:state:${JSON.stringify({ "sidebar.toggle": { checked: railVisible } })}`);
   }, [railVisible]);
 
-  // Drag the panel's left edge to resize; width persists across reloads.
   const resizePanel = (e: React.PointerEvent) => {
     e.preventDefault();
-    // Capture the pointer so the terminal/diff views under the cursor don't
-    // steal the drag, and suppress text selection for its duration.
     const handle = e.currentTarget;
     handle.setPointerCapture(e.pointerId);
     const prevUserSelect = document.body.style.userSelect;
@@ -1685,8 +1766,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       }
       const w = Math.round(window.innerWidth - ev.clientX);
       const max = panelMaxWidth(window.innerWidth, railVisible ? railWidth : 0);
-      // Drag past the usable max by the slop threshold → snap to fullscreen.
-      // Dragging back below it drops out of fullscreen to the clamped width.
       if (w > max + FULLSCREEN_SNAP_SLOP) {
         setPanelMax(true);
         return;
@@ -1751,10 +1830,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
           }),
       )
       : undefined;
-  // The demo overview leads the home tabs; every other content tab follows the
-  // stable order in which it was opened (or reused as the preview slot).
   const leadingFileTabs = onboardingOverviewTab ? [onboardingOverviewTab] : [];
-  // PlanViewDef and SubagentViewDef both carry `kind`; discriminate on its value.
   const planTab =
     typeof rightTab === "object" && "kind" in rightTab && rightTab.kind === "plan"
       ? rightTab
@@ -1779,6 +1855,17 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     typeof rightTab === "object" && "kind" in rightTab && rightTab.kind === "side"
       ? rightTab
       : null;
+  const activeSwarmSideCtx = useMemo<SwarmBoardContextValue | null>(
+    () =>
+      activeSwarmDetail && sideTab?.sessionId
+        ? {
+          detail: activeSwarmDetail,
+          viewerSessionId: sideTab.sessionId,
+          onJumpToBoardPost: (postId) => jumpToSwarmBoardPost(activeSwarmDetail.swarm.id, postId),
+        }
+        : null,
+    [activeSwarmDetail, sideTab?.sessionId, jumpToSwarmBoardPost],
+  );
   const sideSession = sideTab ? sessionsQuery.data?.find((session) => session.id === sideTab.sessionId) : undefined;
   const sideParentSession = sessionsQuery.data?.find((session) => session.id === activeSessionId);
   const sideDraftAgent = useMemo(() => sideParentSession?.harness ? {
@@ -1797,7 +1884,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     ? (codeTabs.find((tab) => sameCodeTab(tab, requestedCodeTab)) ?? null)
     : null;
   let activeWorkspaceView: "files" | "artifacts" | "experiments" | "terminal" | null = null;
-  if (panelOpen) {
+  if (panelOpen && !activeSwarmTab) {
     if (expTab || codeTab) activeWorkspaceView = "experiments";
     else if (fileTab) activeWorkspaceView = fileTab.source === "artifacts" ? "artifacts" : "files";
     else if (rightTab === "files" || rightTab === "artifacts" || rightTab === "experiments" || rightTab === "terminal") activeWorkspaceView = rightTab;
@@ -1848,7 +1935,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
     <ClosableTab
       shortcut={tabShortcut(tab)}
       key={`file:${fileTabKey(tab)}`}
-      active={fileTab !== null && sameFileTab(fileTab, tab)}
+      active={!activeSwarmTab && fileTab !== null && sameFileTab(fileTab, tab)}
       label={tab.path.split("/").pop() || tab.path}
       icon={<FileCode size={12} className="shrink-0" />}
       preview={isPreviewTab(tab)}
@@ -1869,7 +1956,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
         <ClosableTab
           shortcut={tabShortcut(tab)}
           key={rightTabKey(tab)}
-          active={expTab !== null && sameExpTab(expTab, tab)}
+          active={!activeSwarmTab && expTab !== null && sameExpTab(expTab, tab)}
           label={experiment ? experiment.title || experiment.slug : "…"}
           icon={
             tab.view === "overview" ? (
@@ -1892,7 +1979,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
         <ClosableTab
           shortcut={tabShortcut(tab)}
           key={rightTabKey(tab)}
-          active={planTab !== null && planTab.promptId === tab.promptId}
+          active={!activeSwarmTab && planTab !== null && planTab.promptId === tab.promptId}
           label={m.chat_plan()}
           icon={<ScrollText size={12} className="shrink-0" />}
           preview={isPreviewTab(tab)}
@@ -1908,7 +1995,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
         <ClosableTab
           shortcut={tabShortcut(tab)}
           key={rightTabKey(tab)}
-          active={sideTab !== null && sideTab.sessionId === tab.sessionId}
+          active={!activeSwarmTab && sideTab !== null && sideTab.sessionId === tab.sessionId}
           label={session?.title?.trim() || m.side_chat_open()}
           shimmer={session?.busy ?? false}
           icon={<MessagesSquare size={12} className="shrink-0" />}
@@ -1924,7 +2011,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
         <ClosableTab
           shortcut={tabShortcut(tab)}
           key={rightTabKey(tab)}
-          active={subagentTab !== null && subagentTab.spawnPartId === tab.spawnPartId}
+          active={!activeSwarmTab && subagentTab !== null && subagentTab.spawnPartId === tab.spawnPartId}
           label={spawnMeta[tab.spawnPartId]?.label ?? tab.label ?? m.app_subagent()}
           shimmer={spawnMeta[tab.spawnPartId]?.running ?? false}
           icon={<Users size={12} className="shrink-0" />}
@@ -1940,7 +2027,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       <ClosableTab
         shortcut={tabShortcut(tab)}
         key={rightTabKey(tab)}
-        active={codeTab !== null && sameCodeTab(codeTab, tab)}
+        active={!activeSwarmTab && codeTab !== null && sameCodeTab(codeTab, tab)}
         label={experiment?.slug ?? tab.branch}
         icon={<FolderOpen size={12} className="shrink-0" />}
         preview={isPreviewTab(tab)}
@@ -1958,9 +2045,14 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       <div className="app flex flex-col h-full">
         <div className={EMPTY_STATE_CLASS_NAME}>
           <p>{startupError}</p>
-          <Button variant="primary" onClick={loadInitialState}>{m.app_retry()}</Button>
+          <div className="flex items-center gap-2">
+            <Button variant="primary" onClick={loadInitialState}>{m.app_retry()}</Button>
+            {machines.canSwitch && machines.activeId !== "local" && (
+              <Button onClick={machines.selectLocal}>{m.remote_back_to_local()}</Button>
+            )}
+          </div>
         </div>
-        <WorkspaceConnection runtime={runtime} corner />
+        {!machines.canSwitch && <WorkspaceConnection runtime={runtime} corner />}
       </div>
     );
   }
@@ -2012,11 +2104,13 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
       {workspaceError && <div role="alert" className="flex items-center gap-2 px-4 mac-titlebar:ps-titlebar-sidebar-controls mac-titlebar:min-h-titlebar win-titlebar:pe-win-controls py-2 text-subtext"><span>{workspaceError}</span><Button onClick={retryWorkspace}>{m.app_retry()}</Button></div>}
       <div ref={bodyRef} className={`app-body workspace-body relative flex flex-1 min-h-0 ${stackPanel ? "flex-col [&>.chat-pane]:overflow-y-auto [&_.chat-empty]:min-h-0 [&_.chat-empty]:overflow-y-auto [&_.chat-empty]:justify-start [&_.chat-empty]:p-0" : ""} ${workspaceCardVisible ? "workspace-card-visible" : ""} ${mainView === "chat" && workspaceReady && !conversationError ? "has-workspace-tools" : ""}`}>
         {projectId && (
+          <SwarmBoardContext value={mainSwarmCtx}>
+          <SwarmMentions members={mainSwarmCtx?.detail.members}>
           <ChatPanel
             find={mainFind}
             projectId={projectId}
             projectName={projectLabel(activeProject)}
-            contentLoading={conversationLoading}
+            contentLoading={conversationLoading || swarmRouteLoading}
             contentError={conversationError || null}
             onRetryContent={retryConversation}
             railHeader={railHeader}
@@ -2051,11 +2145,31 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
             onOpenPlan={openPlanTab}
             onOpenSubagent={openSubagentTab}
             onOpenSideChat={(parentSessionId, question) => void startSideChat(parentSessionId, question)}
+            onLaunchSwarm={launchSwarm}
+            onSwarmStarted={openStartedSwarm}
+            pendingSwarmSourceSessionId={pendingSwarm?.sourceSessionId ?? null}
+            composerTop={shownSwarm && (
+              <SwarmDock
+                key={shownSwarm.detail.swarm.id}
+                detail={shownSwarm.detail}
+                starting={shownSwarm.starting}
+                boardOpen={activeSwarmTab?.key === SWARM_BOARD_TAB}
+                onToggleBoard={() => {
+                  const swarmId = shownSwarm.detail.swarm.id;
+                  if (activeSwarmTab?.key === SWARM_BOARD_TAB) closeSwarmTab(swarmId, SWARM_BOARD_TAB);
+                  else openSwarmTab({ key: SWARM_BOARD_TAB, swarmId, member: null });
+                }}
+                onInspectMember={openSwarmMember}
+                onOpenExperiment={openSwarmExperiment}
+                onOpenAgentSettings={() => selectMainView("agents")}
+              />
+            )}
+            composerLeading={activeSwarmDetail && <DirectorCheckinBar key={activeSwarmDetail.swarm.id} detail={activeSwarmDetail} />}
             onOpenDelegate={openDelegate}
             onRunSetup={runtime.kind === "ssh" ? undefined : runSetup}
             composerFocusNonce={composerFocusNonce}
             runtime={runtime}
-            activeSessionId={activeSessionId}
+            activeSessionId={chatSessionId}
             onActiveSessionChange={(...args) => { setMobileRailOpen(false); onActiveSessionChange(...args); }}
             preferredAgent={projectSettingsQuery.isSuccess ? projectSettings?.agent ?? uiState.preferredAgent : null}
             onPreferredAgentChange={persistPreferredAgent}
@@ -2070,6 +2184,8 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
               />
             ) : null}
           </ChatPanel>
+          </SwarmMentions>
+          </SwarmBoardContext>
         )}
         {mainView === "chat" && workspaceReady && !conversationError && (
           <WorkspaceTools
@@ -2108,13 +2224,29 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
               onPointerDown={resizePanel}
             />}
             <div className={`tabs relative flex items-end gap-0 pt-1 pe-1.5 pb-0 ps-2 h-10 mac-titlebar:h-titlebar bg-background shrink-0 after:absolute after:inset-x-0 after:bottom-0 after:h-px after:bg-border ${panelMax ? "mac-titlebar:ps-titlebar-controls" : ""}`}>
-              <TabStrip activeKey={rightTabKey(rightTab)}>
+              <TabStrip activeKey={activeSwarmTab ? activeSwarmTab.key : rightTabKey(rightTab)}>
+                {shownSwarmTabs.map(({ key, swarmId, member }) => {
+                  const session = member ? sessionsQuery.data?.find((item) => item.id === member.sessionId) : undefined;
+                  return (
+                    <ClosableTab
+                      key={key}
+                      active={activeSwarmTab?.key === key}
+                      label={member ? member.name : m.swarm_board_tab()}
+                      shimmer={member ? (session?.busy ?? member.busy) : false}
+                      icon={member
+                        ? <AgentShapeMark shape={asAgentShape(member.shape)} size={12} className={memberToneClasses(member.tone).toneClass} />
+                        : <SwarmIcon size={12} className="shrink-0 text-accent-teal" />}
+                      onSelect={() => setActiveSwarmTabKey(key)}
+                      onClose={() => closeSwarmTab(swarmId, key)}
+                    />
+                  );
+                })}
                 {visibleRightTabs.map((tab) => {
                   if (typeof tab !== "string") return renderContentTab(tab);
                   const home = homeTabs.find((home) => home.id === tab);
                   if (!home) return null;
                   const Icon = home.icon;
-                  return <ClosableTab key={tab} shortcut={tabShortcut(tab)} active={rightTab === tab} label={home.label}
+                  return <ClosableTab key={tab} shortcut={tabShortcut(tab)} active={!activeSwarmTab && rightTab === tab} label={home.label}
                     icon={<Icon size={12} className="shrink-0" />}
                     onSelect={() => selectRightTab(tab)} onClose={() => closeHomeTab(tab)} />;
                 })}
@@ -2132,6 +2264,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
                   <IconButton
                     aria-label={m.app_close_panel()}
                     onClick={() => {
+                      setActiveSwarmTabKey(null);
                       closePanel();
                       setPanelMax(false);
                     }}
@@ -2143,7 +2276,69 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
             </div>
             <div data-workspace-content role="region" aria-labelledby={elementId("active-workspace-tab")} tabIndex={-1} onKeyDown={navigateKeyboardList} className="relative flex min-h-0 flex-1 flex-col focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-50 focus-visible:after:border-2 focus-visible:after:border-focus focus-visible:after:content-['']">
             {/* The terminal body is the standalone TabBody after this chain. */}
-            {rightTab === "terminal" && terminalTabOpen ? null : !workspaceReady || ((pane.kind === "experiment" || pane.kind === "code") && !experimentDataReady) || (pane.kind === "experiment" && pane.runId && !runDataReady) ? (
+            {activeSwarmTab && shownSwarm && !activeSwarmTab.member ? (
+              <TabBody>
+                <SwarmBoardView
+                  key={shownSwarm.detail.swarm.id}
+                  detail={shownSwarm.detail}
+                  starting={shownSwarm.starting}
+                  focusedPost={focusedSwarmPost}
+                  onInspectMember={openSwarmMember}
+                  onOpenExperiment={openSwarmExperiment}
+                  onOpenFile={(path, line, exp, ref, intent) => openChatFile(path, shownSwarm.detail.swarm.sessionId, line, exp, ref, intent)}
+                  onOpenRun={openRunLogs}
+                  onOpenRunPage={openRunPage}
+                  onOpenDirector={focusDirectorPost}
+                  onOpenSettings={() => selectMainView("agents")}
+                />
+              </TabBody>
+            ) : activeSwarmTab?.member && projectId ? (
+              <TabBody>
+                <div className="flex min-h-0 flex-1">
+                  <SwarmBoardContext value={activeSwarmMemberCtx}>
+                  <SwarmMentions members={activeSwarmMemberCtx?.detail.members}>
+                  <ChatPanel
+                    key={activeSwarmTab.member.sessionId}
+                    embedded
+                    lockAgentSettings
+                    hidePermissions
+                    hideDelete
+                    confirmStop
+                    composerFocusNonce={sideComposerFocusNonce}
+                    projectId={projectId}
+                    projectName={projectLabel(activeProject)}
+                    railOpen={false}
+                    onShowRail={() => setRailOpen(true)}
+                    mainView="chat"
+                    onSelectMainView={selectMainView}
+                    onOpenFile={(path, sessionId, line, exp, ref, intent) =>
+                      openChatFile(path, sessionId, line, exp, ref, intent)
+                    }
+                    onOpenRun={openRunLogs}
+                    onOpenRunPage={openRunPage}
+                    runExperimentName={runExperimentName}
+                    chatInfo={chatInfo}
+                    onOpenMessage={openMessage}
+                    focusedMessage={focusedMessage}
+                    onOpenSearchHit={openSearchHit}
+                    onClearSearch={clearSearch}
+                    onOpenExperiment={openExperimentNotes}
+                    experimentName={experimentName}
+                    onOpenPlan={openPlanTab}
+                    onOpenSubagent={openSubagentTab}
+                    runtime={runtime}
+                    activeSessionId={activeSwarmTab.member.sessionId}
+                    onOpenSideChat={(parentSessionId, question) => void startSideChat(parentSessionId, question)}
+                    onOpenDelegate={openDelegate}
+                    onActiveSessionChange={onActiveSessionChange}
+                    preferredAgent={uiState.preferredAgent}
+                    onPreferredAgentChange={persistPreferredAgent}
+                  />
+                  </SwarmMentions>
+                  </SwarmBoardContext>
+                </div>
+              </TabBody>
+            ) : rightTab === "terminal" && terminalTabOpen ? null : !pane || !workspaceReady || ((pane.kind === "experiment" || pane.kind === "code") && !experimentDataReady) || (pane.kind === "experiment" && pane.runId && !runDataReady) ? (
               <TabBody><Spinner /></TabBody>
             ) : (expTab && (!tabExperiment || (selectedRunId && !runs.some((run) => run.id === selectedRunId && run.experimentId === expTab.id))))
               || (requestedCodeTab && !codeExperiment)
@@ -2399,7 +2594,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
                     projectId={projectId}
                     path={fileTab.path}
                     source={fileTab.source}
-                    // Artifacts tabs fall back to the checkout, which needs this session.
                     sessionId={
                       fileTab.source === "artifacts"
                         ? (activeSessionId ?? undefined)
@@ -2470,6 +2664,8 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
               <TabBody>
                 {sideSession || sideTab.sessionId === null ? (
                   <div className="flex min-h-0 flex-1">
+                    <SwarmBoardContext value={activeSwarmSideCtx}>
+                    <SwarmMentions members={activeSwarmSideCtx?.detail.members}>
                     <ChatPanel
                       embedded
                       composerFocusNonce={sideComposerFocusNonce}
@@ -2504,6 +2700,9 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
                       activeSessionId={sideTab.sessionId}
                       sideParentSessionId={sideTab.sessionId === null ? activeSessionId ?? undefined : undefined}
                       onOpenSideChat={(parentSessionId, question) => void startSideChat(parentSessionId, question)}
+                      onLaunchSwarm={launchSwarm}
+                      onSwarmStarted={openStartedSwarm}
+                      pendingSwarmSourceSessionId={pendingSwarm?.sourceSessionId ?? null}
                       onOpenDelegate={openDelegate}
                       onActiveSessionChange={(sessionId, options) => {
                         if (sideTab.sessionId === null && sessionId !== null) {
@@ -2520,7 +2719,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
                           openSideTab(sessionId);
                           return;
                         }
-                        // Null after a delete drops the tab; anything else (`/resume`) is the main chat's.
                         const deleted = !queryClient.getQueryData(listChatSessionsQuery(projectId).queryKey)
                           ?.some((session) => session.id === sideTab.sessionId);
                         if (sessionId === null && deleted) forgetSideTab(sideTab);
@@ -2529,6 +2727,8 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
                       preferredAgent={sideTab.sessionId === null ? sideDraftAgent : uiState.preferredAgent}
                       onPreferredAgentChange={persistPreferredAgent}
                     />
+                    </SwarmMentions>
+                    </SwarmBoardContext>
                   </div>
                 ) : (
                   <div className="p-6 text-sm text-muted">
@@ -2539,7 +2739,6 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
             ) : subagentTab ? (
               <SubagentTab
                 projectId={projectId}
-                // Remount per spawn part so the seed + subscription reset cleanly.
                 key={subagentTab.spawnPartId}
                 sessionId={subagentTab.sessionId}
                 spawnPartId={subagentTab.spawnPartId}
@@ -2640,7 +2839,7 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
               </TabBody>
             )}
             {terminalTabOpen && setupRun && (
-              <TabBody className={rightTab === "terminal" ? undefined : "hidden"}>
+              <TabBody className={rightTab === "terminal" && !activeSwarmTab ? undefined : "hidden"}>
                 <SettingsCommandTerminal
                   key={setupRun.attempt}
                   path={setupRun.path}
@@ -2655,13 +2854,13 @@ export default function App({ runtime, projectId, pane }: { runtime: RuntimeInfo
             )}
             {/* Hidden rather than unmounted so the shell survives tab switches within the panel. */}
             {terminalTabOpen && terminalId && terminalStartedFor !== null && terminalStartedFor === terminalKey && (
-              <TabBody className={rightTab === "terminal" && !setupRun ? undefined : "hidden"}>
+              <TabBody className={rightTab === "terminal" && !activeSwarmTab && !setupRun ? undefined : "hidden"}>
                 <ProjectTerminal
                   key={terminalKey}
                   projectId={activeProject.id}
                   sessionId={activeSessionId}
                   terminalId={terminalId}
-                  active={rightTab === "terminal" && !setupRun}
+                  active={rightTab === "terminal" && !activeSwarmTab && !setupRun}
                   onRestart={restartTerminal}
                 />
               </TabBody>
