@@ -1634,18 +1634,12 @@ pub(crate) mod tests {
                 .unwrap()
                 .map(|brief| brief.id)
         };
-        assert_eq!(
-            owned("e_cache", Some("chat_speed"), None),
-            Some(speed.id.clone())
-        );
+        assert_eq!(owned("e_cache", Some("chat_speed"), None), Some(speed.id));
         assert_eq!(
             owned("e_any", Some("chat_side"), None),
             Some(first.id.clone())
         );
-        assert_eq!(
-            owned("e_any", None, Some("chat_speed")),
-            Some(first.id.clone())
-        );
+        assert_eq!(owned("e_any", None, Some("chat_speed")), Some(first.id));
         assert_eq!(owned("e_any", Some("chat_other"), None), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
