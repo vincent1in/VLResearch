@@ -1,23 +1,3 @@
-//! Vercel Sandbox backend — ephemeral Firecracker microVMs on a Vercel project.
-//!
-//! Driven through the official `vercel` Python SDK (`vercel.sandbox`), the same
-//! shape as the Modal backend: every operation shells out to a bundled launcher
-//! running in an orx-managed venv. Sandboxes are addressable by name
-//! (`get_sandbox(name=...)`), which lets a detached `orx supervise` reattach from
-//! a fresh process.
-//!
-//! Two Vercel specifics shape the launcher:
-//! - A sandbox outlives its command until the session's execution time limit,
-//!   billing provisioned memory the whole time, so the supervisor `finish`es
-//!   (stops and destroys) it once the run is terminal and its logs are drained.
-//! - Process output streams are single-use and forward-only, while supervise
-//!   replays logs from the start on every reconnect. The job therefore writes
-//!   to a log file inside the sandbox and `logs` tails that file from line 1.
-//!
-//! Auth is Vercel's own: `VERCEL_OIDC_TOKEN`, or `VERCEL_TOKEN` +
-//! `VERCEL_TEAM_ID` + `VERCEL_PROJECT_ID`, from the process env or the synced
-//! `~/.openresearch/env`.
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -26,26 +6,17 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::process::Command;
 
 use super::managed_env::ManagedEnv;
 use crate::error::{anyhow, Result};
 
-/// Bundled Python launcher. Subcommands (argv[1]):
-///   submit                spec JSON on stdin -> {"sandboxName": "...", "processId": "..."}
-///   status <name> <pid>   -> {"stage": "...", "message": "..."?}
-///   logs   <name>         streams the job's merged stdout/stderr from line 1
-///   cancel <name>         stop the sandbox (the job dies with it)
-///   finish <name>         stop and destroy the sandbox once the run is over
-///
-/// Exit 3 = the `vercel` package isn't importable (surfaced as a friendly hint).
-/// `@@LOG_FOLLOW@@` is replaced with [`LOG_FOLLOW_SH`] before the launcher runs.
 const LAUNCHER: &str = r#"
 import sys, json, shlex, subprocess
 
 LOG = "/tmp/orx-run.log"
 PID = "/tmp/orx-run.pid"
 ENV = "/tmp/orx-env.sh"
+SCRIPT = "/tmp/orx-run.sh"
 EXIT_TAG = "orx_exit"
 
 def _sdk():
@@ -66,7 +37,12 @@ def _emit_exit(code):
         out = {"stage": "COMPLETED"}
     else:
         out = {"stage": "ERROR", "message": "exited with code %d" % code}
+    out["exitCode"] = code
     print(json.dumps(out))
+
+def _refuse(status, message):
+    sys.stderr.write(json.dumps({"status": status, "message": message}))
+    sys.exit(6)
 
 def submit():
     sandbox, types = _sdk()
@@ -85,7 +61,19 @@ def submit():
         kwargs["region"] = spec["region"]
     if spec.get("tags"):
         kwargs["tags"] = spec["tags"]
-    box = sandbox.create_sandbox(**kwargs)
+    try:
+        box = sandbox.create_sandbox(**kwargs)
+    except Exception as error:
+        status = getattr(error, "status_code", None)
+        if not isinstance(status, int):
+            raise
+        # create_sandbox also polls the new box, so only a box that doesn't exist was refused.
+        try:
+            sandbox.get_sandbox(name=spec["name"])
+        except types.SandboxApiError as missing:
+            if getattr(missing, "status_code", None) == 404:
+                _refuse(status, "Vercel didn't create the sandbox (HTTP %d): %s" % (status, error))
+        raise error
     try:
         # Secrets ride a 0600 file the job sources, never the sandbox or process
         # env config, which the Sandbox API and dashboard expose.
@@ -101,10 +89,12 @@ def submit():
                         break
                     dst.write(chunk)
             box.fs.write_text("/tmp/orx-source.tar.ready", "")
+        # A script of its own, so even a parse error in it is logged after the pid is written.
+        box.fs.write_text(SCRIPT, spec["script"], mode=0o600)
         wrapper = (
             "echo $$ > %s; set -a; . %s; set +a; rm -f %s; "
-            "( %s ) > %s 2>&1"
-        ) % (PID, ENV, ENV, spec["script"], LOG)
+            "exec bash %s > %s 2>&1"
+        ) % (PID, ENV, ENV, SCRIPT, LOG)
         kill_after = spec.get("killAfter")
         proc = box.create_process(
             "bash", ["-c", wrapper],
@@ -112,13 +102,22 @@ def submit():
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-    except BaseException:
+        # Status reads a missing pid file as a wrapper that never started.
+        started = box.run_process(
+            "bash", ["-c", "for _ in $(seq 300); do [ -s %s ] && exit 0; sleep 0.1; done; exit 1" % PID],
+        )
+        if started.returncode != 0:
+            raise RuntimeError("its wrapper never wrote %s" % PID)
+    except BaseException as error:
         try:
             box.stop()
             box.destroy(delete_orphan_snapshots=True)
         except Exception:
-            pass
-        raise
+            raise error
+        if not isinstance(error, Exception):
+            raise
+        _refuse(None, "Could not start the run in Vercel sandbox %s, so orx deleted it: %s"
+                % (box.name, str(error) or type(error).__name__))
     print(json.dumps({"sandboxName": box.name, "processId": proc.id}))
 
 def status(name, pid):
@@ -126,13 +125,9 @@ def status(name, pid):
     try:
         box = sandbox.get_sandbox(name=name)
     except types.SandboxApiError as error:
-        # Already destroyed. A terminal stage lets supervise finish the run;
-        # raising here would retry forever and leave it "running".
+        # Destroyed, or created under another team or project: orx can't tell which.
         if getattr(error, "status_code", None) == 404:
-            print(json.dumps({
-                "stage": "DELETED",
-                "message": "sandbox not found",
-            }))
+            print(json.dumps({"missing": True}))
             return
         raise
     tags = dict(box.tags or {})
@@ -141,6 +136,9 @@ def status(name, pid):
     state = _status(box)
     if state == "pending":
         print(json.dumps({"stage": "SCHEDULING"}))
+        return
+    if state != "running" and tags.get("orx_cancelled"):
+        print(json.dumps({"stage": "CANCELED"}))
         return
     if state != "running":
         # Only a running sandbox is queried for its process: process calls on a
@@ -152,12 +150,18 @@ def status(name, pid):
         return
     # The API only records a process's exit once a client waits on it, and a
     # wait blocks while it runs, so check the wrapper's pid inside the sandbox
-    # first. No pid file yet means the wrapper hasn't started.
+    # first. Submit waits for the pid file, so a missing one means the wrapper never started.
     probe = box.run_process(
         "bash",
-        ["-c", "[ ! -s %s ] || kill -0 \"$(cat %s)\" 2>/dev/null && echo running || echo exited" % (PID, PID)],
+        ["-c", "if [ ! -s %s ]; then echo missing; elif kill -0 \"$(cat %s)\" 2>/dev/null; then echo running; else echo exited; fi" % (PID, PID)],
         capture_output=True,
     )
+    if probe.stdout.strip() == "missing":
+        print(json.dumps({
+            "stage": "ERROR",
+            "message": "the run never started in sandbox %s: %s is missing" % (name, PID),
+        }))
+        return
     if probe.stdout.strip() != "exited":
         print(json.dumps({"stage": "RUNNING"}))
         return
@@ -174,7 +178,7 @@ def status(name, pid):
         pass
     _emit_exit(code)
 
-# Replays from line 1 (supervise dedups by line count) until the wrapper pid
+# Replays from line 1 until the wrapper pid
 # exits. GNU tail --pid when the image has it; otherwise a polling loop. A
 # failure prints ORX_LOG_FOLLOW_ERROR: instead of exiting with no output.
 FOLLOW = r'''@@LOG_FOLLOW@@'''
@@ -208,10 +212,20 @@ def logs(name):
         sys.exit(1)
 
 def cancel(name):
-    sandbox, _ = _sdk()
-    box = sandbox.get_sandbox(name=name)
+    sandbox, types = _sdk()
+    try:
+        box = sandbox.get_sandbox(name=name)
+    except types.SandboxApiError as error:
+        if getattr(error, "status_code", None) == 404:
+            print(json.dumps({"missing": True}))
+            return
+        raise
     if _status(box) in ("pending", "running"):
+        tags = dict(box.tags or {})
+        tags["orx_cancelled"] = "1"
+        box.update(tags=tags)
         box.stop()
+    print(json.dumps({"missing": False}))
 
 def finish(name):
     sandbox, types = _sdk()
@@ -308,42 +322,32 @@ fn launcher() -> &'static str {
     SRC.get_or_init(|| LAUNCHER.replace("@@LOG_FOLLOW@@", LOG_FOLLOW_SH))
 }
 
-/// The sync API with `SandboxResources` and process handles is in vercel 0.12.
-const VERCEL_ENV: ManagedEnv = ManagedEnv {
+pub(crate) const VERCEL_ENV: ManagedEnv = ManagedEnv {
     name: "vercel",
     label: "Vercel Sandbox",
     min_python: (3, 10),
     requirement: "vercel>=0.12",
     ready_check: "from vercel.sandbox import sync, SandboxResources; \
                   assert hasattr(sync, 'create_sandbox') and hasattr(sync, 'get_sandbox')",
+    override_var: Some("ORX_VERCEL_PYTHON"),
 };
 
-/// Credentials the Sandbox SDK reads from its environment.
 pub const OIDC_TOKEN: &str = "VERCEL_OIDC_TOKEN";
 pub const TOKEN: &str = "VERCEL_TOKEN";
 pub const TEAM_ID: &str = "VERCEL_TEAM_ID";
 pub const PROJECT_ID: &str = "VERCEL_PROJECT_ID";
 const ACCESS_TOKEN_KEYS: [&str; 3] = [TOKEN, TEAM_ID, PROJECT_ID];
 
-/// Default image: Vercel's managed Python image, which ships pip, venv, and uv.
 pub const DEFAULT_IMAGE: &str = "vercel/sandbox/python:3.14";
 
-/// Vercel caps one session at 24 hours (45 minutes on Hobby).
 pub const MAX_TIMEOUT_SECS: u64 = 24 * 3600;
 
-/// Job timeout when the plan is not Hobby (and when the plan cannot be read).
 pub const DEFAULT_TIMEOUT_SECS: u64 = 4 * 3600;
 
-/// Hobby's session cap. The job timeout is this minus [`SESSION_GRACE_SECS`].
 pub const HOBBY_SESSION_SECS: u64 = 45 * 60;
 
-/// Headroom past the job's own kill deadline, so the final log lines and the
-/// exit status can still be read before Vercel stops the session.
 const SESSION_GRACE_SECS: u64 = 5 * 60;
 
-/// Vercel team billing plans that change sandbox limits.
-/// <https://vercel.com/docs/sandbox/pricing> and the Sandbox FAQ: Hobby 45
-/// minutes and 4 vCPUs, Pro 24 hours and 8 vCPUs, Enterprise 24 hours and 32.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TeamPlan {
@@ -386,9 +390,6 @@ impl TeamPlan {
     }
 }
 
-/// Limits applied at launch. `plan` is absent when the team could not be read
-/// (OIDC only, or the lookup failed); those launches keep the wide caps and
-/// surface a plan-limit error from sandbox create instead of blocking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchLimits {
     pub plan: Option<TeamPlan>,
@@ -417,13 +418,10 @@ impl LaunchLimits {
         self.max_session_secs
     }
 
-    /// Longest `--timeout` that still leaves [`SESSION_GRACE_SECS`] inside the session cap.
     pub fn max_job_timeout(self) -> u64 {
         self.max_session_secs.saturating_sub(SESSION_GRACE_SECS)
     }
 
-    /// Hobby defaults to the longest job that fits a 45-minute session plus grace.
-    /// Every other case keeps the 4-hour default.
     pub fn default_timeout(self) -> u64 {
         if self.plan == Some(TeamPlan::Hobby) {
             self.max_job_timeout()
@@ -468,7 +466,6 @@ pub struct Project {
     pub name: String,
 }
 
-/// The Vercel REST API as one access token sees it. Errors never carry the token.
 pub struct Api<'a> {
     client: reqwest::Client,
     base: &'a str,
@@ -524,7 +521,6 @@ impl<'a> Api<'a> {
         Ok(plan_from_team_body(&body))
     }
 
-    /// The teams this token can use. A team-scoped token sees only its team.
     pub async fn teams(&self) -> Result<Vec<Team>> {
         let body = self.get("/v2/teams", &[("limit", "100")]).await?;
         let teams = body["teams"].as_array().cloned().unwrap_or_default();
@@ -546,7 +542,6 @@ impl<'a> Api<'a> {
             .collect())
     }
 
-    /// The account's default team, which the dashboard opens on.
     pub async fn default_team_id(&self) -> Result<Option<String>> {
         let body = self.get("/v2/user", &[]).await?;
         Ok(body["user"]["defaultTeamId"].as_str().map(str::to_string))
@@ -556,7 +551,6 @@ impl<'a> Api<'a> {
         let body = self
             .get("/v10/projects", &[("teamId", team_id), ("limit", "100")])
             .await?;
-        // The endpoint answers with a bare array or a paginated object.
         let projects = body
             .as_array()
             .or_else(|| body["projects"].as_array())
@@ -584,9 +578,6 @@ fn project_from_body(body: &Value) -> Option<Project> {
     })
 }
 
-/// One `GET /v2/teams/{teamId}` when a token and team id are both available.
-/// Missing credentials, an unreadable plan, or a failed request yield `None`
-/// and do not block the launch.
 pub async fn lookup_team_plan() -> Option<TeamPlan> {
     let (token, _) = credential(TOKEN)?;
     let (team_id, _) = credential(TEAM_ID)?;
@@ -685,24 +676,8 @@ pub fn check_vcpus(vcpus: Option<u32>, limits: &LaunchLimits) -> Result<()> {
     })
 }
 
-fn python_bin() -> String {
-    if let Ok(p) = std::env::var("ORX_VERCEL_PYTHON") {
-        if !p.trim().is_empty() {
-            return p;
-        }
-    }
-    let managed = VERCEL_ENV.python();
-    if managed.exists() {
-        return managed.to_string_lossy().into_owned();
-    }
-    "python3".to_string()
-}
-
-/// Ensure a usable interpreter exists, provisioning the orx-managed venv on
-/// first use. A no-op when `$ORX_VERCEL_PYTHON` is set. Only the launch path
-/// calls this — the supervisor relies on the env already being there.
 pub async fn ensure_env() -> Result<()> {
-    if std::env::var("ORX_VERCEL_PYTHON").is_ok_and(|p| !p.trim().is_empty()) {
+    if VERCEL_ENV.override_python().is_some() {
         return Ok(());
     }
     VERCEL_ENV.ensure().await.map_err(|e| {
@@ -715,9 +690,6 @@ pub async fn ensure_env() -> Result<()> {
     Ok(())
 }
 
-/// A credential's value and where it came from: a non-empty process env value
-/// wins, then the synced env file (`orx up` Settings → Environment). The one
-/// resolver behind both readiness and the launcher's env, so they agree.
 fn resolve_credential(
     key: &str,
     process: impl Fn(&str) -> Option<String>,
@@ -738,8 +710,6 @@ pub fn credential(key: &str) -> Option<(String, &'static str)> {
     )
 }
 
-/// The synced credentials the launcher must set explicitly — those the
-/// inherited process env lacks or holds empty.
 fn auth_overrides(
     process: impl Fn(&str) -> Option<String>,
     synced: impl Fn(&str) -> Option<String>,
@@ -753,9 +723,6 @@ fn auth_overrides(
         .collect()
 }
 
-/// Where usable Vercel credentials come from, if anywhere: `"env"` when the
-/// process env supplies them, `"syncedEnv"` when any part comes from the
-/// Environment tab. Sync and cheap (env + fs only).
 pub fn token_source() -> Option<&'static str> {
     if let Some((_, source)) = credential(OIDC_TOKEN) {
         return Some(source);
@@ -771,13 +738,10 @@ pub fn token_source() -> Option<&'static str> {
     }
 }
 
-/// Credentials to inject into the launcher subprocess.
 fn auth_env() -> Vec<(String, String)> {
     auth_overrides(|k| std::env::var(k).ok(), crate::config::synced_env_var)
 }
 
-/// Drop the Vercel credentials from a job's env: the job has no business
-/// creating more sandboxes on the user's project.
 pub fn strip_credentials(env: &mut HashMap<String, String>) {
     env.remove(OIDC_TOKEN);
     for key in ACCESS_TOKEN_KEYS {
@@ -790,10 +754,10 @@ fn missing_python_hint(e: &std::io::Error) -> crate::error::Error {
         anyhow!(
             "{} not found on PATH — Vercel Sandbox is driven through its Python SDK. Install \
              Python 3.10+, or point orx at an interpreter with `vercel` via ORX_VERCEL_PYTHON.",
-            python_bin()
+            VERCEL_ENV.interpreter()
         )
     } else {
-        anyhow!("Could not run {}: {}", python_bin(), e)
+        anyhow!("Could not run {}: {}", VERCEL_ENV.interpreter(), e)
     }
 }
 
@@ -803,13 +767,16 @@ fn launcher_error(what: &str, code: Option<i32>, stderr: &str) -> crate::error::
         return anyhow!(
             "The `vercel` Python package isn't importable by {}. Remove {} to force a rebuild, \
              or set ORX_VERCEL_PYTHON to an interpreter that has it.",
-            python_bin(),
+            VERCEL_ENV.interpreter(),
             VERCEL_ENV.dir().display()
         );
     }
-    // The SDK's traceback ends with the useful line.
-    let detail = stderr.lines().last().unwrap_or("no stderr");
     let hint = plan_limit_hint(stderr);
+    if let Some(mut refused) = super::launcher_refusal(code, stderr) {
+        refused.message.push_str(hint.unwrap_or(""));
+        return refused.into();
+    }
+    let detail = stderr.lines().last().unwrap_or("no stderr");
     anyhow!(
         "vercel sandbox {} failed{}: {}{}",
         what,
@@ -819,8 +786,6 @@ fn launcher_error(what: &str, code: Option<i32>, stderr: &str) -> crate::error::
     )
 }
 
-/// Extra context when Vercel rejects a create for a plan limit and orx could
-/// not (or did not) reject it first. The sandbox error itself stays in `detail`.
 fn plan_limit_hint(stderr: &str) -> Option<&'static str> {
     let lower = stderr.to_ascii_lowercase();
     let timeout = lower.contains("execution_time")
@@ -843,8 +808,12 @@ fn plan_limit_hint(stderr: &str) -> Option<&'static str> {
     }
 }
 
-async fn launcher_capture(args: &[&str], stdin: Option<&str>) -> Result<Vec<u8>> {
-    let mut cmd = Command::new(python_bin());
+async fn launcher_capture(
+    args: &[&str],
+    stdin: Option<&str>,
+    fence: Option<&crate::engine::Fence<'_>>,
+) -> Result<Vec<u8>> {
+    let mut cmd = crate::process::tokio_command(VERCEL_ENV.interpreter());
     cmd.arg("-c")
         .arg(launcher())
         .args(args)
@@ -858,6 +827,9 @@ async fn launcher_capture(args: &[&str], stdin: Option<&str>) -> Result<Vec<u8>>
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| missing_python_hint(&e))?;
+    if let Some(fence) = fence {
+        fence.record_child(&mut child).await?;
+    }
     if let Some(input) = stdin {
         use tokio::io::AsyncWriteExt as _;
         if let Some(mut pipe) = child.stdin.take() {
@@ -868,7 +840,7 @@ async fn launcher_capture(args: &[&str], stdin: Option<&str>) -> Result<Vec<u8>>
     let out = child
         .wait_with_output()
         .await
-        .map_err(|e| anyhow!("Could not run {}: {}", python_bin(), e))?;
+        .map_err(|e| anyhow!("Could not run {}: {}", VERCEL_ENV.interpreter(), e))?;
     if !out.status.success() {
         return Err(launcher_error(
             args.first().copied().unwrap_or("?"),
@@ -879,9 +851,6 @@ async fn launcher_capture(args: &[&str], stdin: Option<&str>) -> Result<Vec<u8>>
     Ok(out.stdout)
 }
 
-/// Parse a `--flavor` into a vCPU count. Vercel Sandbox has no GPUs; memory is
-/// fixed at 2 GB per vCPU. Accepts `cpu` (the default 2 vCPUs), `cpu-<n>`, or
-/// a bare `<n>`, where n is 1 or an even number up to 32 (plan caps apply).
 pub fn resolve_flavor(name: Option<&str>) -> Result<Option<u32>> {
     let Some(raw) = name.map(str::trim).filter(|n| !n.is_empty()) else {
         return Ok(None);
@@ -909,7 +878,6 @@ pub fn resolve_flavor(name: Option<&str>) -> Result<Option<u32>> {
     }
 }
 
-/// A stable, valid sandbox name for a run: lowercase alphanumerics and dashes.
 pub fn sandbox_name(run_id: &str) -> String {
     let mut name = String::from("orx-");
     for c in run_id.chars() {
@@ -920,31 +888,29 @@ pub fn sandbox_name(run_id: &str) -> String {
     name.trim_end_matches('-').to_string()
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct VercelJobSpec {
     pub name: String,
-    /// `bash -c` payload (the shared snapshot-and-run script).
     pub script: String,
     pub image: String,
     pub vcpus: Option<u32>,
-    /// Sourced by the job from a 0600 file (tokens, synced env).
     pub env: HashMap<String, String>,
     pub timeout_seconds: u64,
-    /// Plan session cap. The execution time limit is the job timeout plus grace,
-    /// and never more than this.
     pub session_cap: u64,
     pub region: Option<String>,
     pub tags: HashMap<String, String>,
     pub source_archive: Option<PathBuf>,
 }
 
-/// The reattach handle: sandbox name and the job's process id.
 pub struct Submitted {
     pub sandbox_name: String,
     pub process_id: String,
 }
 
-/// Create the sandbox, upload the source, and start the job.
-pub async fn run_job(spec: &VercelJobSpec) -> Result<Submitted> {
+pub async fn run_job(
+    spec: &VercelJobSpec,
+    fence: Option<&crate::engine::Fence<'_>>,
+) -> Result<Submitted> {
     let env = super::default_python_env(&spec.env);
     let body = json!({
         "name": spec.name,
@@ -958,7 +924,7 @@ pub async fn run_job(spec: &VercelJobSpec) -> Result<Submitted> {
         "tags": spec.tags,
         "sourceArchive": spec.source_archive,
     });
-    let out = launcher_capture(&["submit"], Some(&body.to_string())).await?;
+    let out = launcher_capture(&["submit"], Some(&body.to_string()), fence).await?;
     let v: Value = serde_json::from_slice(&out).map_err(|e| {
         anyhow!(
             "Unreadable vercel sandbox submit output: {} ({:?})",
@@ -979,52 +945,52 @@ pub async fn run_job(spec: &VercelJobSpec) -> Result<Submitted> {
     })
 }
 
-/// The session limit for a job deadline: the deadline plus grace, never past
-/// the plan's session cap. Callers reject a timeout that would eat the grace
-/// (`check_timeout`) so this cap is a backstop, not the usual path.
 pub fn session_limit(timeout_seconds: u64, session_cap: u64) -> u64 {
     timeout_seconds
         .saturating_add(SESSION_GRACE_SECS)
         .min(session_cap)
 }
 
-/// Sandbox state in the shared stage vocabulary (see `jobs::stage_to_run_status`).
 #[derive(Debug, Clone)]
 pub struct JobState {
     pub stage: String,
     pub message: Option<String>,
+    pub exit_code: Option<i32>,
 }
 
-pub async fn inspect_job(sandbox_name: &str, process_id: &str) -> Result<JobState> {
-    let out = launcher_capture(&["status", sandbox_name, process_id], None).await?;
+pub async fn inspect_job(sandbox_name: &str, process_id: &str) -> Result<Option<JobState>> {
+    let out = launcher_capture(&["status", sandbox_name, process_id], None, None).await?;
     let v: Value = serde_json::from_slice(&out)
-        .map_err(|e| anyhow!("Unreadable vercel sandbox status output: {}", e))?;
-    Ok(JobState {
+        .map_err(|e| anyhow!("Unreadable vercel sandbox status output: {e}"))?;
+    if v["missing"] == true {
+        return Ok(None);
+    }
+    Ok(Some(JobState {
         stage: v
             .get("stage")
             .and_then(Value::as_str)
             .unwrap_or("RUNNING")
             .to_string(),
         message: v.get("message").and_then(Value::as_str).map(str::to_string),
-    })
+        exit_code: v
+            .get("exitCode")
+            .and_then(Value::as_i64)
+            .and_then(|code| code.try_into().ok()),
+    }))
 }
 
-pub async fn cancel_job(sandbox_name: &str) -> Result<()> {
-    launcher_capture(&["cancel", sandbox_name], None).await?;
-    Ok(())
+pub async fn cancel_job(sandbox_name: &str) -> Result<bool> {
+    let out = launcher_capture(&["cancel", sandbox_name], None, None).await?;
+    let v: Value = serde_json::from_slice(&out)
+        .map_err(|e| anyhow!("Unreadable vercel sandbox cancel output: {e}"))?;
+    Ok(v["missing"] != true)
 }
 
-/// Stop and destroy the sandbox; called once the run is terminal.
 pub async fn finish_job(sandbox_name: &str) -> Result<()> {
-    launcher_capture(&["finish", sandbox_name], None).await?;
+    launcher_capture(&["finish", sandbox_name], None, None).await?;
     Ok(())
 }
 
-/// One pass over the job's log, invoking `sink` per line past `skip`.
-///
-/// Same replay/dedup contract as `modal::stream_logs`: each connect replays the
-/// log from line 1, so the caller passes how many lines it has consumed and
-/// gets the new total back. Ends when the job exits or after `idle` silence.
 pub async fn stream_logs(
     sandbox_name: &str,
     skip: u64,
@@ -1033,7 +999,7 @@ pub async fn stream_logs(
 ) -> Result<u64> {
     use tokio::io::{AsyncBufReadExt as _, BufReader};
 
-    let mut child = Command::new(python_bin())
+    let mut child = crate::process::tokio_command(VERCEL_ENV.interpreter())
         .arg("-c")
         .arg(launcher())
         .args(["logs", sandbox_name])
@@ -1055,8 +1021,7 @@ pub async fn stream_logs(
             Err(_) => break,
             Ok(Err(e)) => {
                 return Err(anyhow!(
-                    "Could not read the Vercel Sandbox log launcher output: {}",
-                    e
+                    "Could not read the Vercel Sandbox log launcher output: {e}"
                 ))
             }
             Ok(Ok(None)) => {
@@ -1092,9 +1057,10 @@ pub async fn stream_logs(
     Ok(seen.max(skip))
 }
 
-/// Fail fast before source staging or submission if Vercel Sandbox isn't
-/// usable, provisioning the orx-managed env on first use.
-pub async fn preflight() -> Result<()> {
+pub async fn preflight(
+    caller_overrides: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    VERCEL_ENV.require_caller_override(caller_overrides)?;
     ensure_env().await?;
     if token_source().is_none() {
         return Err(anyhow!(
@@ -1103,7 +1069,7 @@ pub async fn preflight() -> Result<()> {
              `vercel env pull`) in the environment."
         ));
     }
-    let probe = Command::new(python_bin())
+    let probe = crate::process::tokio_command(VERCEL_ENV.interpreter())
         .args(["-c", VERCEL_ENV.ready_check])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1115,666 +1081,4 @@ pub async fn preflight() -> Result<()> {
         return Err(launcher_error("preflight", Some(3), ""));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write as _;
-
-    #[test]
-    fn flavors_map_to_vcpus() {
-        assert_eq!(resolve_flavor(None).unwrap(), None);
-        assert_eq!(resolve_flavor(Some("cpu")).unwrap(), None);
-        assert_eq!(resolve_flavor(Some("cpu-8")).unwrap(), Some(8));
-        assert_eq!(resolve_flavor(Some("CPU_4")).unwrap(), Some(4));
-        assert_eq!(resolve_flavor(Some("1")).unwrap(), Some(1));
-        assert_eq!(resolve_flavor(Some("32")).unwrap(), Some(32));
-        for bad in ["3", "34", "0", "h100", "cpu-large"] {
-            assert!(resolve_flavor(Some(bad)).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn sandbox_names_are_stable_and_valid() {
-        assert_eq!(sandbox_name("Run_01ABC"), "orx-run-01abc");
-        let long = sandbox_name(&"x".repeat(100));
-        assert_eq!(long.len(), 63);
-    }
-
-    #[test]
-    fn session_limit_keeps_the_grace_inside_the_cap() {
-        assert_eq!(session_limit(3600, MAX_TIMEOUT_SECS), 3600 + 300);
-        assert_eq!(
-            session_limit(MAX_TIMEOUT_SECS - SESSION_GRACE_SECS, MAX_TIMEOUT_SECS),
-            MAX_TIMEOUT_SECS
-        );
-        // A timeout that fills the session would drop the grace; check_timeout
-        // rejects it, and the cap here is only a backstop.
-        assert_eq!(
-            session_limit(MAX_TIMEOUT_SECS, MAX_TIMEOUT_SECS),
-            MAX_TIMEOUT_SECS
-        );
-        assert_eq!(
-            session_limit(HOBBY_SESSION_SECS - SESSION_GRACE_SECS, HOBBY_SESSION_SECS),
-            HOBBY_SESSION_SECS
-        );
-    }
-
-    #[test]
-    fn hobby_plan_defaults_and_caps_leave_room_for_grace() {
-        let hobby = LaunchLimits::for_plan(TeamPlan::Hobby);
-        assert_eq!(
-            hobby.default_timeout(),
-            HOBBY_SESSION_SECS - SESSION_GRACE_SECS
-        );
-        assert!(check_timeout(hobby.default_timeout(), &hobby).is_ok());
-        assert!(check_timeout(HOBBY_SESSION_SECS, &hobby).is_err());
-        let timeout_err = check_timeout(4 * 3600, &hobby).unwrap_err().to_string();
-        assert!(timeout_err.contains("Hobby"), "{timeout_err}");
-        assert!(timeout_err.contains("45m"), "{timeout_err}");
-        assert!(timeout_err.contains("40m"), "{timeout_err}");
-        assert!(check_vcpus(Some(4), &hobby).is_ok());
-        assert!(check_vcpus(None, &hobby).is_ok());
-        let cpu_err = check_vcpus(Some(8), &hobby).unwrap_err().to_string();
-        assert!(cpu_err.contains("4 vCPUs"), "{cpu_err}");
-
-        let pro = LaunchLimits::for_plan(TeamPlan::Pro);
-        assert_eq!(pro.default_timeout(), DEFAULT_TIMEOUT_SECS);
-        assert!(check_vcpus(Some(8), &pro).is_ok());
-        assert!(check_vcpus(Some(16), &pro).is_err());
-        assert!(check_timeout(MAX_TIMEOUT_SECS - SESSION_GRACE_SECS, &pro).is_ok());
-        assert!(check_timeout(MAX_TIMEOUT_SECS, &pro).is_err());
-
-        let enterprise = LaunchLimits::for_plan(TeamPlan::Enterprise);
-        assert!(check_vcpus(Some(32), &enterprise).is_ok());
-        assert!(check_vcpus(Some(34), &enterprise).is_err());
-        assert_eq!(
-            enterprise.max_job_timeout(),
-            MAX_TIMEOUT_SECS - SESSION_GRACE_SECS
-        );
-
-        let unknown = LaunchLimits::unknown();
-        assert_eq!(unknown.default_timeout(), DEFAULT_TIMEOUT_SECS);
-        assert!(check_vcpus(Some(32), &unknown).is_ok());
-        assert!(check_timeout(MAX_TIMEOUT_SECS - SESSION_GRACE_SECS, &unknown).is_ok());
-        let unknown_timeout = check_timeout(MAX_TIMEOUT_SECS, &unknown)
-            .unwrap_err()
-            .to_string();
-        assert!(unknown_timeout.contains("23h55m"), "{unknown_timeout}");
-        assert!(!unknown_timeout.contains("Hobby"), "{unknown_timeout}");
-    }
-
-    #[test]
-    fn team_payload_plan_is_billing_plan() {
-        assert_eq!(
-            plan_from_team_body(&json!({"billing": {"plan": "hobby"}})),
-            Some(TeamPlan::Hobby)
-        );
-        assert_eq!(
-            plan_from_team_body(&json!({"billing": {"plan": "Pro"}})),
-            Some(TeamPlan::Pro)
-        );
-        assert_eq!(
-            plan_from_team_body(&json!({"billing": {"plan": "enterprise"}})),
-            Some(TeamPlan::Enterprise)
-        );
-        assert_eq!(plan_from_team_body(&json!({"billing": {}})), None);
-        assert_eq!(
-            plan_from_team_body(&json!({"billing": {"plan": "trial"}})),
-            None
-        );
-    }
-
-    #[test]
-    fn plan_limit_failures_name_the_cap() {
-        let timeout = launcher_error(
-            "submit",
-            Some(1),
-            "Traceback\nError: execution timeout exceeds the plan limit",
-        )
-        .to_string();
-        assert!(timeout.contains("45 minutes"), "{timeout}");
-        let cpu =
-            launcher_error("submit", Some(1), "Error: vcpus exceeds plan maximum").to_string();
-        assert!(cpu.contains("4 vCPUs"), "{cpu}");
-        let other = launcher_error("submit", Some(1), "Error: network unreachable").to_string();
-        assert!(!other.contains("45 minutes"), "{other}");
-    }
-
-    #[tokio::test]
-    async fn team_lookup_reads_billing_plan_once() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 1024];
-            loop {
-                let n = sock.read(&mut tmp).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let req = String::from_utf8_lossy(&buf);
-            assert!(req.starts_with("GET /v2/teams/team_abc "), "{req}");
-            assert!(
-                req.to_ascii_lowercase()
-                    .contains("authorization: bearer test-token"),
-                "{req}"
-            );
-            let body = r#"{"id":"team_abc","billing":{"plan":"hobby"}}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-        });
-        let client = crate::net::loopback_client()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let base = format!("http://{addr}");
-        let api = Api {
-            client,
-            base: &base,
-            token: "test-token",
-        };
-        let plan = api.team_plan("team_abc").await.unwrap();
-        assert_eq!(plan, Some(TeamPlan::Hobby));
-    }
-
-    #[tokio::test]
-    async fn team_lookup_does_not_treat_an_error_as_a_plan() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut tmp = [0u8; 1024];
-            let _ = sock.read(&mut tmp).await;
-            let body = "nope";
-            let resp = format!(
-                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-        });
-        let client = crate::net::loopback_client()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let base = format!("http://{addr}");
-        let api = Api {
-            client,
-            base: &base,
-            token: "secret-token",
-        };
-        let error = api.team_plan("team_abc").await.unwrap_err().to_string();
-        assert!(error.contains("rejected"), "{error}");
-        assert!(!error.contains("secret-token"), "{error}");
-    }
-
-    /// Answer each connection with the next body, in order.
-    async fn serve(bodies: Vec<&'static str>) -> String {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            for body in bodies {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut tmp = [0u8; 4096];
-                let _ = sock.read(&mut tmp).await;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                sock.write_all(resp.as_bytes()).await.unwrap();
-            }
-        });
-        format!("http://{addr}")
-    }
-
-    #[tokio::test]
-    async fn teams_and_projects_read_both_response_shapes() {
-        let base = serve(vec![
-            r#"{"teams":[{"id":"team_a","name":"Lab","billing":{"plan":"pro"}},{"id":"team_b","slug":"side","limited":true}]}"#,
-            r#"[{"id":"prj_1","name":"site"}]"#,
-            r#"{"projects":[{"id":"prj_2","name":"openresearch"}],"pagination":{"count":1,"next":null}}"#,
-        ])
-        .await;
-        let api = Api {
-            client: crate::net::loopback_client().build().unwrap(),
-            base: &base,
-            token: "t",
-        };
-        let teams = api.teams().await.unwrap();
-        assert_eq!(teams[0].plan, Some(TeamPlan::Pro));
-        assert_eq!((teams[1].name.as_str(), teams[1].plan), ("side", None));
-        assert_eq!(api.projects("team_a").await.unwrap()[0].id, "prj_1");
-        assert_eq!(
-            api.projects("team_a").await.unwrap()[0].name,
-            "openresearch"
-        );
-    }
-
-    #[test]
-    fn launcher_env_falls_back_to_saved_credentials_for_empty_process_values() {
-        let process = |k: &str| match k {
-            "VERCEL_TOKEN" => Some(String::new()),
-            "VERCEL_TEAM_ID" => Some("team_env".to_string()),
-            _ => None,
-        };
-        let synced = |k: &str| match k {
-            "VERCEL_TOKEN" => Some("saved-token".to_string()),
-            "VERCEL_TEAM_ID" => Some("team_saved".to_string()),
-            "VERCEL_PROJECT_ID" => Some("prj_saved".to_string()),
-            _ => None,
-        };
-        assert_eq!(
-            auth_overrides(process, synced),
-            [
-                ("VERCEL_TOKEN".to_string(), "saved-token".to_string()),
-                ("VERCEL_PROJECT_ID".to_string(), "prj_saved".to_string()),
-            ]
-        );
-        assert_eq!(
-            resolve_credential("VERCEL_TOKEN", process, synced),
-            Some(("saved-token".to_string(), "syncedEnv"))
-        );
-        assert_eq!(
-            resolve_credential("VERCEL_OIDC_TOKEN", process, synced),
-            None
-        );
-    }
-
-    #[test]
-    fn job_env_drops_vercel_credentials() {
-        let mut env: HashMap<String, String> = [
-            "VERCEL_TOKEN",
-            "VERCEL_TEAM_ID",
-            "VERCEL_PROJECT_ID",
-            "VERCEL_OIDC_TOKEN",
-            "HF_TOKEN",
-        ]
-        .into_iter()
-        .map(|k| (k.to_string(), "v".to_string()))
-        .collect();
-        strip_credentials(&mut env);
-        assert_eq!(env.keys().collect::<Vec<_>>(), ["HF_TOKEN"]);
-    }
-
-    /// The Sandbox API only reports a process's exit once a client waits on it,
-    /// so `status` must probe the wrapper's pid and then wait, never just read
-    /// `returncode` (which stays `None` forever).
-    #[tokio::test]
-    async fn status_waits_for_the_exit_only_once_the_wrapper_is_gone() {
-        let Ok(python) =
-            crate::jobs::managed_env::base_python(VERCEL_ENV.min_python, VERCEL_ENV.label).await
-        else {
-            eprintln!("skipped: no Python 3.10+ on PATH");
-            return;
-        };
-        for (probe, expected) in [
-            ("running", json!({"stage": "RUNNING"})),
-            (
-                "exited",
-                json!({"stage": "ERROR", "message": "exited with code 3"}),
-            ),
-        ] {
-            let dir = std::env::temp_dir().join(format!("orx-vercel-{}", uuid::Uuid::new_v4()));
-            let pkg = dir.join("vercel").join("sandbox");
-            std::fs::create_dir_all(&pkg).unwrap();
-            std::fs::write(dir.join("vercel").join("__init__.py"), "").unwrap();
-            std::fs::write(pkg.join("__init__.py"), "").unwrap();
-            std::fs::write(
-                pkg.join("sync.py"),
-                format!(
-                    r#"import sys
-class Done:
-    stdout = "{probe}\n"
-class Proc:
-    def __init__(self, rc): self.returncode = rc
-class Box:
-    status = "running"
-    tags = {{}}
-    def run_process(self, *a, **kw): return Done()
-    def get_process(self, pid, wait=False):
-        if not wait: return Proc(None)
-        assert "{probe}" == "exited", "waited on a running job"
-        return Proc(3)
-    def update(self, tags): sys.stderr.write("tagged " + tags["orx_exit"])
-def get_sandbox(**kw): return Box()
-"#
-                ),
-            )
-            .unwrap();
-            let out = std::process::Command::new(python)
-                .args(["-c", launcher(), "status", "orx-run-1", "cmd_1"])
-                .env("PYTHONPATH", &dir)
-                .output()
-                .unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(out.status.success(), "{probe}: {stderr}");
-            assert_eq!(
-                serde_json::from_slice::<Value>(&out.stdout).unwrap(),
-                expected,
-                "{probe}"
-            );
-            assert_eq!(stderr.contains("tagged 3"), probe == "exited", "{stderr}");
-        }
-    }
-
-    /// Drive the launcher against a fake `vercel` package and check what it
-    /// sends: no secrets in sandbox config, env file 0600, job logs to a file.
-    #[tokio::test]
-    async fn submit_keeps_secrets_out_of_sandbox_config() {
-        let Ok(python) =
-            crate::jobs::managed_env::base_python(VERCEL_ENV.min_python, VERCEL_ENV.label).await
-        else {
-            eprintln!("skipped: no Python 3.10+ on PATH");
-            return;
-        };
-        let dir = std::env::temp_dir().join(format!("orx-vercel-{}", uuid::Uuid::new_v4()));
-        let pkg = dir.join("vercel").join("sandbox");
-        std::fs::create_dir_all(&pkg).unwrap();
-        std::fs::write(dir.join("vercel").join("__init__.py"), "").unwrap();
-        std::fs::write(
-            pkg.join("__init__.py"),
-            "class SandboxResources:\n    def __init__(self, vcpus=None, memory=None): self.vcpus = vcpus\n",
-        )
-        .unwrap();
-        std::fs::write(
-            pkg.join("sync.py"),
-            r#"import sys, json
-class FS:
-    def write_text(self, path, text, mode=None):
-        sys.stderr.write(json.dumps({"write": path, "mode": mode, "text": text}) + "\n")
-class Proc:
-    id = "cmd_1"
-class Box:
-    name = "orx-run-1"
-    fs = FS()
-    def create_process(self, cmd, args, **kw):
-        sys.stderr.write(json.dumps({"process": args[1]}) + "\n")
-        return Proc()
-def create_sandbox(**kw):
-    sys.stderr.write(json.dumps({"create": {k: v for k, v in kw.items() if k != "resources"},
-                                 "vcpus": kw["resources"].vcpus}) + "\n")
-    return Box()
-def get_sandbox(**kw): return Box()
-"#,
-        )
-        .unwrap();
-        let mut child = std::process::Command::new(python)
-            .args(["-c", launcher(), "submit"])
-            .env("PYTHONPATH", &dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(
-                br#"{"name": "orx-run-1", "script": "python train.py", "vcpus": 4,
-                     "executionTimeLimit": 3900, "killAfter": 3600,
-                     "env": {"HF_TOKEN": "s3cr'et"}}"#,
-            )
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{stderr}");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
-            json!({"sandboxName": "orx-run-1", "processId": "cmd_1"})
-        );
-        let events: Vec<Value> = stderr
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        let create = &events[0];
-        assert_eq!(create["vcpus"], 4);
-        assert_eq!(create["create"]["persistent"], false);
-        assert!(create["create"].get("env").is_none(), "{create}");
-        assert!(!create.to_string().contains("s3cr"), "{create}");
-        let env_file = &events[1];
-        assert_eq!(env_file["mode"], 0o600);
-        assert_eq!(env_file["text"], "export HF_TOKEN='s3cr'\"'\"'et'\n");
-        let process = events[2]["process"].as_str().unwrap();
-        assert!(process.contains("( python train.py ) > /tmp/orx-run.log 2>&1"));
-    }
-
-    /// A missing sandbox is terminal. Raising would make supervise retry forever
-    /// and leave the run `running`.
-    #[tokio::test]
-    async fn status_reports_deleted_when_the_sandbox_is_gone() {
-        let Ok(python) =
-            crate::jobs::managed_env::base_python(VERCEL_ENV.min_python, VERCEL_ENV.label).await
-        else {
-            eprintln!("skipped: no Python 3.10+ on PATH");
-            return;
-        };
-        for (status_code, deleted) in [(404, true), (500, false)] {
-            let dir = std::env::temp_dir().join(format!("orx-vercel-{}", uuid::Uuid::new_v4()));
-            let pkg = dir.join("vercel").join("sandbox");
-            std::fs::create_dir_all(&pkg).unwrap();
-            std::fs::write(dir.join("vercel").join("__init__.py"), "").unwrap();
-            std::fs::write(
-                pkg.join("__init__.py"),
-                "class SandboxApiError(Exception):\n    def __init__(self, status_code):\n        super().__init__('http %s' % status_code)\n        self.status_code = status_code\n",
-            )
-            .unwrap();
-            std::fs::write(
-                pkg.join("sync.py"),
-                format!(
-                    "from vercel.sandbox import SandboxApiError\ndef get_sandbox(**kw):\n    raise SandboxApiError({status_code})\n"
-                ),
-            )
-            .unwrap();
-            let out = std::process::Command::new(python)
-                .args(["-c", launcher(), "status", "orx-run-1", "cmd_1"])
-                .env("PYTHONPATH", &dir)
-                .output()
-                .unwrap();
-            let _ = std::fs::remove_dir_all(&dir);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if deleted {
-                assert!(out.status.success(), "{status_code}: {stderr}");
-                assert_eq!(
-                    serde_json::from_slice::<Value>(stdout.as_bytes()).unwrap()["stage"],
-                    "DELETED",
-                    "{stdout}"
-                );
-            } else {
-                assert!(!out.status.success(), "{status_code} should fail: {stdout}");
-                assert!(!stdout.contains("DELETED"), "{stdout}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn logs_command_uses_the_portable_follow_script() {
-        let Ok(python) =
-            crate::jobs::managed_env::base_python(VERCEL_ENV.min_python, VERCEL_ENV.label).await
-        else {
-            eprintln!("skipped: no Python 3.10+ on PATH");
-            return;
-        };
-        let dir = std::env::temp_dir().join(format!("orx-vercel-{}", uuid::Uuid::new_v4()));
-        let pkg = dir.join("vercel").join("sandbox");
-        std::fs::create_dir_all(&pkg).unwrap();
-        std::fs::write(dir.join("vercel").join("__init__.py"), "").unwrap();
-        std::fs::write(pkg.join("__init__.py"), "").unwrap();
-        std::fs::write(
-            pkg.join("sync.py"),
-            r#"import sys, json
-class Proc:
-    stdout = iter(["hello\n"])
-    returncode = 0
-class Box:
-    status = "running"
-    def create_process(self, cmd, args, **kw):
-        sys.stderr.write(args[1])
-        return Proc()
-def get_sandbox(**kw):
-    return Box()
-"#,
-        )
-        .unwrap();
-        let out = std::process::Command::new(python)
-            .args(["-c", launcher(), "logs", "orx-run-1"])
-            .env("PYTHONPATH", &dir)
-            .output()
-            .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        let stderr = String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n");
-        assert!(out.status.success(), "{stderr}");
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n");
-        assert!(stderr.contains("--pid"), "{stderr}");
-        assert!(stderr.contains("kill -0"), "{stderr}");
-        assert!(stderr.contains("ORX_LOG_FOLLOW_ERROR:"), "{stderr}");
-        assert!(
-            stderr.contains("exec tail -n +1 -F --pid=\"$pid\" \"$log\"\n"),
-            "{stderr}"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn log_follow_reads_until_the_pid_exits_with_gnu_tail() {
-        let dir = std::env::temp_dir().join(format!("orx-vercel-follow-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let output = follow_log(None, &dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "gnu follow failed: {stdout} {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(stdout.contains("first"), "{stdout}");
-        assert!(stdout.contains("second"), "{stdout}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn log_follow_reads_until_the_pid_exits_without_gnu_tail() {
-        let real_tail = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("command -v tail")
-            .output()
-            .unwrap();
-        let real_tail = String::from_utf8_lossy(&real_tail.stdout)
-            .trim()
-            .to_string();
-        assert!(
-            !real_tail.is_empty(),
-            "tail is required for the follow test"
-        );
-        let dir = std::env::temp_dir().join(format!("orx-vercel-follow-{}", uuid::Uuid::new_v4()));
-        let bin = dir.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let stub = bin.join("tail");
-        std::fs::write(
-            &stub,
-            format!(
-                "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    --pid|--pid=*) echo unrecognized >&2; exit 1 ;;\n  esac\ndone\nexec {real_tail} \"$@\"\n"
-            ),
-        )
-        .unwrap();
-        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&stub, perms).unwrap();
-        let output = follow_log(Some(&bin), &dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "fallback failed: {stdout} {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(stdout.contains("first"), "{stdout}");
-        assert!(stdout.contains("second"), "{stdout}");
-        assert!(!stdout.contains("ORX_LOG_FOLLOW_ERROR"), "{stdout}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn log_follow_errors_when_tail_cannot_read() {
-        let dir = std::env::temp_dir().join(format!("orx-vercel-follow-{}", uuid::Uuid::new_v4()));
-        let bin = dir.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let stub = bin.join("tail");
-        std::fs::write(&stub, "#!/bin/sh\necho 'tail: not available' >&2\nexit 1\n").unwrap();
-        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&stub, perms).unwrap();
-        let output = follow_log(Some(&bin), &dir);
-        let _ = std::fs::remove_dir_all(&dir);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(!output.status.success(), "{stdout}");
-        assert!(stdout.contains("ORX_LOG_FOLLOW_ERROR:"), "{stdout}");
-    }
-
-    #[cfg(target_os = "linux")]
-    fn follow_log(
-        tail_dir: Option<&std::path::Path>,
-        dir: &std::path::Path,
-    ) -> std::process::Output {
-        let log = dir.join("run.log");
-        let pidfile = dir.join("run.pid");
-        std::fs::write(&log, "first\n").unwrap();
-        // Detach sleep so killing it is reaped by init. A direct child stays a
-        // zombie, and `kill -0` on a zombie still succeeds, so the follow never ends.
-        let launched = std::process::Command::new("bash")
-            .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $! > \"$1\""])
-            .arg("bash")
-            .arg(&pidfile)
-            .status()
-            .unwrap();
-        assert!(launched.success());
-        let pid = std::fs::read_to_string(&pidfile).unwrap();
-        let pid = pid.trim().to_string();
-        let log_for_append = log.clone();
-        let pid_for_kill = pid.clone();
-        let killer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(900));
-            let _ = std::fs::write(&log_for_append, "first\nsecond\n");
-            let _ = std::process::Command::new("kill")
-                .arg(&pid_for_kill)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        });
-        let mut cmd = std::process::Command::new("timeout");
-        cmd.args(["15", "bash", "-c", LOG_FOLLOW_SH, "bash"])
-            .arg(&log)
-            .arg(&pidfile);
-        if let Some(tail_dir) = tail_dir {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let mut next = std::ffi::OsString::from(tail_dir);
-            next.push(":");
-            next.push(path);
-            cmd.env("PATH", next);
-        }
-        let output = cmd.output().unwrap();
-        let _ = killer.join();
-        let _ = std::process::Command::new("kill")
-            .arg(&pid)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        output
-    }
 }

@@ -223,7 +223,7 @@ fn list(store: &Store, project_id: &str, opt: Option<&str>, all: bool, json: boo
                 idea.title.clone(),
                 idea.kind.as_str().to_string(),
                 idea.class
-                    .map(|class| class.as_str())
+                    .map(super::ideas::Class::as_str)
                     .unwrap_or("")
                     .to_string(),
                 idea.priority.to_string(),

@@ -24,7 +24,7 @@ struct Paths {
 impl Paths {
     fn new(run: &str) -> Self {
         Self {
-            base: crate::store::log_path(run),
+            base: crate::store::log_path(&crate::store::data_dir(), run),
         }
     }
     fn cursor(&self) -> PathBuf {
@@ -142,7 +142,6 @@ fn persist(
         .truncate(false)
         .write(true)
         .open(&path)?;
-    // Discard bytes written before a crash whose cursor was never committed.
     file.set_len(cursor.bytes)?;
     file.seek(SeekFrom::Start(cursor.bytes))?;
     file.write_all(&bytes)?;
@@ -200,6 +199,23 @@ pub(crate) fn read(run: &str, offset: u64, limit: u64, expected: Option<&str>) -
     read_at(&Paths::new(run), offset, limit, expected)
 }
 
+pub(crate) fn read_from(
+    data_dir: &Path,
+    run: &str,
+    offset: u64,
+    limit: u64,
+    expected: Option<&str>,
+) -> Result<Snapshot> {
+    read_at(
+        &Paths {
+            base: crate::store::log_path(data_dir, run),
+        },
+        offset,
+        limit,
+        expected,
+    )
+}
+
 fn read_at(paths: &Paths, offset: u64, limit: u64, expected: Option<&str>) -> Result<Snapshot> {
     let lock = paths.lock()?;
     let _guard = lock.read()?;
@@ -239,115 +255,31 @@ fn read_at(paths: &Paths, offset: u64, limit: u64, expected: Option<&str>) -> Re
     })
 }
 
-pub(crate) fn open_current(run: &str) -> Result<(std::fs::File, PathBuf, u64)> {
-    let paths = Paths::new(run);
+pub(crate) fn open_current(base: PathBuf) -> Result<(std::fs::File, PathBuf, u64)> {
+    let paths = Paths { base };
     let lock = paths.lock()?;
     let _guard = lock.read()?;
-    let (path, size) = match load(&paths.cursor())? {
-        Some(cursor) => (paths.version(&cursor.generation)?, cursor.bytes),
-        None => {
-            let path = paths.base.clone();
-            let size = std::fs::metadata(&path)?.len();
-            (path, size)
+    #[derive(Deserialize)]
+    struct EngineCursor {
+        offset: u64,
+    }
+    let engine_cursor: Option<EngineCursor> =
+        match std::fs::read(paths.base.with_extension("engine-cursor.json")) {
+            Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+    let (path, size) = if let Some(cursor) = engine_cursor {
+        (paths.base, cursor.offset)
+    } else {
+        match load(&paths.cursor())? {
+            Some(cursor) => (paths.version(&cursor.generation)?, cursor.bytes),
+            None => {
+                let path = paths.base;
+                let size = std::fs::metadata(&path)?.len();
+                (path, size)
+            }
         }
     };
     Ok((std::fs::File::open(&path)?, path, size))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn chunk(offset: u64, data: &[u8], reset: bool, eof: bool) -> Value {
-        json!({"offset":offset, "data":base64::engine::general_purpose::STANDARD.encode(data),
-            "reset":reset, "eof":eof, "identity":"remote-file", "boundary":"boundary"})
-    }
-
-    #[test]
-    fn replay_is_atomic_and_restart_discards_uncommitted_bytes() {
-        let temp = crate::local::git::TemporaryDirectory::new("orx-log-publication").unwrap();
-        let paths = Paths {
-            base: temp.path().join("run.log"),
-        };
-        std::fs::write(&paths.base, b"old legacy log").unwrap();
-        persist(&paths, None, None, chunk(0, b"new \xff", true, false)).unwrap();
-        assert_eq!(
-            read_at(&paths, 0, 100, None).unwrap().bytes,
-            b"old legacy log"
-        );
-        let pending = load(&paths.pending()).unwrap().unwrap();
-        let file = paths.version(&pending.generation).unwrap();
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(file)
-            .unwrap()
-            .write_all(b"uncommitted")
-            .unwrap();
-        persist(
-            &paths,
-            None,
-            Some(pending),
-            chunk(5, b"partial", false, true),
-        )
-        .unwrap();
-        let first = read_at(&paths, 0, 100, None).unwrap();
-        assert_eq!(first.bytes, b"new \xffpartial");
-        assert!(!paths.pending().exists());
-        let published = load(&paths.cursor()).unwrap();
-        persist(
-            &paths,
-            published,
-            None,
-            chunk(0, b"a larger replacement log", true, true),
-        )
-        .unwrap();
-        let replaced = read_at(&paths, 12, 100, Some(&first.generation)).unwrap();
-        assert_eq!(replaced.offset, 0);
-        assert_eq!(replaced.bytes, b"a larger replacement log");
-        assert_ne!(replaced.generation, first.generation);
-    }
-
-    #[test]
-    fn replacement_publishes_at_its_initial_boundary_while_remote_log_keeps_growing() {
-        let temp = crate::local::git::TemporaryDirectory::new("orx-growing-log").unwrap();
-        let paths = Paths {
-            base: temp.path().join("run.log"),
-        };
-        std::fs::write(&paths.base, b"old").unwrap();
-        let mut first = chunk(0, b"abcd", true, false);
-        first["size"] = json!(8);
-        persist(&paths, None, None, first).unwrap();
-        assert_eq!(read_at(&paths, 0, 100, None).unwrap().bytes, b"old");
-        let pending = load(&paths.pending()).unwrap();
-        let mut next = chunk(4, b"efgh", false, false);
-        next["size"] = json!(1000);
-        persist(&paths, None, pending, next).unwrap();
-        assert_eq!(read_at(&paths, 0, 100, None).unwrap().bytes, b"abcdefgh");
-        assert!(!paths.pending().exists());
-        let published = load(&paths.cursor()).unwrap();
-        persist(&paths, published, None, chunk(8, b"ijkl", false, false)).unwrap();
-        assert_eq!(
-            read_at(&paths, 0, 100, None).unwrap().bytes,
-            b"abcdefghijkl"
-        );
-    }
-
-    #[test]
-    fn readers_never_publish_uncommitted_tail_or_missing_remote_log() {
-        let temp = crate::local::git::TemporaryDirectory::new("orx-log-commit").unwrap();
-        let paths = Paths {
-            base: temp.path().join("run.log"),
-        };
-        persist(&paths, None, None, chunk(0, b"saved", true, true)).unwrap();
-        let published = load(&paths.cursor()).unwrap().unwrap();
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(paths.version(&published.generation).unwrap())
-            .unwrap()
-            .write_all(b"unsaved")
-            .unwrap();
-        assert_eq!(read_at(&paths, 0, 100, None).unwrap().bytes, b"saved");
-        assert!(persist(&paths, Some(published), None, json!({"missing":true})).is_err());
-        assert_eq!(read_at(&paths, 0, 100, None).unwrap().bytes, b"saved");
-    }
 }

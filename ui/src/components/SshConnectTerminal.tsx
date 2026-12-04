@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useTerminalSession } from "./useTerminalSession";
+import { useWorkspace } from "../workspace";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { Check, X } from "lucide-react";
 import type { SlurmPreflight, SshPreflight } from "../api";
 import { ltr } from "../i18n";
@@ -14,7 +16,7 @@ export type SshConnectResult =
 const TERMINAL_CLASS_NAME = "overflow-hidden rounded-md bg-terminal p-2";
 
 function isStringArray(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === "string");
+  return Array.isArray(value) && value.every((item: unknown) => typeof item === "string");
 }
 
 function isSshPreflight(value: unknown): value is SshPreflight {
@@ -92,10 +94,6 @@ export function SshConnectTerminal({
 
 type CommandStatus = "running" | "done" | "failed" | "closed";
 
-/** Runs a note's command in place (harness setup via `/api/harnesses/setup`,
- * `gh auth login` via the settings allowlist), so the user never copies it into
- * a terminal of their own. Framed like an app window; after the command exits
- * the same terminal continues as the user's shell for follow-ups. */
 export function SettingsCommandTerminal({ path, label, className = "mt-4 overflow-hidden rounded-lg border border-border", heightClass = "h-80", onComplete, onError, onClose }: {
   path: string;
   label: string;
@@ -156,28 +154,23 @@ export function SettingsCommandTerminal({ path, label, className = "mt-4 overflo
   );
 }
 
-export function CommandTerminal({ path, label, command, heightClass = "h-40", frame = "card", palette = "dark", shellAfter = false, active = true, awaitingApproval = false, onComplete, onError, onClosed }: {
+export function CommandTerminal({ path, label, command, heightClass = "h-40", frame = "card", palette = "dark", shellAfter = false, active = true, awaitingApproval = false, sendRef, onComplete, onError, onClosed }: {
   path: string;
   label: string;
   command?: string;
   heightClass?: string;
-  /** `bare` drops the rounded card so a caller can supply its own chrome. */
   frame?: "card" | "bare";
   palette?: TerminalPalette;
-  /** The server follows a command that ran with the user's shell, so the socket
-   * stays up and input stays enabled after a command failure. */
   shellAfter?: boolean;
   active?: boolean;
   awaitingApproval?: boolean;
+  sendRef?: RefObject<((message: object) => void) | null>;
   onComplete: (value: unknown) => boolean;
-  /** `sessionEnded` is false for a server-reported failure the follow-up shell
-   * continues past (`shellAfter`); true whenever the terminal is done for. */
   onError?: (error: string, sessionEnded: boolean) => void;
-  /** The session ended after the command finished (the follow-up shell exited). */
   onClosed?: () => void;
 }) {
+  const { socketUrl } = useWorkspace();
   const wrapRef = useRef<HTMLDivElement>(null);
-  const terminalRef = useRef<ReturnType<typeof mountTerminal>["terminal"] | null>(null);
   const completeRef = useRef(onComplete);
   const errorRef = useRef(onError);
   const closedRef = useRef(onClosed);
@@ -186,35 +179,27 @@ export function CommandTerminal({ path, label, command, heightClass = "h-40", fr
   errorRef.current = onError;
   closedRef.current = onClosed;
 
-  useEffect(() => {
-    const wrap = wrapRef.current;
-    if (!wrap) return;
-    const { terminal, dispose } = mountTerminal(wrap, awaitingApproval, true, palette);
-    terminalRef.current = terminal;
+  const session = useTerminalSession(wrapRef, JSON.stringify([path, command, awaitingApproval, palette, shellAfter]), (wrap) => {
+    const mounted = mountTerminal(wrap, awaitingApproval, true, palette);
+    const { terminal } = mounted;
     if (awaitingApproval) {
       if (command) terminal.writeln(`$ ${command}`);
-      return () => {
-        terminalRef.current = null;
-        dispose();
-      };
+      return mounted;
     }
-    terminal.focus();
-    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const url = new URL(path, `${protocol}//${location.host}`);
+    if (active) terminal.focus();
+    const url = socketUrl(path);
     const socket = new WebSocket(url);
     socket.binaryType = "arraybuffer";
     let completed = false;
     let failed = false;
     const fail = (message: string, sessionEnded: boolean) => {
       if (failed) {
-        // A later failure (the follow-up shell not starting) still deserves a line.
         if (!sessionEnded) terminal.writeln(message);
         return;
       }
       failed = true;
       terminal.writeln(`\r\n${message}`);
       errorRef.current?.(message, sessionEnded);
-      // A server-reported failure is followed by the shell, which still takes input.
       if (shellAfter && !sessionEnded) return;
       terminal.options.disableStdin = true;
       terminal.blur();
@@ -232,6 +217,7 @@ export function CommandTerminal({ path, label, command, heightClass = "h-40", fr
     socket.onopen = () => {
       if (command) terminal.writeln(`$ ${command}`);
       socket.send(JSON.stringify({ type: "resize", cols: terminal.cols, rows: terminal.rows }));
+      if (sendRef) sendRef.current = (message) => socket.send(JSON.stringify(message));
     };
     socket.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer) {
@@ -252,7 +238,6 @@ export function CommandTerminal({ path, label, command, heightClass = "h-40", fr
       }
       const message = serverError(value);
       if (!message) return;
-      // After completion only the follow-up shell can fail; the command's result stands.
       if (completed) terminal.writeln(message);
       else fail(message, !shellAfter);
     };
@@ -269,7 +254,8 @@ export function CommandTerminal({ path, label, command, heightClass = "h-40", fr
       }
     };
 
-    return () => {
+    return { ...mounted, dispose: () => {
+      if (sendRef) sendRef.current = null;
       socket.onopen = null;
       socket.onmessage = null;
       socket.onerror = null;
@@ -277,18 +263,19 @@ export function CommandTerminal({ path, label, command, heightClass = "h-40", fr
       input.dispose();
       resize.dispose();
       socket.close();
-      terminalRef.current = null;
-      dispose();
-    };
-  }, [path, command, awaitingApproval, palette, shellAfter]);
+      mounted.dispose();
+    } };
+  });
 
   useEffect(() => {
-    const terminal = terminalRef.current;
+    const terminal = session.current?.mounted.terminal;
     if (!terminal) return;
-    terminal.options.disableStdin = awaitingApproval || !active || error !== null;
+    // Stays on while inactive: disabled stdin also drops xterm's replies, and Windows'
+    // ConPTY holds the command's output until its cursor query is answered.
+    terminal.options.disableStdin = awaitingApproval || error !== null;
     if (!awaitingApproval && active && error === null) terminal.focus();
     else terminal.blur();
-  }, [active, error, awaitingApproval]);
+  }, [active, error, awaitingApproval, session]);
 
   return (
     <div className={frame === "card" ? "mt-3" : "contents"}>
@@ -310,9 +297,9 @@ export function SshTerminalTranscript({ host, transcript }: { host: string; tran
   useEffect(() => {
     const wrap = wrapRef.current;
     if (!wrap) return;
-    const { terminal, dispose } = mountTerminal(wrap, true, true);
-    terminal.write(transcript);
-    return dispose;
+    const mounted = mountTerminal(wrap, true, true);
+    mounted.terminal.write(transcript);
+    return () => mounted.dispose();
   }, [transcript]);
 
   return (

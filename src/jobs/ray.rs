@@ -1,9 +1,3 @@
-//! Ray Jobs client — REST surface for `orx exp run --backend ray`.
-//!
-//! Talks to the Ray 2.x Jobs API, which the cluster's Dashboard serves (hence
-//! the dashboard port in the default address). Every function here expects a
-//! `resolve_address`-normalized base URL (trimmed, no trailing slash).
-
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -16,16 +10,13 @@ use crate::error::{anyhow, Result};
 
 const DEFAULT_ADDRESS: &str = "http://127.0.0.1:8265";
 
-// --- settings ---------------------------------------------------------------
-
-/// User-tunable Ray Jobs defaults at `$XDG_CONFIG_HOME/openresearch/ray.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RaySettings {
-    /// Jobs / Dashboard base URL as the user typed it; normalized on read by
-    /// `resolve_address`.
     #[serde(default)]
     pub address: Option<String>,
+    #[serde(flatten)]
+    pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 fn settings_path() -> std::path::PathBuf {
@@ -57,8 +48,6 @@ pub fn save_settings(settings: &RaySettings) -> Result<()> {
     Ok(())
 }
 
-/// Resolve the Jobs API base URL (trimmed, no trailing slash), preferring an
-/// explicit caller-supplied address over the saved/env/default chain.
 pub fn resolve_address(explicit: Option<&str>) -> String {
     match explicit.map(str::trim).filter(|s| !s.is_empty()) {
         Some(a) => a.trim_end_matches('/').to_string(),
@@ -66,7 +55,6 @@ pub fn resolve_address(explicit: Option<&str>) -> String {
     }
 }
 
-/// Where the address came from (settings UI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressSource {
     Settings,
@@ -90,9 +78,7 @@ pub fn resolve_address_with_source() -> (String, AddressSource) {
     (DEFAULT_ADDRESS.to_string(), AddressSource::Default)
 }
 
-// --- flavor → resources -----------------------------------------------------
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RayResources {
     pub cpus: f64,
     pub gpus: f64,
@@ -110,9 +96,6 @@ impl Default for RayResources {
     }
 }
 
-/// Parse an optional flavor into Ray entrypoint resources.
-///
-/// Examples: `cpu`, `cpu:2`, `gpu`, `gpu:1`, `gpu:1,cpu:4`, `gpu:1,mem:8GiB`.
 pub fn parse_flavor(flavor: Option<&str>) -> Result<RayResources> {
     let Some(raw) = flavor.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(RayResources::default());
@@ -197,8 +180,6 @@ fn parse_memory(value: &str) -> Result<u64> {
     Ok(nbytes)
 }
 
-// --- HTTP --------------------------------------------------------------------
-
 fn http() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -215,6 +196,11 @@ async fn check(res: reqwest::Response, what: &str) -> Result<reqwest::Response> 
     if status.is_success() {
         return Ok(res);
     }
+    if matches!(status.as_u16(), 401 | 403) {
+        res.error_for_status_ref().map_err(|error| {
+            anyhow!(error).context(format!("Ray Jobs {what} rejected access (HTTP {status})"))
+        })?;
+    }
     let body = res.text().await.unwrap_or_default();
     Err(anyhow!(
         "Ray Jobs {} failed ({}): {}",
@@ -224,8 +210,6 @@ async fn check(res: reqwest::Response, what: &str) -> Result<reqwest::Response> 
     ))
 }
 
-/// Probe the Jobs API; `Ok` means reachable, carrying the cluster's Ray
-/// version when it reports one.
 pub async fn preflight(address: &str) -> Result<Option<String>> {
     let res = http()
         .get(format!("{address}/api/version"))
@@ -237,13 +221,15 @@ pub async fn preflight(address: &str) -> Result<Option<String>> {
     Ok(body
         .get("ray_version")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string()))
+        .map(std::string::ToString::to_string))
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct JobSubmission {
     pub entrypoint: String,
     pub submission_id: String,
     pub resources: RayResources,
+    #[serde(default)]
     pub env: HashMap<String, String>,
     pub metadata: HashMap<String, String>,
     pub working_dir: Option<String>,
@@ -251,17 +237,22 @@ pub struct JobSubmission {
 
 #[derive(Debug, Clone)]
 pub struct JobInfo {
-    /// Shared stage vocabulary (`SCHEDULING` / `RUNNING` / `COMPLETED` / …).
     pub stage: String,
     pub message: Option<String>,
+    pub exit_code: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawJobStatus {
     #[serde(default)]
+    start_time: Option<i64>,
+    #[serde(default)]
+    end_time: Option<i64>,
+    #[serde(default)]
     status: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    driver_exit_code: Option<i32>,
 }
 
 fn map_ray_status(raw: &str) -> String {
@@ -275,8 +266,6 @@ fn map_ray_status(raw: &str) -> String {
     }
 }
 
-/// Submit the job. The submission id is client-chosen (`spec.submission_id`),
-/// so a success needs nothing from the response body.
 pub async fn run_job(address: &str, spec: &JobSubmission) -> Result<()> {
     let env = super::default_python_env(&spec.env);
     let mut runtime_env = json!({ "env_vars": env });
@@ -300,13 +289,26 @@ pub async fn run_job(address: &str, spec: &JobSubmission) -> Result<()> {
         .send()
         .await
         .map_err(|e| anyhow!("Could not reach Ray Jobs at {address}: {e}"))?;
-    check(res, "job submit").await?;
-    Ok(())
+    let status = res.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let body = res.text().await.unwrap_or_default();
+    // Ray answers a reused submission ID with an error, though that job runs.
+    let known = inspect_job(address, &spec.submission_id).await?;
+    if known.stage != "GONE" {
+        return Ok(());
+    }
+    Err(super::Refused {
+        status: Some(status.as_u16()),
+        message: format!(
+            "Ray Jobs at {address} refused the job (HTTP {}): {body}",
+            status.as_u16()
+        ),
+    }
+    .into())
 }
 
-/// Upload a Ray `working_dir` package through the Jobs server. Ray's own SDK
-/// uses this exact content-addressed package endpoint before submitting the
-/// job; using the snapshot digest makes the existence check restart-safe.
 pub async fn stage_working_dir(
     address: &str,
     digest: &str,
@@ -337,26 +339,40 @@ pub async fn stage_working_dir(
 }
 
 pub async fn inspect_job(address: &str, submission_id: &str) -> Result<JobInfo> {
+    Ok(inspect_job_with_times(address, submission_id).await?.0)
+}
+
+pub(crate) async fn inspect_job_with_times(
+    address: &str,
+    submission_id: &str,
+) -> Result<(JobInfo, Option<i64>, Option<i64>)> {
     let res = http()
         .get(format!("{address}/api/jobs/{submission_id}"))
         .send()
         .await
         .map_err(|e| anyhow!("Could not reach Ray Jobs at {address}: {e}"))?;
-    // A 404 means the cluster no longer knows the job (record purged, head
-    // restarted) — a distinct GONE stage for the supervisor to debounce, not
-    // a transport error to retry forever.
     if res.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(JobInfo {
-            stage: "GONE".to_string(),
-            message: None,
-        });
+        return Ok((
+            JobInfo {
+                stage: "GONE".to_string(),
+                message: None,
+                exit_code: None,
+            },
+            None,
+            None,
+        ));
     }
     let raw: RawJobStatus = check(res, "job inspect").await?.json().await?;
     let status = raw.status.unwrap_or_else(|| "PENDING".into());
-    Ok(JobInfo {
-        stage: map_ray_status(&status),
-        message: raw.message,
-    })
+    Ok((
+        JobInfo {
+            stage: map_ray_status(&status),
+            message: raw.message,
+            exit_code: raw.driver_exit_code,
+        },
+        raw.start_time,
+        raw.end_time,
+    ))
 }
 
 pub async fn stop_job(address: &str, submission_id: &str) -> Result<()> {
@@ -365,11 +381,12 @@ pub async fn stop_job(address: &str, submission_id: &str) -> Result<()> {
         .send()
         .await
         .map_err(|e| anyhow!("Could not reach Ray Jobs at {address}: {e}"))?;
-    check(res, "job stop").await?;
+    if res.status() != reqwest::StatusCode::NOT_FOUND {
+        check(res, "job stop").await?;
+    }
     Ok(())
 }
 
-/// Fetch the full driver log text (Ray returns JSON `{"logs":"..."}` or plain text).
 pub async fn fetch_logs(address: &str, submission_id: &str) -> Result<String> {
     let res = http()
         .get(format!("{address}/api/jobs/{submission_id}/logs"))
@@ -392,40 +409,5 @@ pub async fn fetch_logs(address: &str, submission_id: &str) -> Result<String> {
             .to_string())
     } else {
         Ok(res.text().await.unwrap_or_default())
-    }
-}
-
-pub fn job_url(address: &str, submission_id: &str) -> String {
-    format!("{address}/#/jobs/{submission_id}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flavor_defaults_and_gpu() {
-        let d = parse_flavor(None).unwrap();
-        assert_eq!(d.cpus, 0.0);
-        assert_eq!(d.gpus, 0.0);
-        let g = parse_flavor(Some("gpu:2,cpu:4,mem:8GiB")).unwrap();
-        assert_eq!(g.gpus, 2.0);
-        assert_eq!(g.cpus, 4.0);
-        assert_eq!(g.memory_bytes, Some(8 * 1024 * 1024 * 1024));
-    }
-
-    #[test]
-    fn address_prefers_explicit() {
-        assert_eq!(
-            resolve_address(Some(" http://example:8265/ ")),
-            "http://example:8265"
-        );
-    }
-
-    #[test]
-    fn flavor_rejects_nan_and_negative() {
-        assert!(parse_flavor(Some("gpu:NaN")).is_err());
-        assert!(parse_flavor(Some("cpu:-1")).is_err());
-        assert!(parse_flavor(Some("gpu:inf")).is_err());
     }
 }

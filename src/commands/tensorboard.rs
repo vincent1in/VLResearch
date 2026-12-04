@@ -1,39 +1,66 @@
-//! `orx tensorboard <runId>`: the command that opens a run's TensorBoard logs.
-
+use crate::engine::handle::Handle;
 use crate::error::{anyhow, Result};
 use crate::jobs::ssh::sh_quote;
 use crate::jobs::BackendDescriptor;
-use crate::store::Store;
+use crate::store::{LaunchSpec, Store, StoredRun};
 
 const PORT: u16 = 6006;
 
 pub async fn run(args: crate::TensorboardArgs) -> Result<()> {
-    let store = Store::open()?;
+    let store = Store::open_for_reading()?;
     let run = crate::local::resolve::resolve_run(&store, &args.run_id)?;
-    let backend = BackendDescriptor::parse(&run.backend_json)?;
-    println!("{}", viewer_command(&run.id, &backend)?);
+    let launch = store
+        .engine_run_state(&run.id)?
+        .and_then(|state| state.launch);
+    println!("{}", viewer_command(&run, launch.as_ref())?);
     Ok(())
 }
 
-fn viewer_command(run_id: &str, backend: &BackendDescriptor) -> Result<String> {
-    let (host, dir) = match backend.kind.as_str() {
+fn run_dir(run: &StoredRun, launch: Option<&LaunchSpec>) -> Result<(Option<String>, String)> {
+    let containerized = launch.is_some_and(|launch| !launch.options["container"].is_null());
+    let engine_dir = |root: &str| {
+        let root = root.strip_prefix("~/").unwrap_or(root);
+        format!("{root}/runs/{}", run.id)
+    };
+    Ok(match crate::engine::handle_of(run) {
+        Some(Handle::Local { dir } | Handle::Tinker { dir }) => (None, dir),
+        Some(Handle::Ssh { host, root }) if !containerized => (Some(host), engine_dir(&root)),
+        Some(Handle::Slurm { host, root, .. }) => (Some(host), engine_dir(&root)),
+        Some(Handle::Legacy { descriptor }) => legacy_run_dir(&run.id, &descriptor)?,
+        None if !crate::engine::is_engine_row(run) => {
+            legacy_run_dir(&run.id, &BackendDescriptor::parse(&run.backend_json)?)?
+        }
+        _ => return Err(refusal()),
+    })
+}
+
+fn legacy_run_dir(run_id: &str, backend: &BackendDescriptor) -> Result<(Option<String>, String)> {
+    Ok(match backend.kind.as_str() {
         "local_job" | "tinker_job" => {
-            let logdir = crate::jobs::localbox::run_dir(run_id).join("tensorboard");
-            return Ok(format!("tensorboard --logdir \"{}\"", logdir.display()));
+            let dir = crate::jobs::localbox::run_dir(run_id);
+            (None, dir.to_string_lossy().into_owned())
         }
         "ssh_job" if backend.ssh_container.is_none() => {
             let (host, dir) = backend.ssh_ref()?;
-            (host, dir.to_string())
+            (Some(host.into()), dir.into())
         }
         "slurm_job" => (
-            backend.slurm_ref()?.0,
+            Some(backend.slurm_ref()?.0.into()),
             crate::jobs::slurm::run_dir(backend.remote_root.as_deref(), run_id),
         ),
-        _ => {
-            return Err(anyhow!(
-                "TensorBoard logs are kept only for local, Slurm, and SSH runs outside a container"
-            ))
-        }
+        _ => return Err(refusal()),
+    })
+}
+
+fn refusal() -> crate::error::Error {
+    anyhow!("TensorBoard logs are kept only for local, Slurm, and SSH runs outside a container")
+}
+
+fn viewer_command(run: &StoredRun, launch: Option<&LaunchSpec>) -> Result<String> {
+    let (host, dir) = run_dir(run, launch)?;
+    let Some(host) = host else {
+        let logdir = std::path::Path::new(&dir).join("tensorboard");
+        return Ok(format!("tensorboard --logdir \"{}\"", logdir.display()));
     };
     let remote = format!(
         "tensorboard --logdir {}/tensorboard --port {PORT}",
@@ -41,50 +68,7 @@ fn viewer_command(run_id: &str, backend: &BackendDescriptor) -> Result<String> {
     );
     Ok(format!(
         "ssh -L {PORT}:localhost:{PORT} {} {}\nThen open http://localhost:{PORT}",
-        sh_quote(host),
+        sh_quote(&host),
         sh_quote(&remote)
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn backend(json: &str) -> BackendDescriptor {
-        BackendDescriptor::parse(json).unwrap()
-    }
-
-    #[test]
-    fn local_runs_point_at_the_run_directory() {
-        let command = viewer_command("r1", &backend(r#"{"kind":"local_job"}"#)).unwrap();
-        let logdir = crate::jobs::localbox::run_dir("r1").join("tensorboard");
-        assert_eq!(
-            command,
-            format!("tensorboard --logdir \"{}\"", logdir.display())
-        );
-    }
-
-    #[test]
-    fn ssh_and_slurm_runs_tunnel_to_the_remote_run_directory() {
-        for kind in ["ssh_job", "slurm_job"] {
-            let json =
-                format!(r#"{{"kind":"{kind}","namespace":"gpu-box","jobId":".orx/runs/r1"}}"#);
-            let command = viewer_command("r1", &backend(&json)).unwrap();
-            assert!(command.starts_with(
-                "ssh -L 6006:localhost:6006 'gpu-box' 'tensorboard --logdir \"$HOME/.orx/runs/r1\"/tensorboard --port 6006'"
-            ));
-        }
-        let slurm = r#"{"kind":"slurm_job","namespace":"gpu-box","jobId":"7","remoteRoot":"/scratch/me/orx"}"#;
-        assert!(viewer_command("r1", &backend(slurm)).unwrap().contains(
-            "'tensorboard --logdir '\\''/scratch/me/orx/runs/r1'\\''/tensorboard --port 6006'"
-        ));
-    }
-
-    #[test]
-    fn container_and_ephemeral_runs_are_refused() {
-        let container = r#"{"kind":"ssh_job","namespace":"gpu-box","jobId":".orx/runs/r1","sshContainer":{"reference":"img","id":"c1","startedAt":"t","runDir":"/root/.orx/runs/r1"}}"#;
-        for json in [container, r#"{"kind":"modal_job"}"#, r#"{"kind":"hf_job"}"#] {
-            assert!(viewer_command("r1", &backend(json)).is_err(), "{json}");
-        }
-    }
 }

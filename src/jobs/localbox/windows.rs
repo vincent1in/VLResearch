@@ -30,7 +30,7 @@ fn own(handle: HANDLE) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-pub(super) fn spawn(command: &mut Command, dir: &Path) -> Result<Child> {
+pub(crate) fn spawn(command: &mut Command, dir: &Path) -> Result<Child> {
     let name = format!("Local\\orx-job-{}", uuid::Uuid::new_v4());
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let attributes = SECURITY_ATTRIBUTES {
@@ -57,7 +57,6 @@ pub(super) fn spawn(command: &mut Command, dir: &Path) -> Result<Child> {
         let _ = child.wait();
         return Err(error);
     }
-    // Bash keeps the inherited handle open so a separate supervisor can reopen the job.
     Ok(child)
 }
 
@@ -99,14 +98,15 @@ pub(super) fn open_job(dir: &Path) -> io::Result<OwnedHandle> {
     own(unsafe { OpenJobObjectW(JOB_OBJECT_TERMINATE | JOB_OBJECT_QUERY, 0, wide.as_ptr()) })
 }
 
-pub(super) fn cancel(dir: &Path, pid: &str) -> Result<()> {
-    if super::exit_code_state(dir).is_some() {
-        return Ok(());
+pub(super) fn cancel(dir: &Path) -> Result<()> {
+    if !dir.join("windows_job").try_exists()? {
+        let pid = std::fs::read_to_string(dir.join("pid"))?;
+        return super::terminate_tree(pid.trim());
     }
     let job = match open_job(dir) {
         Ok(job) => job,
         Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
-            return super::terminate_tree(pid);
+            return Ok(());
         }
         Err(error) => return Err(error.into()),
     };
@@ -115,21 +115,7 @@ pub(super) fn cancel(dir: &Path, pid: &str) -> Result<()> {
         return Err(io::Error::last_os_error().into());
     }
     for _ in 0..50 {
-        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: info is writable and its size matches the requested information class.
-        if unsafe {
-            QueryInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectBasicAccountingInformation,
-                std::ptr::from_mut(&mut info).cast(),
-                std::mem::size_of_val(&info) as u32,
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        if info.ActiveProcesses == 0 {
+        if !active(&job)? {
             if super::exit_code_state(dir).is_none() {
                 std::fs::write(dir.join("exit_code"), "1\n")?;
             }
@@ -138,4 +124,34 @@ pub(super) fn cancel(dir: &Path, pid: &str) -> Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     Err(anyhow!("Could not terminate all local run processes"))
+}
+
+pub(super) fn job_is_running(dir: &Path) -> io::Result<bool> {
+    let job = match open_job(dir) {
+        Ok(job) => job,
+        Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
+            return Ok(false)
+        }
+        Err(error) => return Err(error),
+    };
+    active(&job)
+}
+
+fn active(job: &OwnedHandle) -> io::Result<bool> {
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    // SAFETY: `job` is a live job handle with query access, and `info` is a writable record of
+    // exactly the size passed, matching the requested JobObjectBasicAccountingInformation class.
+    if unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicAccountingInformation,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.ActiveProcesses != 0)
 }

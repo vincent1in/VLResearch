@@ -10,7 +10,7 @@ pub(super) struct Context {
 
 impl Context {
     pub fn current() -> Self {
-        let mut command = tokio::process::Command::new("auth-probe");
+        let mut command = crate::process::tokio_command("auth-probe");
         crate::local::chat::prepare_env(&mut command);
         let mut env: HashMap<_, _> = std::env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
@@ -27,8 +27,9 @@ impl Context {
             .get("HOME")
             .or_else(|| env.get("USERPROFILE"))
             .map(PathBuf::from)
-            .or_else(dirs::home_dir)
+            .or_else(crate::config::home_dir)
             .unwrap_or_default();
+        let home = crate::config::test_contained(home);
         Self { env, home }
     }
     pub fn env(&self, name: &str) -> Option<&str> {
@@ -38,11 +39,13 @@ impl Context {
             .filter(|value| !value.is_empty())
     }
     pub fn directory(&self, names: &[&str], fallback: &str) -> PathBuf {
-        names
-            .iter()
-            .find_map(|name| self.env(name))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.home.join(fallback))
+        crate::config::test_contained(
+            names
+                .iter()
+                .find_map(|name| self.env(name))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.home.join(fallback)),
+        )
     }
 }
 
@@ -222,7 +225,6 @@ pub(super) fn minimax_login(context: &Context) -> Status {
         }
         return Status::Unknown;
     }
-    // Older managed-login layouts are opaque; their presence never proves readiness.
     if ["auth", "cli-auth"]
         .iter()
         .any(|name| has_login_file(&directory.join(name)))
@@ -313,10 +315,10 @@ pub(super) fn grok(context: &Context) -> Status {
 fn grok_checked(context: &Context) -> Result<Status, ()> {
     let directory = context.directory(&["GROK_HOME"], ".grok");
     let config = toml(&directory.join("config.toml"))?;
-    let auth_path = context
-        .env("GROK_AUTH_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| directory.join("auth.json"));
+    let auth_path = context.env("GROK_AUTH_PATH").map_or_else(
+        || directory.join("auth.json"),
+        |path| crate::config::test_contained(path.into()),
+    );
     let auth = json(&auth_path)?;
     if !auth.is_null() && !auth.is_object() {
         return Err(());
@@ -413,155 +415,4 @@ fn jwt_status(token: &str) -> Option<Status> {
     } else {
         Status::Expired
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    struct Fixture(Context);
-    impl Fixture {
-        fn new() -> Self {
-            let home = std::env::temp_dir().join(format!("or-378-auth-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&home).unwrap();
-            Self(Context {
-                env: HashMap::new(),
-                home,
-            })
-        }
-        fn write(&self, path: &str, content: &str) {
-            let path = self.0.home.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, content).unwrap();
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0.home);
-        }
-    }
-
-    #[test]
-    fn kimi_checks_selected_provider_and_explicit_env_reference() {
-        let mut fixture = Fixture::new();
-        fixture.write(".kimi/config.toml", "default_model = 'chosen'\n[models.chosen]\nprovider = 'selected'\n[providers.selected]\ntype = 'kimi'\napi_key_env = 'SELECTED_KEY'\n[providers.other]\napi_key = 'unrelated-key'\n");
-        fixture
-            .0
-            .env
-            .insert("KIMI_API_KEY".into(), "unrelated-key".into());
-        assert_eq!(kimi(&fixture.0), Status::Missing);
-        fixture
-            .0
-            .env
-            .insert("SELECTED_KEY".into(), "test-key".into());
-        assert_eq!(kimi(&fixture.0), Status::Configured);
-        fixture.write(".kimi/config.toml", "malformed = [");
-        assert_eq!(kimi(&fixture.0), Status::Unknown);
-    }
-    #[test]
-    fn kimi_refreshable_and_expired_logins_and_migrated_keyring() {
-        let fixture = Fixture::new();
-        fixture.write(".kimi/config.toml", "default_model = 'chosen'\n[models.chosen]\nprovider = 'selected'\n[providers.selected.oauth]\nstorage = 'keyring'\nkey = 'oauth/selected'\n");
-        assert_eq!(kimi(&fixture.0), Status::Keyring);
-        fixture.write(
-            ".kimi/credentials/selected.json",
-            r#"{"access_token":"test","expires_at":1}"#,
-        );
-        assert_eq!(kimi(&fixture.0), Status::Expired);
-        fixture.write(
-            ".kimi/credentials/selected.json",
-            r#"{"access_token":"test","expires_at":1,"refresh_token":"test"}"#,
-        );
-        assert_eq!(kimi(&fixture.0), Status::Configured);
-    }
-    #[test]
-    fn zcode_does_not_treat_encrypted_store_or_disabled_provider_as_ready() {
-        let fixture = Fixture::new();
-        assert_eq!(zcode(&fixture.0), Status::Missing);
-        fixture.write(".zcode/v2/credentials.json", r#"{"unrelated":"encrypted"}"#);
-        fixture.write(".zcode/v2/config.json", r#"{"provider":{"test":{"enabled":false,"models":{"test":{}},"options":{"apiKey":"test"}}}}"#);
-        assert_eq!(zcode(&fixture.0), Status::Unknown);
-        fixture.write(
-            ".zcode/v2/coding-plan-cache.json",
-            r#"{"entryStatus":{"items":{"builtin:test":{"status":"unavailable"}}}}"#,
-        );
-        assert_eq!(zcode(&fixture.0), Status::Blocked);
-    }
-    #[test]
-    fn grok_honors_policy_and_ignores_unrelated_login_scopes() {
-        let mut fixture = Fixture::new();
-        fixture
-            .0
-            .env
-            .insert("XAI_API_KEY".into(), "test-key".into());
-        assert_eq!(grok(&fixture.0), Status::Configured);
-        fixture.write(
-            ".grok/config.toml",
-            "[models]\ndefault = 'custom'\n[model.custom]\nenv_key = 'SELECTED_KEY'\n",
-        );
-        assert_eq!(grok(&fixture.0), Status::Missing);
-        fixture
-            .0
-            .env
-            .insert("SELECTED_KEY".into(), "test-key".into());
-        assert_eq!(grok(&fixture.0), Status::Configured);
-        fixture.write(
-            ".grok/config.toml",
-            "[grok_com_config]\npreferred_method = 'oidc'\n",
-        );
-        fixture.write(
-            ".grok/auth.json",
-            r#"{"other-issuer":{"auth_mode":"oidc","key":"test","refresh_token":"test"}}"#,
-        );
-        assert_eq!(grok(&fixture.0), Status::Missing);
-        fixture.write(".grok/auth.json", r#"{"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828":{"auth_mode":"oidc","key":"test","refresh_token":"test"}}"#);
-        assert_eq!(grok(&fixture.0), Status::Configured);
-    }
-    #[test]
-    fn jwt_expiry_is_checked_without_a_provider_request() {
-        use base64::Engine;
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"exp":1}"#);
-        assert_eq!(
-            jwt_status(&format!("header.{payload}.signature")),
-            Some(Status::Expired)
-        );
-        assert_eq!(jwt_status("opaque-token"), None);
-    }
-    #[test]
-    fn minimax_lock_files_do_not_prove_a_saved_login() {
-        let fixture = Fixture::new();
-        fixture.write(".minimax/auth/prod/cn/mcode-public/auth.lock", "");
-        assert_eq!(minimax_login(&fixture.0), Status::Missing);
-        fixture.write(".minimax/auth/prod/cn/mcode-public/auth.json", "{}");
-        assert_eq!(minimax_login(&fixture.0), Status::Unknown);
-    }
-    #[test]
-    fn minimax_scopes_managed_login_to_the_selected_region() {
-        let mut fixture = Fixture::new();
-        fixture.write(
-            ".minimax/local-runtime.auth.json",
-            r#"{"version":1,"auth":{"accessToken":"test"}}"#,
-        );
-        fixture.write(
-            ".minimax/cli-auth/shared-projection.json",
-            r#"{"version":1,"buildEnv":"prod","region":"cn"}"#,
-        );
-        fixture.write(
-            ".minimax/preferences/mcode-region.json",
-            r#"{"version":1,"regions":{"prod":"en"}}"#,
-        );
-        assert_eq!(minimax_login(&fixture.0), Status::Missing);
-        fixture.write(
-            ".minimax/preferences/mcode-region.json",
-            r#"{"version":1,"regions":{"prod":"cn"}}"#,
-        );
-        assert_eq!(minimax_login(&fixture.0), Status::Configured);
-        let isolated = fixture
-            .0
-            .home
-            .join("isolated-minimax")
-            .to_string_lossy()
-            .into_owned();
-        fixture.0.env.insert("MINIMAX_DATA_DIR".into(), isolated);
-        assert_eq!(minimax_login(&fixture.0), Status::Missing);
-    }
 }

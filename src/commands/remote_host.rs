@@ -1,7 +1,3 @@
-//! Persistent SSH remote host and its private same-user control channel.
-
-// Windows compiles out the Unix-socket half; what only it reaches stays ungated, since the
-// half returns intact once the channel has a Windows transport.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
 use std::collections::HashSet;
@@ -11,7 +7,7 @@ use std::process::Stdio;
 use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -28,9 +24,13 @@ use crate::local::chat::ChatHost;
 use crate::store::Store;
 use crate::{RemoteHostArgs, RemoteHostCommand};
 
-pub(crate) const CONTROL_PROTOCOL: u32 = 1;
+pub(crate) const CONTROL_PROTOCOL: u32 = 2;
+static RESTART_BINARY: Mutex<Option<PathBuf>> = Mutex::new(None);
+pub(crate) static RESTART: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 pub(crate) const HOST_MARKER: &str = "ORX_REMOTE_HOST=";
 pub(crate) const ATTACHED_MARKER: &str = "ORX_REMOTE_ATTACHED=1";
+pub(crate) const HOST_NOT_RESPONDING: &str = "The persistent OpenResearch host is not responding.";
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
@@ -41,9 +41,13 @@ const MAX_CONTROL_LINE: usize = 64 * 1024;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HostDescriptor {
     pub instance_id: String,
+    #[serde(default)]
+    pub restarting_until: Option<u64>,
     pub hostname: String,
     pub port: u16,
     pub version: String,
+    #[serde(default)]
+    pub build_id: Option<String>,
     pub dashboard_protocol: u32,
     pub control_protocol: u32,
 }
@@ -69,6 +73,10 @@ pub(crate) struct StopRequest {
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ControlRequest {
     Status,
+    Restart {
+        expected_instance_id: String,
+        binary: PathBuf,
+    },
     Attach {
         expected_instance_id: String,
         token: String,
@@ -153,11 +161,6 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
             == 0
 }
 
-pub(crate) enum DashboardLockMode {
-    Shared,
-    Exclusive,
-}
-
 pub(crate) struct DashboardLock {
     release: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -173,7 +176,7 @@ impl Drop for DashboardLock {
 }
 
 impl DashboardLock {
-    pub(crate) fn acquire(data_dir: &Path, mode: DashboardLockMode) -> Result<Self> {
+    pub(crate) fn acquire(data_dir: &Path) -> Result<Self> {
         let path = shared_path(data_dir, "lock")?;
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -182,34 +185,15 @@ impl DashboardLock {
                 let mut lock = open_lock(&path).map_err(|error| {
                     anyhow!("Could not open dashboard lock {}: {error}", path.display())
                 })?;
-                match mode {
-                    DashboardLockMode::Shared => {
-                        let _guard = lock.try_read().map_err(|error| {
-                            if is_lock_conflict(&error) {
-                                anyhow!(
-                                    "A persistent OpenResearch host is already using this database."
-                                )
-                            } else {
-                                lock_error(&path, error)
-                            }
-                        })?;
-                        ready_tx.send(Ok(())).ok();
-                        let _ = release_rx.recv();
+                let _guard = lock.try_write().map_err(|error| {
+                    if is_lock_conflict(&error) {
+                        anyhow!("Another OpenResearch dashboard is already using this database.")
+                    } else {
+                        lock_error(&path, error)
                     }
-                    DashboardLockMode::Exclusive => {
-                        let _guard = lock.try_write().map_err(|error| {
-                            if is_lock_conflict(&error) {
-                                anyhow!(
-                                    "Another OpenResearch dashboard is already using this database."
-                                )
-                            } else {
-                                lock_error(&path, error)
-                            }
-                        })?;
-                        ready_tx.send(Ok(())).ok();
-                        let _ = release_rx.recv();
-                    }
-                }
+                })?;
+                ready_tx.send(Ok(())).ok();
+                let _ = release_rx.recv();
                 Ok(())
             })();
             if let Err(error) = result {
@@ -251,15 +235,14 @@ impl ControlServer {
         task.abort();
         let _ = task.await;
         let _ = std::fs::remove_file(socket_path);
-        if read_descriptor(&descriptor_path)
-            .is_some_and(|descriptor| descriptor.instance_id == instance_id)
-        {
+        if read_descriptor(&descriptor_path).is_some_and(|descriptor| {
+            descriptor.instance_id == instance_id && !crate::keep::handing_off()
+        }) {
             let _ = std::fs::remove_file(descriptor_path);
         }
     }
 }
 
-/// No Unix sockets on Windows: refuse `--remote-host` rather than start a host nothing can reach.
 #[cfg(not(unix))]
 pub(crate) async fn start_control_server(
     _descriptor: HostDescriptor,
@@ -284,8 +267,7 @@ pub(crate) async fn start_control_server(
 ) -> Result<ControlServer> {
     let data_dir = canonical_data_dir()?;
     let socket_path = control_socket_path(&data_dir)?;
-    if socket_path.exists() {
-        let metadata = std::fs::symlink_metadata(&socket_path)?;
+    if let Ok(metadata) = std::fs::symlink_metadata(&socket_path) {
         if metadata.file_type().is_symlink() || metadata_uid(&metadata) != effective_uid() {
             return Err(anyhow!(
                 "Refusing to replace an unsafe remote-host control socket."
@@ -298,7 +280,7 @@ pub(crate) async fn start_control_server(
     let descriptor_path = descriptor_path(&data_dir)?;
     write_descriptor(&descriptor_path, &descriptor)?;
     let instance_id = descriptor.instance_id.clone();
-    let task_descriptor = descriptor.clone();
+    let task_descriptor = descriptor;
     let control_gate = Arc::new(tokio::sync::Mutex::new(()));
     let task = tokio::spawn(async move {
         loop {
@@ -353,8 +335,45 @@ async fn handle_control(
         .map_err(|_| anyhow!("Timed out reading a remote-host control message."))??;
     let request: ControlRequest = serde_json::from_str(&line)?;
     match request {
+        ControlRequest::Restart {
+            expected_instance_id,
+            binary,
+        } => {
+            let _control = control_gate.lock().await;
+            if let Err(error) = verify_expected(&descriptor, Some(&expected_instance_id)) {
+                write_response(
+                    reader.get_mut(),
+                    &ControlResponse::Error {
+                        error: error.to_string(),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            if stopping.load(Ordering::SeqCst) {
+                write_response(
+                    reader.get_mut(),
+                    &ControlResponse::Error {
+                        error: "The remote OpenResearch host is already stopping.".into(),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            let mut descriptor = descriptor;
+            descriptor.restarting_until = Some(unix_seconds() + START_TIMEOUT.as_secs());
+            write_descriptor(&descriptor_path(&canonical_data_dir()?)?, &descriptor)?;
+            *RESTART_BINARY.lock().unwrap() = Some(binary);
+            stopping.store(true, Ordering::SeqCst);
+            let response =
+                write_response(reader.get_mut(), &ControlResponse::Stopping { descriptor }).await;
+            RESTART.notify_one();
+            response?;
+        }
         ControlRequest::Status => {
             if stopping.load(Ordering::SeqCst) {
+                let descriptor = read_descriptor(&descriptor_path(&canonical_data_dir()?)?)
+                    .unwrap_or(descriptor);
                 write_response(reader.get_mut(), &ControlResponse::Stopping { descriptor }).await?;
                 return Ok(());
             }
@@ -473,14 +492,14 @@ async fn stop_preview(chat: &ChatHost, auth: &RemoteAuth) -> StopPreview {
         active_turn_count: chat.busy_sessions().await.len(),
         queued_message_count: chat.queued_count(),
         pending_permission_count: chat.pending_permission_count(),
-        active_run_count: Store::open()
+        // Read-only: opening for writing queues behind every chat writer, past the control timeout.
+        active_run_count: Store::open_read_only(crate::store::data_dir())
             .and_then(|store| store.count_active_runs())
             .unwrap_or(0),
         attachment_count: auth.attachment_count(),
     }
 }
 
-/// The whole `orx remote-host` surface talks over the control socket.
 #[cfg(not(unix))]
 pub(crate) async fn run(_args: RemoteHostArgs) -> Result<()> {
     Err(anyhow!(
@@ -494,6 +513,7 @@ pub(crate) async fn run(args: RemoteHostArgs) -> Result<()> {
     match args.command {
         RemoteHostCommand::Ensure { expected_instance } => ensure(expected_instance).await,
         RemoteHostCommand::Status => print_status().await,
+        RemoteHostCommand::Restart { expected_instance } => restart(&expected_instance).await,
         RemoteHostCommand::Attach { expected_instance } => attach(&expected_instance).await,
         RemoteHostCommand::Stop => stop().await,
     }
@@ -502,7 +522,25 @@ pub(crate) async fn run(args: RemoteHostArgs) -> Result<()> {
 #[cfg(unix)]
 async fn ensure(expected_instance: Option<String>) -> Result<()> {
     let data_dir = canonical_data_dir()?;
-    match live_descriptor(&data_dir).await {
+    let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+    loop {
+        let descriptor = read_descriptor(&descriptor_path(&data_dir)?);
+        if !descriptor.as_ref().is_some_and(|descriptor| {
+            descriptor
+                .restarting_until
+                .is_some_and(|until| until > unix_seconds())
+        }) {
+            break;
+        }
+        verify_expected(descriptor.as_ref().unwrap(), expected_instance.as_deref())?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "Timed out waiting for the OpenResearch host to restart."
+            ));
+        }
+        tokio::time::sleep(crate::config::paced(Duration::from_millis(100))).await;
+    }
+    match live_descriptor(&data_dir).await? {
         LiveHost::Running(descriptor) => {
             verify_expected(&descriptor, expected_instance.as_deref())?;
             return print_descriptor(&descriptor);
@@ -522,35 +560,32 @@ async fn ensure(expected_instance: Option<String>) -> Result<()> {
         ));
     }
 
-    let mut start_lock = open_lock(&shared_path(&data_dir, "start.lock")?)?;
-    let _start_guard = start_lock.write()?;
-    match live_descriptor(&data_dir).await {
-        LiveHost::Running(descriptor) => return print_descriptor(&descriptor),
-        LiveHost::Stopping(_) => wait_for_server_lock_free(&data_dir).await?,
-        LiveHost::Missing => ensure_server_lock_free(&data_dir)?,
-    }
-    let (mut child, log_path) = spawn_detached_host(&data_dir)?;
-    let started = tokio::time::timeout(START_TIMEOUT, async {
-        loop {
-            if let LiveHost::Running(descriptor) = live_descriptor(&data_dir).await {
-                return Ok(descriptor);
+    let started = ensure_started(
+        data_dir.clone(),
+        START_TIMEOUT,
+        ServerMode::Persistent,
+        vec![
+            "up".into(),
+            "--no-browser".into(),
+            "--remote-host".into(),
+            "--port".into(),
+            "0".into(),
+        ],
+        move || {
+            let data_dir = data_dir.clone();
+            async move {
+                match live_descriptor(&data_dir).await? {
+                    LiveHost::Running(descriptor) => Ok(Some(descriptor)),
+                    LiveHost::Stopping(_) => {
+                        wait_for_server_lock_free(&data_dir).await?;
+                        Ok(None)
+                    }
+                    LiveHost::Missing => Ok(None),
+                }
             }
-            if let Some(status) = child.try_wait()? {
-                return Err(anyhow!(
-                    "The persistent OpenResearch host exited ({status}). See {}.",
-                    log_path.display()
-                ));
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .map_err(|_| {
-        anyhow!(
-            "Timed out starting the persistent OpenResearch host. See {}.",
-            log_path.display()
-        )
-    })??;
+        },
+    )
+    .await?;
     print_descriptor(&started)
 }
 
@@ -608,6 +643,62 @@ async fn attach(expected_instance: &str) -> Result<()> {
     }
 }
 
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs()
+}
+
+#[cfg(unix)]
+async fn restart(expected_instance: &str) -> Result<()> {
+    let response = control_exchange(
+        &canonical_data_dir()?,
+        &ControlRequest::Restart {
+            expected_instance_id: expected_instance.into(),
+            binary: crate::paths::spawnable_exe()?,
+        },
+    )
+    .await?;
+    match response {
+        ControlResponse::Stopping { .. } => Ok(()),
+        ControlResponse::Error { error } => Err(anyhow!(error)),
+        _ => Err(anyhow!(
+            "The remote host refused to restart. Reconnect and try again."
+        )),
+    }
+}
+
+pub(crate) fn instance_id() -> String {
+    let instance =
+        std::env::var("ORX_REMOTE_INSTANCE").unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
+    std::env::remove_var("ORX_REMOTE_INSTANCE");
+    instance
+}
+
+#[cfg(unix)]
+pub(crate) fn relaunch(instance: &str, port: u16) -> std::io::Error {
+    use std::os::unix::process::CommandExt as _;
+    let exe = RESTART_BINARY
+        .lock()
+        .unwrap()
+        .take()
+        .map_or_else(crate::paths::spawnable_exe, Ok);
+    let Ok(exe) = exe else {
+        return std::io::Error::other("could not resolve remote host executable");
+    };
+    crate::process::command(exe)
+        .args([
+            "up",
+            "--remote-host",
+            "--no-browser",
+            "--port",
+            &port.to_string(),
+        ])
+        .env("ORX_REMOTE_INSTANCE", instance)
+        .exec()
+}
+
 #[cfg(unix)]
 async fn stop() -> Result<()> {
     let mut input = BufReader::new(tokio::io::stdin());
@@ -633,18 +724,20 @@ enum LiveHost {
 }
 
 #[cfg(unix)]
-async fn live_descriptor(data_dir: &Path) -> LiveHost {
-    let Ok(response) = control_exchange(data_dir, &ControlRequest::Status).await else {
-        return LiveHost::Missing;
+async fn live_descriptor(data_dir: &Path) -> Result<LiveHost> {
+    let response = match control_exchange(data_dir, &ControlRequest::Status).await {
+        Ok(response) => Ok(response),
+        Err(error) if error.is::<tokio::time::error::Elapsed>() => Err(error),
+        Err(_) => return Ok(LiveHost::Missing),
     };
     if !server_lock_is_held(data_dir).unwrap_or(false) {
-        return LiveHost::Missing;
+        return Ok(LiveHost::Missing);
     }
-    match response {
+    Ok(match response? {
         ControlResponse::Status { descriptor, .. } => LiveHost::Running(descriptor),
         ControlResponse::Stopping { descriptor } => LiveHost::Stopping(descriptor),
         _ => LiveHost::Missing,
-    }
+    })
 }
 
 #[cfg(unix)]
@@ -683,7 +776,10 @@ async fn control_exchange(data_dir: &Path, request: &ControlRequest) -> Result<C
         Ok::<_, crate::error::Error>(serde_json::from_str(&line)?)
     })
     .await
-    .map_err(|_| anyhow!("Timed out contacting the persistent OpenResearch host."))?
+    .map_err(|elapsed| {
+        crate::error::Error::new(elapsed)
+            .context(format!("{HOST_NOT_RESPONDING} Try again in a moment."))
+    })?
 }
 
 #[cfg(unix)]
@@ -743,22 +839,136 @@ fn print_descriptor(descriptor: &HostDescriptor) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn spawn_detached_host(data_dir: &Path) -> Result<(std::process::Child, PathBuf)> {
+static READY_PIPE: Mutex<Option<File>> = Mutex::new(None);
+
+pub(crate) fn prepare_readiness_pipe() -> Result<()> {
+    let Some(pipe) = std::env::var_os("ORX_SERVER_READY_PIPE") else {
+        return Ok(());
+    };
+    std::env::remove_var("ORX_SERVER_READY_PIPE");
+    #[cfg(unix)]
+    let file = {
+        let pipe: usize = pipe.to_string_lossy().parse()?;
+        use std::os::fd::FromRawFd as _;
+        let pipe = i32::try_from(pipe)?;
+        // SAFETY: the parent passed this process the write end of its readiness pipe in
+        // ORX_SERVER_READY_PIPE, removed above, so nothing else here owns or closes the fd.
+        let file = unsafe { File::from_raw_fd(pipe) };
+        // SAFETY: `pipe` is the open fd `file` now owns; F_SETFD only changes its flags.
+        if unsafe { libc::fcntl(pipe, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        file
+    };
+    #[cfg(windows)]
+    let file = OpenOptions::new().write(true).open(pipe)?;
+    *READY_PIPE.lock().unwrap() = Some(file);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ServerMode {
+    Persistent,
+    Headless,
+}
+
+enum Readiness {
+    #[cfg(unix)]
+    Pipe(std::io::PipeReader),
+    #[cfg(windows)]
+    Named(tokio::net::windows::named_pipe::NamedPipeServer),
+}
+
+impl Readiness {
+    async fn wait(self) -> std::io::Result<()> {
+        let byte = match self {
+            #[cfg(unix)]
+            Self::Pipe(mut reader) => tokio::task::spawn_blocking(move || {
+                let mut byte = [0];
+                std::io::Read::read_exact(&mut reader, &mut byte)?;
+                Ok::<_, std::io::Error>(byte)
+            })
+            .await
+            .map_err(std::io::Error::other)??,
+            #[cfg(windows)]
+            Self::Named(mut server) => {
+                server.connect().await?;
+                let mut byte = [0];
+                server.read_exact(&mut byte).await?;
+                byte
+            }
+        };
+        if byte != [1] {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Incorrect readiness signal",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn spawn_detached_host(
+    data_dir: &Path,
+    args: &[String],
+    mode: ServerMode,
+) -> Result<(std::process::Child, PathBuf, Option<Readiness>)> {
+    #[cfg(unix)]
+    if args.iter().any(|arg| arg == "--remote-host") {
+        ensure_server_lock_free(data_dir)?;
+    }
+    #[cfg(unix)]
+    let readiness = if matches!(mode, ServerMode::Headless) {
+        Some(std::io::pipe()?)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let readiness = if matches!(mode, ServerMode::Headless) {
+        let path = format!(r"\\.\pipe\orx-ready-{}", uuid::Uuid::new_v4());
+        let server = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&path)?;
+        Some((server, path))
+    } else {
+        None
+    };
     let executable = std::env::current_exe()?;
-    let args = ["up", "--no-browser", "--remote-host", "--port", "0"];
     let log_path = runtime_path(data_dir, "log")?;
     let log = open_runtime_log(&log_path)?;
-    let mut command = std::process::Command::new(&executable);
+    let mut command = crate::process::command(&executable);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log));
+    if matches!(mode, ServerMode::Headless) {
+        command.env("ORX_DATA_DIR", data_dir);
+    }
+    #[cfg(unix)]
+    if let Some((_, writer)) = &readiness {
+        use std::os::fd::AsRawFd as _;
+        command.env("ORX_SERVER_READY_PIPE", writer.as_raw_fd().to_string());
+    }
+    #[cfg(windows)]
+    if let Some((_, path)) = &readiness {
+        command.env("ORX_SERVER_READY_PIPE", path);
+    }
+    // SAFETY: the pre_exec hook runs in the forked child before exec and only calls fcntl and
+    // setsid, which are async-signal-safe and allocate nothing. `ready_fd` is the pipe's write
+    // end, kept open by `readiness` until after spawn.
     #[cfg(unix)]
     unsafe {
+        use std::os::fd::AsRawFd as _;
         use std::os::unix::process::CommandExt as _;
-        command.pre_exec(|| {
+        let ready_fd = readiness.as_ref().map(|(_, writer)| writer.as_raw_fd());
+        command.pre_exec(move || {
+            if let Some(fd) = ready_fd {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
             if libc::setsid() == -1 {
                 Err(std::io::Error::last_os_error())
             } else {
@@ -766,11 +976,57 @@ fn spawn_detached_host(data_dir: &Path) -> Result<(std::process::Child, PathBuf)
             }
         });
     }
-    if let Ok(child) = command.spawn() {
-        return Ok((child, log_path));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+
+    #[cfg(not(windows))]
+    let spawned = command.spawn();
+    #[cfg(windows)]
+    let spawned = {
+        use windows_sys::Win32::Foundation::{
+            GetHandleInformation, SetHandleInformation, HANDLE_FLAG_INHERIT,
+        };
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let inheritable: Vec<_> = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .into_iter()
+            // SAFETY: GetStdHandle takes a constant id and only reads this process's handle table.
+            .map(|id| unsafe { GetStdHandle(id) })
+            // SAFETY: `handle` came from GetStdHandle and `flags` outlives the call; an invalid or
+            // null handle makes GetHandleInformation fail rather than touch memory.
+            .filter(|&handle| unsafe {
+                let mut flags = 0;
+                GetHandleInformation(handle, &mut flags) != 0
+                    && flags & HANDLE_FLAG_INHERIT != 0
+                    && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0
+            })
+            .collect();
+        let spawned = command.spawn();
+        for handle in inheritable {
+            // SAFETY: `handle` is a std handle this process still owns; this restores the flag cleared above.
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        }
+        spawned
+    };
+
+    match spawned {
+        Ok(child) => {
+            #[cfg(unix)]
+            let readiness = readiness.map(|(reader, _)| Readiness::Pipe(reader));
+            #[cfg(windows)]
+            let readiness = readiness.map(|(server, _)| Readiness::Named(server));
+            return Ok((child, log_path, readiness));
+        }
+        Err(error) if matches!(mode, ServerMode::Headless) => return Err(error.into()),
+        Err(_) => {}
     }
     let log = open_runtime_log(&log_path)?;
-    let child = std::process::Command::new("nohup")
+    let child = crate::process::command("nohup")
         .arg(&executable)
         .args(args)
         .stdin(Stdio::null())
@@ -778,10 +1034,9 @@ fn spawn_detached_host(data_dir: &Path) -> Result<(std::process::Child, PathBuf)
         .stderr(Stdio::from(log))
         .spawn()
         .map_err(|error| anyhow!("Could not start the persistent OpenResearch host: {error}"))?;
-    Ok((child, log_path))
+    Ok((child, log_path, None))
 }
 
-#[cfg(unix)]
 fn open_runtime_log(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
@@ -791,6 +1046,7 @@ fn open_runtime_log(path: &Path) -> Result<File> {
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let file = options.open(path)?;
+    #[cfg(unix)]
     set_mode(path, 0o600)?;
     Ok(file)
 }
@@ -838,8 +1094,6 @@ fn open_lock(path: &Path) -> Result<fd_lock::RwLock<File>> {
     if !metadata.is_file() {
         return Err(anyhow!("Unsafe OpenResearch dashboard lock."));
     }
-    // Windows has no uid or mode to check, so a lock under an ORX_DATA_DIR the
-    // user shares with someone else is guarded by its ACL alone.
     #[cfg(unix)]
     {
         if metadata_uid(&metadata) != effective_uid() {
@@ -852,13 +1106,13 @@ fn open_lock(path: &Path) -> Result<fd_lock::RwLock<File>> {
 
 pub(crate) fn canonical_data_dir() -> Result<PathBuf> {
     let data_dir = crate::store::data_dir();
-    std::fs::create_dir_all(&data_dir)?;
+    crate::paths::create_dir_all(&data_dir)?;
     crate::paths::canonicalize(&data_dir)
         .map_err(|error| anyhow!("Could not resolve {}: {error}", data_dir.display()))
 }
 
 pub(crate) fn hostname() -> String {
-    std::process::Command::new("hostname")
+    crate::process::command("hostname")
         .output()
         .ok()
         .filter(|output| output.status.success())
@@ -879,10 +1133,24 @@ fn control_socket_path(data_dir: &Path) -> Result<PathBuf> {
     runtime_path(data_dir, "sock")
 }
 
-#[cfg(unix)]
-fn runtime_path(data_dir: &Path, extension: &str) -> Result<PathBuf> {
+pub(crate) fn served_version(data_dir: &Path) -> Option<String> {
+    let descriptor: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(runtime_path(data_dir, "server.json").ok()?).ok()?)
+            .ok()?;
+    descriptor["version"].as_str().map(str::to_string)
+}
+
+pub(crate) fn runtime_path(data_dir: &Path, extension: &str) -> Result<PathBuf> {
+    #[cfg(unix)]
     let root = PathBuf::from(format!("/tmp/orx-{}", effective_uid()));
+    #[cfg(unix)]
     ensure_private_dir(&root)?;
+    #[cfg(not(unix))]
+    let root = {
+        let root = data_dir.join("runtime");
+        std::fs::create_dir_all(&root)?;
+        root
+    };
     let lock_key = normalize_lock_key(data_dir)?;
     let hash = Sha256::digest(lock_key.as_os_str().as_encoded_bytes());
     let name = hash
@@ -923,6 +1191,7 @@ fn directory_writable(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
 
     std::ffi::CString::new(path.as_os_str().as_bytes())
+        // SAFETY: `path` is a NUL-terminated CString that outlives the call; access only reads it.
         .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 })
 }
 
@@ -956,22 +1225,28 @@ fn normalize_lock_key(path: &Path) -> Result<PathBuf> {
 
 #[cfg(unix)]
 fn ensure_private_dir(path: &Path) -> Result<()> {
-    if path.exists() {
-        let metadata = std::fs::symlink_metadata(path)?;
-        if metadata.file_type().is_symlink()
-            || !metadata.is_dir()
-            || metadata_uid(&metadata) != effective_uid()
-            || metadata_mode(&metadata) & 0o077 != 0
-        {
-            return Err(anyhow!(
-                "Unsafe remote-host runtime directory {}.",
-                path.display()
-            ));
+    use anyhow::Context as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("Cannot create {}", path.display()))
         }
-        return Ok(());
     }
-    std::fs::create_dir(path)?;
-    set_mode(path, 0o700)
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("Cannot inspect {}", path.display()))?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_dir()
+        || metadata_uid(&metadata) != effective_uid()
+        || metadata_mode(&metadata) & 0o077 != 0
+    {
+        return Err(anyhow!(
+            "Unsafe remote-host runtime directory {}.",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -989,6 +1264,7 @@ fn read_descriptor(path: &Path) -> Option<HostDescriptor> {
 
 #[cfg(unix)]
 fn effective_uid() -> u32 {
+    // SAFETY: geteuid takes no arguments, cannot fail and touches no memory.
     unsafe { libc::geteuid() }
 }
 
@@ -1011,58 +1287,331 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ServerDescriptor {
+    pub instance: String,
+    pub pid: u32,
+    pub starttime: u64,
+    pub port: u16,
+    pub version: String,
+    pub proto: u32,
+    pub token: String,
+}
 
-    #[test]
-    fn attachment_tokens_are_independent() {
-        let auth = RemoteAuth::new("callback");
-        auth.register("abcdefghijklmnopqrstuvwxyz-attachment-one");
-        auth.register("abcdefghijklmnopqrstuvwxyz-attachment-two");
-        assert!(auth.matches_attachment(&digest("abcdefghijklmnopqrstuvwxyz-attachment-one")));
-        auth.unregister("abcdefghijklmnopqrstuvwxyz-attachment-one");
-        assert!(!auth.matches_attachment(&digest("abcdefghijklmnopqrstuvwxyz-attachment-one")));
-        assert!(auth.matches_attachment(&digest("abcdefghijklmnopqrstuvwxyz-attachment-two")));
-        assert!(auth.matches_callback(&digest("callback")));
+impl ServerDescriptor {
+    pub fn agent_session(port: Option<String>, token: Option<String>) -> Result<Option<Self>> {
+        match (port, token) {
+            (None, None) => Ok(None),
+            (Some(port), Some(token)) if !token.is_empty() => Ok(Some(Self {
+                instance: String::new(),
+                pid: 0,
+                starttime: 0,
+                port: port.parse()?,
+                version: String::new(),
+                proto: 2,
+                token,
+            })),
+            _ => Err(anyhow!(
+                "Agent server credentials are incomplete. Restart this agent session."
+            )),
+        }
     }
 
-    // Asserts the /tmp/orx-<uid> runtime layout, which is unix's alone.
-    #[cfg(unix)]
-    #[test]
-    fn server_lock_is_shared_but_control_socket_is_node_local() {
-        let data_dir = std::env::temp_dir().join(format!("orx-lock-test-{}", uuid::Uuid::new_v4()));
-        let parent = crate::paths::canonicalize(data_dir.parent().unwrap()).unwrap();
-        assert_eq!(
-            shared_path(&data_dir, "lock").unwrap().parent(),
-            Some(parent.as_path())
-        );
-        assert!(control_socket_path(&data_dir)
-            .unwrap()
-            .starts_with(format!("/tmp/orx-{}", effective_uid())));
+    pub fn publish(&self, data_dir: &Path) -> Result<()> {
+        crate::local::git::atomic_write_with_mode(
+            &runtime_path(data_dir, "server.json")?,
+            &serde_json::to_vec(self)?,
+            Some(0o600),
+        )?;
+        match std::fs::remove_file(runtime_path(data_dir, "relaunch.json")?) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        if let Some(mut file) = READY_PIPE.lock().unwrap().take() {
+            std::io::Write::write_all(&mut file, &[1])?;
+        }
+        Ok(())
     }
 
-    #[test]
-    fn only_would_block_is_lock_contention() {
-        assert!(is_lock_conflict(&std::io::ErrorKind::WouldBlock.into()));
-        assert!(!is_lock_conflict(&std::io::ErrorKind::Unsupported.into()));
+    pub(crate) fn withdraw(data_dir: &Path) -> Result<()> {
+        std::fs::remove_file(runtime_path(data_dir, "server.json")?)?;
+        Ok(())
     }
 
-    #[tokio::test]
-    async fn empty_control_message_has_a_specific_error() {
-        let mut reader = BufReader::new(tokio::io::empty());
-        let error = read_bounded_line(&mut reader).await.unwrap_err();
-        assert_eq!(error.to_string(), "Remote-host control message was empty.");
+    pub(crate) fn announce_relaunch(data_dir: &Path, successor: Option<u32>) -> Result<()> {
+        let until = crate::store::now_ms() + RELAUNCH_WAIT.as_millis() as i64;
+        let mut announcement = serde_json::json!({ "until": until });
+        if let Some(pid) = successor {
+            announcement["pid"] = pid.into();
+        }
+        crate::local::git::atomic_write_with_mode(
+            &runtime_path(data_dir, "relaunch.json")?,
+            &serde_json::to_vec(&announcement)?,
+            Some(0o600),
+        )
     }
 
-    #[tokio::test]
-    async fn oversized_control_message_is_rejected() {
-        let input = vec![b'x'; MAX_CONTROL_LINE + 1];
-        let mut reader = BufReader::new(input.as_slice());
-        let error = read_bounded_line(&mut reader).await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Remote-host control message was too large."
-        );
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn announced_successor(data_dir: &Path) -> Option<u32> {
+        let announcement: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(runtime_path(data_dir, "relaunch.json").ok()?).ok()?,
+        )
+        .ok()?;
+        let until = announcement["until"].as_i64()?;
+        (until > crate::store::now_ms())
+            .then(|| announcement["pid"].as_u64())
+            .flatten()
+            .and_then(|pid| u32::try_from(pid).ok())
     }
+
+    async fn relaunched(data_dir: &Path) -> Result<Option<Self>> {
+        loop {
+            let announced = std::fs::read(runtime_path(data_dir, "relaunch.json")?)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|announcement| announcement["until"].as_i64());
+            if announced.is_none_or(|until| until <= crate::store::now_ms()) {
+                return Ok(None);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Some(descriptor) = Self::live(data_dir).await? {
+                return Ok(Some(descriptor));
+            }
+        }
+    }
+
+    pub(crate) async fn live(data_dir: &Path) -> Result<Option<Self>> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let path = runtime_path(data_dir, "server.json")?;
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(anyhow!(
+                    "Unsafe server descriptor. Remove it and restart OpenResearch."
+                ));
+            }
+            #[cfg(unix)]
+            if metadata_uid(&metadata) != effective_uid() || metadata_mode(&metadata) & 0o077 != 0 {
+                return Err(anyhow!(
+                    "Unsafe server descriptor. Remove it and restart OpenResearch."
+                ));
+            }
+            let mut options = OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut file = options.open(&path)?;
+            #[cfg(unix)]
+            {
+                let metadata = file.metadata()?;
+                if metadata_uid(&metadata) != effective_uid()
+                    || metadata_mode(&metadata) & 0o077 != 0
+                {
+                    return Err(anyhow!(
+                        "Unsafe server descriptor. Remove it and restart OpenResearch."
+                    ));
+                }
+            }
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, 65537), &mut bytes)?;
+            let descriptor: Self = match serde_json::from_slice(&bytes) {
+                Ok(value) => value,
+                Err(_) => return Ok(None),
+            };
+            if crate::engine::process::identity(descriptor.pid)
+                .is_none_or(|identity| identity.starttime != descriptor.starttime)
+            {
+                return Ok(None);
+            }
+            if descriptor.proto != 2 || descriptor.token.is_empty() {
+                return Err(anyhow!("The running OpenResearch server uses an unsupported discovery protocol. Restart it with this version of orx."));
+            }
+            let nonce = uuid::Uuid::new_v4().to_string();
+            let response = crate::net::loopback_client()
+                .build()?
+                .get(format!("http://127.0.0.1:{}/api/v2/hello", descriptor.port))
+                .query(&[("nonce", &nonce)])
+                .timeout(Duration::from_millis(500))
+                .send()
+                .await;
+            let hello = match response {
+                Ok(response) if response.status().is_success() => {
+                    response.json::<serde_json::Value>().await.ok()
+                }
+                _ => None,
+            };
+            let Some(hello) = hello else {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(anyhow!(
+                        "The running OpenResearch server is not ready. Try again shortly."
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let verified = hello["instance"].as_str() == Some(&descriptor.instance)
+                && hello["proto"] == 2
+                && hello["proof"].as_str().is_some_and(|proof| {
+                    use base64::Engine as _;
+                    use hmac::Mac;
+                    let Ok(proof) = base64::engine::general_purpose::STANDARD.decode(proof) else {
+                        return false;
+                    };
+                    hello_mac(&descriptor.token, &descriptor.instance, &nonce)
+                        .verify_slice(&proof)
+                        .is_ok()
+                });
+            if !verified {
+                return Err(anyhow!("The running OpenResearch server could not be verified. Restart it before trying again."));
+            }
+            return Ok(Some(descriptor));
+        }
+    }
+}
+
+async fn ensure_started<T, F, Fut>(
+    data_dir: PathBuf,
+    timeout: Duration,
+    mode: ServerMode,
+    args: Vec<String>,
+    mut inspect: F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<Option<T>>> + Send,
+{
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let mut lock = open_lock(&shared_path(&data_dir, "start.lock")?)?;
+        let _guard = lock.write()?;
+        runtime.block_on(async {
+            if let Some(descriptor) = inspect().await? {
+                return Ok(descriptor);
+            }
+            let (mut child, log, readiness) = spawn_detached_host(&data_dir, &args, mode)?;
+            if let Some(readiness) = readiness {
+                match tokio::time::timeout(timeout, readiness.wait()).await {
+                    Ok(Ok(())) => {
+                        return inspect()
+                            .await?
+                            .ok_or_else(|| anyhow!("Server published an invalid descriptor"));
+                    }
+                    result => {
+                        let eof = matches!(
+                            &result,
+                            Ok(Err(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof
+                        );
+                        let status = if eof {
+                            Some(child.wait()?)
+                        } else {
+                            child.try_wait()?
+                        };
+                        if let Some(status) = status {
+                            return Err(anyhow!(
+                                "OpenResearch server exited ({status}). See {}.",
+                                log.display()
+                            ));
+                        }
+
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return match result {
+                            Ok(Err(error)) => Err(anyhow!(
+                                "OpenResearch server readiness failed: {error}. See {}.",
+                                log.display()
+                            )),
+                            _ => Err(anyhow!(
+                                "Timed out starting OpenResearch server. See {}.",
+                                log.display()
+                            )),
+                        };
+                    }
+                }
+            }
+            tokio::time::timeout(timeout, async {
+                loop {
+                    if let Some(descriptor) = inspect().await? {
+                        return Ok(descriptor);
+                    }
+                    if let Some(status) = child.try_wait()? {
+                        return Err(anyhow!(
+                            "The persistent OpenResearch host exited ({status}). See {}.",
+                            log.display()
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "Timed out starting the persistent OpenResearch host. See {}.",
+                    log.display()
+                )
+            })?
+        })
+    })
+    .await?
+}
+
+pub(crate) async fn discover() -> Result<ServerDescriptor> {
+    if let Some(descriptor) = ServerDescriptor::agent_session(
+        std::env::var("ORX_UP_PORT").ok(),
+        std::env::var("ORX_UP_AUTH_TOKEN").ok(),
+    )? {
+        return Ok(descriptor);
+    }
+    discover_at(canonical_data_dir()?).await
+}
+
+pub(crate) const RELAUNCH_WAIT: Duration = Duration::from_secs(120);
+
+async fn discover_at(data_dir: PathBuf) -> Result<ServerDescriptor> {
+    if let Some(descriptor) = ServerDescriptor::live(&data_dir).await? {
+        return Ok(descriptor);
+    }
+    if let Some(descriptor) = ServerDescriptor::relaunched(&data_dir).await? {
+        return Ok(descriptor);
+    }
+    ensure_started(
+        data_dir.clone(),
+        Duration::from_secs(10),
+        ServerMode::Headless,
+        vec![
+            "up".into(),
+            "--headless".into(),
+            "--port".into(),
+            "0".into(),
+        ],
+        move || {
+            let data_dir = data_dir.clone();
+            async move { ServerDescriptor::live(&data_dir).await }
+        },
+    )
+    .await
+}
+
+pub(crate) fn hello_proof(token: &str, instance: &str, nonce: &str) -> String {
+    use base64::Engine as _;
+    use hmac::Mac;
+    base64::engine::general_purpose::STANDARD
+        .encode(hello_mac(token, instance, nonce).finalize().into_bytes())
+}
+
+fn hello_mac(token: &str, instance: &str, nonce: &str) -> hmac::Hmac<Sha256> {
+    use hmac::Mac;
+    let mut mac = hmac::Hmac::<Sha256>::new_from_slice(token.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(instance.as_bytes());
+    mac.update(b"\0");
+    mac.update(nonce.as_bytes());
+    mac
 }

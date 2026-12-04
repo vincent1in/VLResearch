@@ -1,19 +1,37 @@
-import { queryClient } from "./queries/client";
-import { createRouter } from "@tanstack/react-router";
+import { createRouter, createMemoryHistory } from "@tanstack/react-router";
 import { routeTree } from "./routeTree.gen";
 import { RouteFailure, RouteNotFound, RoutePending } from "./routePages";
+import type { Workspace } from "./workspace";
 
-export const router = createRouter({
-  routeTree,
-  context: { queryClient },
-  trailingSlash: "never",
-  defaultPendingComponent: RoutePending,
-  defaultErrorComponent: RouteFailure,
-  defaultNotFoundComponent: RouteNotFound,
-});
+export function createWorkspaceRouter(workspace: Workspace, initialLocation = "/") {
+  let resolved = false;
+  const router = createRouter({
+    routeTree,
+    history: createMemoryHistory({ initialEntries: [initialLocation] }),
+    context: {
+      workspace,
+      queryClient: workspace.queryClient,
+      isInitialLoad: () => !resolved,
+    },
+    defaultPreload: "intent",
+    defaultPreloadStaleTime: 0,
+    defaultPendingMs: 500,
+    defaultPendingMinMs: 250,
+    defaultStructuralSharing: true,
+    trailingSlash: "never",
+    defaultPendingComponent: RoutePending,
+    defaultErrorComponent: RouteFailure,
+    defaultNotFoundComponent: RouteNotFound,
+  });
+  router.subscribe("onResolved", () => { resolved = true; });
+  return router;
+}
 
 declare module "@tanstack/react-router" {
   interface Register {
-    router: typeof router;
+    router: ReturnType<typeof createWorkspaceRouter>;
+  }
+  interface HistoryState {
+    launching?: boolean;
   }
 }

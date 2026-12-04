@@ -1,10 +1,9 @@
+import { useWorkspace } from "../workspace";
 import { useQuery } from "@tanstack/react-query";
 
-import { getChatMessagesQuery } from "../queries/chat";
 import { m } from "../paraglide/messages.js";
-import { useEffect, useLayoutEffect, useRef } from "react";
-import { getSubagentTranscript } from "../api";
-import { workspaceKey } from "../queries/client";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+
 import { agentTranscript } from "../chatRendering";
 
 import { SubagentTranscript } from "./ChatPanel";
@@ -13,18 +12,18 @@ import { ChatImageScope } from "./Md";
 import { TabBody } from "./layout/TabBody";
 
 const PANE_CONTENT_CLASS_NAME = [
-  "pane-content flex-1 min-h-0 relative subagent-tab-content overflow-y-auto",
-  // Same breathing room top and bottom (matches the main chat thread's pb) so
-  // the transcript isn't cramped under the tab strip or flush at the end.
+  "pane-content flex-1 min-h-0 relative subagent-tab-content overflow-y-auto [overflow-anchor:none]",
   "bg-background py-8 px-4",
 ].join(" ");
 
-/** Resolves agent events to one transcript and follows the live message cache. */
 export function SubagentTab({
   projectId,
   sessionId,
   spawnPartId,
   expansionState,
+  searchQuery,
+  searchNonce,
+  searchPartId,
   onOpenFile,
   onOpenRun,
   runExperimentName,
@@ -36,6 +35,9 @@ export function SubagentTab({
   sessionId: string;
   spawnPartId: string;
   expansionState: Map<string, boolean>;
+  searchQuery?: string;
+  searchNonce?: number;
+  searchPartId?: string;
   onOpenFile?: (
     path: string,
     line: number | undefined,
@@ -53,8 +55,12 @@ export function SubagentTab({
     intent: TabOpenIntent,
   ) => void;
 }) {
+  const { getChatMessagesQuery } = useWorkspace().queries;
+  const { workspaceKey } = useWorkspace();
+  const { getSubagentTranscript } = useWorkspace().api;
+
   const query = useQuery(getChatMessagesQuery(sessionId));
-  const messages = query.data?.messages ?? (query.isError ? [] : null);
+  const messages = useMemo(() => query.data?.messages ?? (query.isError ? [] : null), [query.data?.messages, query.isError]);
   const selectedSpawn = agentTranscript(messages ?? [], spawnPartId);
   const nativeTranscript = useQuery({
     queryKey: workspaceKey("getSubagentTranscript", sessionId, spawnPartId, selectedSpawn?.state?.input?.nativeTranscript ?? null, selectedSpawn?.state?.output?.match(/\(sessionID: (ses_\w+)\)/)?.[1] ?? null),
@@ -64,8 +70,6 @@ export function SubagentTab({
     refetchOnMount: "always",
   });
   const loading = messages === null || nativeTranscript.isPending;
-  // Same stick-to-bottom contract as the main transcript: pinned on mount,
-  // unpinned when the user scrolls up, re-pinned within 60px of the bottom.
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const innerRef = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
@@ -76,13 +80,13 @@ export function SubagentTab({
     if (el) el.scrollTop = el.scrollHeight;
   }, [sessionId, spawnPartId]);
 
+  useLayoutEffect(() => { if (searchQuery) stickToBottom.current = false; }, [searchQuery, searchNonce]);
+
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
   }, [messages, nativeTranscript.data]);
 
-  // Re-pin on growth without a message change — tool rows expanding, images
-  // loading, the pane resizing.
   useEffect(() => {
     const el = scrollRef.current;
     const inner = innerRef.current;
@@ -123,6 +127,9 @@ export function SubagentTab({
               <SubagentTranscript
                 spawn={spawn}
                 expansionState={expansionState}
+                searchQuery={searchQuery}
+                searchNonce={searchNonce}
+                searchPartId={searchPartId}
                 onOpenFile={onOpenFile}
                 onOpenRun={onOpenRun}
                 runExperimentName={runExperimentName}

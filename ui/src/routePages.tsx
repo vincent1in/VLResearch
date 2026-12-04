@@ -1,12 +1,14 @@
+import { useWorkspace } from "./workspace";
 import { isCancelledError, useQuery } from "@tanstack/react-query";
-import { listProjectsQuery, getUiStateQuery } from "./queries/projects";
+
 import { useRouteContext, Link, useNavigate, type ErrorComponentProps } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 
 import { useRuntime } from "./RemoteRuntime";
+import { useMachines } from "./machineSelection";
 
 import { clearReadDemoSessions } from "./demoSessionState";
-import { globalResumeLocation, projectResumeLocation } from "./routeResume";
+import { globalResumeLocation, needsOnboarding, projectResumeLocation } from "./routeResume";
 import { m } from "./paraglide/messages.js";
 import { Onboarding } from "./components/Onboarding";
 import { ProjectsEmptyState } from "./components/ProjectsHome";
@@ -14,6 +16,7 @@ import { OfflineBanner } from "./components/OfflineBanner";
 import { WorkspaceConnection } from "./components/WorkspaceConnection";
 import { UpdateBanner, useUpdateStatus } from "./components/UpdateBanner";
 import { DesktopAppBanner } from "./components/DesktopAppBanner";
+import { AnnouncementBanner } from "./components/AnnouncementBanner";
 import { Button, Spinner, showAlert } from "./components/ui";
 
 export function RoutePending() {
@@ -30,40 +33,50 @@ export function RouteNotFound() {
 }
 
 export function RouteFailure({ error, reset }: Pick<ErrorComponentProps, "error" | "reset">) {
+  const machines = useMachines();
   return (
     <div className="flex flex-1 h-full flex-col items-center justify-center gap-3 text-subtext">
       <p role="alert">{error.message}</p>
-      <Button onClick={reset}>{m.app_retry()}</Button>
+      <div className="flex items-center gap-2">
+        <Button onClick={reset}>{m.app_retry()}</Button>
+        {machines.canSwitch && machines.activeId !== "local" && (
+          <Button onClick={machines.selectLocal}>{m.remote_back_to_local()}</Button>
+        )}
+      </div>
       <Link to="/projects">{m.app_projects()}</Link>
     </div>
   );
 }
 
 function Resume({ projectId }: { projectId?: string }) {
-  const { queryClient: client } = useRouteContext({ from: "__root__" });
+  const machines = useMachines();
+  const runtime = useRuntime();
+  const workspace = useWorkspace();
   const navigate = useNavigate();
   const [error, setError] = useState<Error | null>(null);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let current = true;
     setError(null);
-    void (projectId ? projectResumeLocation(projectId, client) : globalResumeLocation(client))
+    void (projectId ? projectResumeLocation(projectId, workspace) : globalResumeLocation(workspace, runtime.kind))
       .then((href) => { if (current) void navigate({ href, replace: true }); })
       .catch((cause: unknown) => {
         if (!current) return;
-        // A shared read can be cancelled by invalidation or the last observer leaving.
         if (isCancelledError(cause)) setAttempt((value) => value + 1);
         else setError(cause instanceof Error ? cause : new Error(String(cause)));
       });
     return () => { current = false; };
-  }, [projectId, attempt, navigate, client]);
-  return error ? <RouteFailure error={error} reset={() => setAttempt((value) => value + 1)} /> : <RoutePending />;
+  }, [projectId, attempt, navigate, runtime.kind, workspace]);
+  return <>{error ? <RouteFailure error={error} reset={() => setAttempt((value) => value + 1)} /> : <RoutePending />}{error && !machines.canSwitch && <WorkspaceConnection runtime={runtime} corner />}</>;
 }
 
 export function ResumeGlobal() { return <Resume />; }
 export function ResumeProject({ projectId }: { projectId: string }) { return <Resume projectId={projectId} />; }
 
 export function ProjectsPage() {
+  const { listProjectsQuery, getUiStateQuery } = useWorkspace().queries;
+
+  const machines = useMachines();
   const runtime = useRuntime();
   const navigate = useNavigate();
   const { queryClient } = useRouteContext({ from: "__root__" });
@@ -73,11 +86,8 @@ export function ProjectsPage() {
   const projects = projectsQuery.data;
   const state = stateQuery.data;
   const noProjects = projects?.length === 0;
-  const onboarded = state?.onboardingCompleted ?? false;
-  // The walkthrough is a one-time setup, so the persisted flag gates it and not
-  // the project count: onboarding installs a demo project, and counting projects
-  // replayed the whole walkthrough the moment that demo was deleted.
-  const onboarding = noProjects && !onboarded;
+  const onboarding = runtime.kind === "local" && state && projects && needsOnboarding(state, projects);
+  const agentSetup = !machines.canSwitch && runtime.kind === "ssh" && noProjects && !state?.preferredAgent;
   const error = projectsQuery.error ?? stateQuery.error;
   const retry = () => { void projectsQuery.refetch(); void stateQuery.refetch(); };
   const { status } = useUpdateStatus(runtime.kind === "local");
@@ -88,13 +98,16 @@ export function ProjectsPage() {
 
   return (
     <div className="app flex flex-col h-full">
-      {runtime.kind === "local" && <><OfflineBanner /><UpdateBanner status={status} /></>}
+      {runtime.kind === "local" && <><OfflineBanner /><UpdateBanner status={status} /><AnnouncementBanner /></>}
       <DesktopAppBanner />
       {error && (!projects || !state) ? <RouteFailure error={error} reset={retry} />
         : !projects || !state ? <RoutePending />
-          : onboarding ? (
+          : agentSetup ? (
+            <Onboarding remote host={runtime.session.host} preferredAgent={state.preferredAgent}
+              onDone={(next) => queryClient.setQueryData(getUiStateQuery().queryKey, next)} />
+          ) : onboarding ? (
             <Onboarding
-              remote={runtime.kind === "ssh"}
+              remote={false}
               preferredAgent={state.preferredAgent}
               onDone={(project) => {
                 clearReadDemoSessions();
@@ -106,9 +119,8 @@ export function ProjectsPage() {
               remote={runtime.kind === "ssh"}
               preferredAgent={state.preferredAgent}
               onCreated={(project, publicationError) => {
-                queryClient.setQueryData(projectsOptions.queryKey, (cur) => [...(cur ?? []).filter((p) => p.id !== project.id), project]);
                 void navigate({
-                  href: `/projects/${encodeURIComponent(project.id)}${publicationError ? "/settings/projects" : ""}`,
+                  href: `/projects/${encodeURIComponent(project.id)}${publicationError ? "/settings/project" : ""}`,
                 });
                 if (publicationError) showAlert(publicationError, "error");
               }}
@@ -116,7 +128,7 @@ export function ProjectsPage() {
           ) : (
             <ResumeGlobal />
           )}
-      {(runtime.kind === "ssh" || (projects && state && !onboarding)) && <WorkspaceConnection runtime={runtime} corner />}
+      {!machines.canSwitch && (agentSetup || (error && (!projects || !state))) && <WorkspaceConnection runtime={runtime} corner />}
     </div>
   );
 }

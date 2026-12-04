@@ -106,7 +106,7 @@ export function minutesSetting(typed: string): Typed {
 /** What switching a numbered setting on restores: its saved number, else the default's. */
 export function switchedOn(entry: SettingEntry, fallback: string): string {
   const off = (value: string | null) => value === null || value === "off" || value === "0";
-  if (!off(entry.saved)) return entry.saved as string;
+  if (!off(entry.saved)) return entry.saved;
   if (!off(entry.default)) return entry.default;
   return fallback;
 }

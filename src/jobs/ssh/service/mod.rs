@@ -1,3 +1,4 @@
+mod hold;
 pub(crate) mod logs;
 mod state;
 mod transport;
@@ -55,10 +56,24 @@ impl Host {
         if session.alive() {
             return Ok(Some(session.clone()));
         }
-        // Teardown persists backoff before it signals completion.
         session.stop_and_wait().await?;
         Ok(None)
     }
+}
+
+fn supervisor_without_shared_ssh(store: &crate::store::Store, run_id: &str) -> Result<bool> {
+    let [supervisor, shared] = store.supervisor_lock_paths(run_id)?;
+    let held = |path: std::path::PathBuf| -> Result<bool> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        let mut lock = fd_lock::RwLock::new(file);
+        let held = matches!(lock.try_write(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+        Ok(held)
+    };
+    Ok(held(supervisor)? && !held(shared)?)
 }
 
 #[derive(Default)]
@@ -81,6 +96,7 @@ struct Broker {
     slurm: Mutex<HashMap<String, Arc<Mutex<SlurmCache>>>>,
     shutdown: tokio::sync::Notify,
     stopping: std::sync::atomic::AtomicBool,
+    held: hold::Registry,
 }
 
 fn private_directory(path: &Path) -> Result<()> {
@@ -101,41 +117,109 @@ fn private_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid takes no arguments, cannot fail and touches no memory.
         if metadata.uid() != unsafe { libc::geteuid() } {
             return Err(anyhow!("SSH service directory has a different owner"));
         }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(windows)]
-    {
-        let script = r#"$ErrorActionPreference = 'Stop'
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$acl = Get-Acl -LiteralPath $env:ORX_PRIVATE_DIRECTORY
-$owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-if ($owner -notin @($identity.User.Value, 'S-1-5-32-544', 'S-1-5-18')) { throw 'SSH service directory has a different owner' }
-$acl.SetAccessRuleProtection($true, $false)
-foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRuleAll($rule) }
-$rule = [Security.AccessControl.FileSystemAccessRule]::new($identity.User, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-$acl.SetAccessRule($rule)
-Set-Acl -LiteralPath $env:ORX_PRIVATE_DIRECTORY -AclObject $acl
-"#;
-        let status = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            // Windows PowerShell must not load PowerShell 7's incompatible modules.
-            .env_remove("PSModulePath")
-            .env("ORX_PRIVATE_DIRECTORY", path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if !status.success() {
-            return Err(anyhow!(
-                "Could not verify and protect the private SSH service directory."
-            ));
-        }
+    if !protect_directory(path) {
+        return Err(anyhow!(
+            "Could not verify and protect the private SSH service directory."
+        ));
     }
     verified.insert(path.to_owned());
     Ok(())
+}
+
+/// Writes only the DACL: rewriting the SACL needs a privilege normal users lack.
+#[cfg(windows)]
+fn protect_directory(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        AddAccessAllowedAceEx, EqualSid, GetTokenInformation, InitializeAcl, IsWellKnownSid,
+        TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid, ACL_REVISION,
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut user = [0u64; 16];
+    let mut acl = [0u32; 32];
+    let mut token = null_mut();
+    let mut owner = null_mut();
+    let mut descriptor = null_mut();
+    let mut written = 0;
+
+    // SAFETY: every buffer outlives its call and its length is passed with it. `owner` points
+    // into `descriptor`, read before LocalFree; `sid` points into `user`.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        if GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            user.as_mut_ptr().cast(),
+            size_of_val(&user) as u32,
+            &mut written,
+        ) == 0
+        {
+            return false;
+        }
+        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+
+        if GetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut descriptor,
+        ) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let trusted_owner = EqualSid(owner, sid) != 0
+            || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0
+            || IsWellKnownSid(owner, WinLocalSystemSid) != 0;
+        LocalFree(descriptor);
+
+        trusted_owner
+            && InitializeAcl(
+                acl.as_mut_ptr().cast(),
+                size_of_val(&acl) as u32,
+                ACL_REVISION,
+            ) != 0
+            && AddAccessAllowedAceEx(
+                acl.as_mut_ptr().cast(),
+                ACL_REVISION,
+                CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE,
+                FILE_ALL_ACCESS,
+                sid,
+            ) != 0
+            && SetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                acl.as_ptr().cast(),
+                null(),
+            ) == ERROR_SUCCESS
+    }
 }
 
 fn endpoint() -> Result<Endpoint> {
@@ -152,6 +236,14 @@ async fn exchange(
     target: Option<SshTarget>,
     operation: Value,
 ) -> Result<Value> {
+    Ok(open(endpoint, target, operation).await?.1)
+}
+
+async fn open(
+    endpoint: &Endpoint,
+    target: Option<SshTarget>,
+    operation: Value,
+) -> Result<(TcpStream, Value)> {
     let mut stream = tokio::time::timeout(
         Duration::from_secs(2),
         TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, endpoint.port)),
@@ -171,9 +263,10 @@ async fn exchange(
     if let Some(error) = response.error {
         return Err(anyhow!(error));
     }
-    response
+    let value = response
         .value
-        .ok_or_else(|| anyhow!("Missing SSH service response"))
+        .ok_or_else(|| anyhow!("Missing SSH service response"))?;
+    Ok((stream, value))
 }
 
 async fn ensure() -> Result<Endpoint> {
@@ -211,6 +304,7 @@ async fn ensure() -> Result<Endpoint> {
     if !locked {
         return Err(anyhow!("SSH service startup is busy; retry shortly."));
     }
+    let _lock = crate::file_lock::FileLock::new(lock);
     if let Ok(endpoint) = endpoint() {
         if exchange(&endpoint, None, json!({"op":"hello"}))
             .await
@@ -220,21 +314,12 @@ async fn ensure() -> Result<Endpoint> {
         }
     }
     let executable = crate::paths::spawnable_exe()?;
-    #[cfg(test)]
-    let executable = executable
-        .parent()
-        .and_then(|path| path.parent())
-        .ok_or_else(|| anyhow!("Missing test binary directory"))?
-        .join(format!("orx{}", std::env::consts::EXE_SUFFIX));
-    let mut command = std::process::Command::new(executable);
+    let mut command = crate::process::command(executable);
     command
         .arg("ssh-service")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    crate::local::shell_env::export_to(|key, value| {
-        command.env(key, value);
-    });
     command.env("ORX_DATA_DIR", crate::store::data_dir());
     #[cfg(unix)]
     {
@@ -266,24 +351,28 @@ async fn ensure() -> Result<Endpoint> {
     ))
 }
 
+pub(crate) async fn reset_existing_backoff(target: &SshTarget) -> Result<()> {
+    if !state::root().join("state.sqlite3").try_exists()? {
+        return Ok(());
+    }
+    let resolved = state::resolve(target).await?;
+    state::database()?.execute(
+        "UPDATE connections SET failures = 0, next_at = 0, last_error = NULL WHERE id = ?1",
+        [resolved.key],
+    )?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) async fn hold(operation: Value) -> Result<(TcpStream, Value)> {
+    open(&ensure().await?, None, operation).await
+}
+
+#[cfg(windows)]
 pub(crate) async fn request(target: &SshTarget, operation: Value) -> Result<Value> {
     let endpoint = ensure().await?;
     // A lost response may follow a successful mutation: never replay it here.
     exchange(&endpoint, Some(target.clone()), operation).await
-}
-
-pub(crate) async fn healthy(target: &SshTarget) -> bool {
-    let Ok(endpoint) = endpoint() else {
-        return false;
-    };
-    exchange(&endpoint, Some(target.clone()), json!({"op":"status"}))
-        .await
-        .is_ok_and(|value| value["connected"] == true)
-}
-
-pub(crate) async fn attach(target: &SshTarget) -> Result<()> {
-    request(target, json!({"op":"attach"})).await?;
-    Ok(())
 }
 
 pub(crate) async fn execute(
@@ -344,12 +433,6 @@ fn output(value: Value) -> Result<String> {
         ));
     }
     Ok(String::from_utf8_lossy(&stdout).into_owned())
-}
-
-pub(crate) async fn upload(target: &SshTarget, command: &str, path: &Path) -> Result<String> {
-    let file = tokio::fs::File::open(path).await?;
-    let endpoint = ensure().await?;
-    upload_reader(&endpoint, target, command, file, "commands").await
 }
 
 async fn upload_reader(
@@ -419,13 +502,13 @@ impl Broker {
         if !explicit && next > crate::store::now_ms() {
             return Err(anyhow!("SSH connection unavailable; automatic retries are backing off. Use Connect if authentication is required."));
         }
-        for run in crate::store::Store::open()?.list_active_runs()? {
+        let store = crate::store::Store::open()?;
+        for run in store.list_active_runs()? {
             let descriptor = crate::jobs::BackendDescriptor::parse(&run.backend_json)?;
             if matches!(
                 descriptor.kind.as_str(),
                 "ssh_job" | "slurm_job" | "openresearch_job"
-            ) && crate::commands::supervise::supervisor_running(&run.id)
-                && !crate::commands::supervise::uses_shared_ssh(&run.id)
+            ) && supervisor_without_shared_ssh(&store, &run.id)?
             {
                 let legacy_target = match descriptor.kind.as_str() {
                     "ssh_job" | "slurm_job" => {
@@ -435,12 +518,11 @@ impl Broker {
                     _ => None,
                 };
                 if let Some(legacy_target) = legacy_target {
-                    // An obsolete alias must not prevent other hosts from connecting.
                     let Ok(legacy) = state::resolve(&legacy_target.for_run(&run.id)).await else {
                         continue;
                     };
                     if legacy.key == host.resolved.key {
-                        return Err(anyhow!("Run {} is monitored by an older OpenResearch process. Restart that monitor with the updated version before using shared SSH; its lock has not been taken over.", run.id));
+                        return Err(anyhow!("Run {} is monitored by an orx 0.2 process that keeps its own SSH login to this host. Shared SSH is available once that run ends.", run.id));
                     }
                 }
             }
@@ -614,10 +696,9 @@ impl Broker {
                 .or_default()
                 .clone();
             let mut cache = cache.lock().await;
-            if cache
-                .sampled
-                .is_none_or(|sampled| sampled.elapsed() >= Duration::from_secs(5))
-                || cache.values.get(run).is_none()
+            if cache.sampled.is_none_or(|sampled| {
+                sampled.elapsed() >= crate::config::paced(Duration::from_secs(5))
+            }) || cache.values.get(run).is_none()
             {
                 let mut jobs = vec![json!({"run":run, "job":job, "dir":operation["dir"]})];
                 let active = crate::store::Store::open()?.list_active_runs()?;
@@ -686,6 +767,7 @@ pub(crate) async fn run() -> Result<()> {
     if lock.try_lock().is_err() {
         return Ok(());
     }
+    let _lock = crate::file_lock::FileLock::new(lock);
     state::database()?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let endpoint = Endpoint {
@@ -705,8 +787,11 @@ pub(crate) async fn run() -> Result<()> {
         slurm: Mutex::new(HashMap::new()),
         shutdown: tokio::sync::Notify::new(),
         stopping: std::sync::atomic::AtomicBool::new(false),
+        held: Mutex::new(HashMap::new()),
         endpoint,
     });
+    let sweeper = broker.clone();
+    tokio::spawn(async move { hold::sweep(&sweeper.held).await });
     let limit = Arc::new(Semaphore::new(128));
     loop {
         let (mut stream, _) = tokio::select! {
@@ -729,6 +814,13 @@ pub(crate) async fn run() -> Result<()> {
             if request.token != broker.endpoint.token || request.version != VERSION {
                 return;
             }
+            if request.operation["op"]
+                .as_str()
+                .is_some_and(|op| op.starts_with("hold_"))
+            {
+                drop(_permit);
+                return hold::serve(&broker.held, &request.operation, stream).await;
+            }
             let idle_only = request.operation["op"] == "shutdown_if_idle";
             let shutting_down = idle_only || request.operation["op"] == "shutdown";
             let result = if shutting_down {
@@ -746,6 +838,7 @@ pub(crate) async fn run() -> Result<()> {
                     broker
                         .stopping
                         .store(true, std::sync::atomic::Ordering::SeqCst);
+                    broker.held.lock().await.clear();
                     let mut error = None;
                     for host in broker.hosts.lock().await.values() {
                         if let Some(session) = &host.lock().await.session {
@@ -846,121 +939,4 @@ pub(crate) async fn askpass() -> Result<()> {
             .ok_or_else(|| anyhow!("SSH prompt cancelled"))?
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn large_command_input_crosses_bounded_frames_without_losing_bytes() {
-        let input = (0..2 * 1024 * 1024 + 17)
-            .map(|i| (i % 251) as u8)
-            .collect::<Vec<_>>();
-        let expected = input.clone();
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        let endpoint = Endpoint {
-            port: listener.local_addr().unwrap().port(),
-            token: "test".into(),
-            version: VERSION,
-        };
-        let server = tokio::spawn(async move {
-            let mut received = Vec::new();
-            loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let request: Request = wire::read(&mut stream).await.unwrap();
-                assert_eq!(request.token, "test");
-                let operation = request.operation;
-                assert_eq!(operation["lane"], "control");
-                let result = match operation["op"].as_str().unwrap() {
-                    "upload_start" => json!({"token":"upload"}),
-                    "upload_chunk" => {
-                        assert_eq!(operation["token"], "upload");
-                        received.extend(
-                            base64::engine::general_purpose::STANDARD
-                                .decode(operation["data"].as_str().unwrap())
-                                .unwrap(),
-                        );
-                        json!({})
-                    }
-                    "upload_commit" => {
-                        assert_eq!(operation["token"], "upload");
-                        assert_eq!(operation["command"], "consume");
-                        assert_eq!(received, expected);
-                        json!({"code":0,"stdout":"YWNjZXB0ZWQ=","stderr":""})
-                    }
-                    other => panic!("Unexpected input operation: {other}"),
-                };
-                wire::write(
-                    &mut stream,
-                    &Response {
-                        value: Some(result),
-                        error: None,
-                    },
-                )
-                .await
-                .unwrap();
-                if operation["op"] == "upload_commit" {
-                    break;
-                }
-            }
-        });
-        let result = execute_at(
-            &endpoint,
-            &SshTarget::alias("lab"),
-            "consume",
-            Some(&input),
-            "control",
-        )
-        .await;
-        assert_eq!(result.unwrap(), "accepted");
-        server.await.unwrap();
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn private_directory_ignores_inherited_powershell_module_path() {
-        const CHILD_DIR: &str = "ORX_TEST_PRIVATE_DIRECTORY_MODULE_PATH";
-        if let Some(path) = std::env::var_os(CHILD_DIR) {
-            private_directory(Path::new(&path)).unwrap();
-            return;
-        }
-
-        let dir = crate::local::git::TemporaryDirectory::new("orx-private-module-path").unwrap();
-        let modules = dir.path().join("modules with spaces");
-        let security = modules.join("Microsoft.PowerShell.Security");
-        std::fs::create_dir_all(&security).unwrap();
-        // Model an incompatible module earlier on PowerShell 7's inherited search path.
-        std::fs::write(
-            security.join("Microsoft.PowerShell.Security.psd1"),
-            r#"@{
-RootModule = 'Microsoft.PowerShell.Security.psm1'
-ModuleVersion = '99.0'
-FunctionsToExport = @('Get-Acl', 'Set-Acl')
-}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            security.join("Microsoft.PowerShell.Security.psm1"),
-            "throw 'incompatible module'\nfunction Get-Acl {}\nfunction Set-Acl {}\n",
-        )
-        .unwrap();
-        // Including the built-in path last preserves the inherited ordering on startup.
-        let system_modules = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join(r"System32\WindowsPowerShell\v1.0\Modules");
-        let module_path = std::env::join_paths([modules, system_modules]).unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "jobs::ssh::service::tests::private_directory_ignores_inherited_powershell_module_path",
-                "--nocapture",
-            ])
-            .env(CHILD_DIR, dir.path().join("ssh service"))
-            .env("PSModulePath", module_path)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-    }
 }

@@ -1,61 +1,48 @@
-//! Local run store — orx's own truth for externally-executed runs.
-//!
-//! Mirrors the opencode model: state lives in a SQLite db beside the work
-//! (`orx.db` under the data dir), and `orx serve` exposes it over loopback
-//! HTTP/SSE. Run logs are plain append-only files under `run-logs/<runId>.log`
-//! so tailing (serve) and appending (supervise) never contend on the db.
-//!
-//! Data dir: `$ORX_DATA_DIR`, else `$XDG_DATA_HOME/openresearch`, else
-//! `~/.local/share/openresearch`.
-
 mod acp;
+mod costs;
+mod env;
+mod flags;
+mod report;
+pub(crate) mod search;
+mod swarm;
 mod telemetry;
-pub(crate) use telemetry::{InvocationIdentity, TokenUsage};
+mod usage_limits;
+mod watch;
+pub(crate) use costs::{BilledRun, Per, Quote};
+pub(crate) use env::ProjectEnvVar;
+pub(crate) use flags::{
+    flag_ask_dedupe, Chosen, FlagChoice, FlagEvent, FlagNotice, NewFlag, Raise,
+    FLAG_DELIVERY_UNCONFIRMED, WATCH_FLAG,
+};
+pub(crate) use report::{ChatReport, ReportOutcome, ReportTaken};
+pub use swarm::{
+    StoredSwarm, StoredSwarmMember, StoredSwarmPost, SwarmAgentConfig, SwarmConfig, SwarmPostMeta,
+    SwarmProvider,
+};
+pub(crate) use telemetry::{Cost, InvocationIdentity, SampleCost, TokenUsage};
+pub(crate) use usage_limits::UsageLimit;
+pub(crate) use watch::{LookResult, WatchCount, WatchLook, WatchLookRun};
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::error::{anyhow, Result};
-use crate::local::autonomy::Autonomy;
+use crate::error::{anyhow, Context, Result};
 use crate::local::model::{LocalExperiment, LocalProject};
 use crate::workspace_state::{GlobalWorkspaceState, WorkspaceState};
 
-/// An experiment a chat created, launched a run of, or asked to be woken for.
-/// Listed live first, then unarchived before archived, each newest activity first.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionExperiment {
     pub experiment: LocalExperiment,
     pub project_name: String,
-    /// Its newest live run, else its newest run; `None` until it has been run.
-    /// A forced relaunch can leave an older run live, so the newest run alone
-    /// could hide work still in flight.
-    pub current_run: Option<SessionExperimentRun>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionExperimentRun {
-    pub status: String,
-    pub cancel_requested: bool,
-    pub created_at: i64,
-    pub ended_at: Option<i64>,
+    pub current_run: Option<StoredRun>,
 }
 
 pub fn data_dir() -> PathBuf {
-    // Resolution order (most to least authoritative):
-    //   1. $ORX_DATA_DIR — explicit imperative override (launch.json, tests,
-    //      the Codex sandbox pin). Stays on top so a forced path always wins.
-    //   2. persisted user choice (config_dir()/settings.json `dataDir`) — set
-    //      from the UI's Storage settings. Read fresh every call (no cache) so a
-    //      just-completed data-dir move is picked up by the next Store::open().
-    //   3. $XDG_DATA_HOME/openresearch — ambient system default *base*; an
-    //      explicit UI choice rightly beats it, so it sits below (2).
-    //   4. ~/.local/share/openresearch — hardcoded default.
-    if let Some(dir) = env_path("ORX_DATA_DIR") {
+    if let Some(dir) = data_dir_override() {
         return dir;
     }
     if let Some(dir) = crate::config::settings_data_dir() {
@@ -68,13 +55,13 @@ pub(crate) fn open_lifecycle_lock() -> Result<fd_lock::RwLock<std::fs::File>> {
     open_lifecycle_lock_in(&crate::config::config_dir())
 }
 
+/// The legacy `orx.lifecycle.lock` stays a hard link to this lock, so binaries that know only
+/// that path contend on the same file.
 pub(crate) fn open_lifecycle_lock_in(config_dir: &Path) -> Result<fd_lock::RwLock<std::fs::File>> {
-    // The config dir stays put while the user can move the live data directory.
     let path = lifecycle_lock_path_in(config_dir);
     let legacy = config_dir.join("orx.lifecycle.lock");
     if !path.exists() {
         drop(open_lifecycle_lock_at(&legacy)?);
-        // Keep the legacy lock if this filesystem cannot share its inode.
         if std::fs::create_dir_all(path.parent().unwrap()).is_err() {
             return open_lifecycle_lock_at(&legacy);
         }
@@ -100,13 +87,14 @@ pub(crate) fn open_lifecycle_lock_at(
     path: &std::path::Path,
 ) -> Result<fd_lock::RwLock<std::fs::File>> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::paths::create_dir_all(parent)?;
     }
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path)?;
+        .open(path)
+        .with_context(|| format!("Could not open {}", path.display()))?;
     Ok(fd_lock::RwLock::new(file))
 }
 
@@ -173,19 +161,13 @@ pub(crate) fn acquire_data_dir_read_lock() -> Result<DataDirMoveLock> {
     acquire_data_dir_lock(data_dir_move_lock_path(), false)
 }
 
-/// Read an env var as a path, treating unset **and empty** the same (an empty
-/// `export ORX_DATA_DIR=` is a shell footgun that must not resolve to `""`).
-fn env_path(key: &str) -> Option<PathBuf> {
-    crate::local::shell_env::var(key)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+fn data_dir_override() -> Option<PathBuf> {
+    crate::config::env_path("ORX_DATA_DIR")
 }
 
-/// `$XDG_DATA_HOME/openresearch` else `~/.local/share/openresearch` — the tail
-/// of the resolution chain, shared by `data_dir()` and `default_data_dir()`.
 fn xdg_default_data_dir() -> PathBuf {
-    let base = env_path("XDG_DATA_HOME").unwrap_or_else(|| {
-        dirs::home_dir()
+    let base = crate::config::env_path("XDG_DATA_HOME").unwrap_or_else(|| {
+        crate::config::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".local")
             .join("share")
@@ -193,74 +175,70 @@ fn xdg_default_data_dir() -> PathBuf {
     base.join("openresearch")
 }
 
-/// The data dir ignoring any persisted user choice — where resolution would
-/// land if `settings.json` had no `dataDir`. Used by the Storage UI to show the
-/// "(default)" path and offer resetting to it. `$ORX_DATA_DIR` still wins, since
-/// it's a forced override.
 pub fn default_data_dir() -> PathBuf {
-    if let Some(dir) = env_path("ORX_DATA_DIR") {
+    if let Some(dir) = data_dir_override() {
         return dir;
     }
     xdg_default_data_dir()
 }
 
-/// Where `data_dir()`'s answer came from — surfaced by the Storage settings API
-/// so the UI can explain a forced env override (read-only) vs. a user choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DataDirSource {
-    /// `$ORX_DATA_DIR` is set — forces the path, UI field is read-only.
     Env,
-    /// Persisted user choice in `settings.json`.
     Config,
-    /// Derived from `$XDG_DATA_HOME` (no user choice).
     Xdg,
-    /// Hardcoded `~/.local/share/openresearch`.
     Default,
 }
 
-/// Classify the current `data_dir()` resolution for the Storage settings UI.
 pub fn data_dir_source() -> DataDirSource {
-    if env_path("ORX_DATA_DIR").is_some() {
+    if data_dir_override().is_some() {
         return DataDirSource::Env;
     }
     if crate::config::settings_data_dir().is_some() {
         return DataDirSource::Config;
     }
-    if env_path("XDG_DATA_HOME").is_some() {
+    if crate::config::env_path("XDG_DATA_HOME").is_some() {
         return DataDirSource::Xdg;
     }
     DataDirSource::Default
 }
 
-/// Compact human-readable byte size (e.g. `1.2 KB`, `3.4 MB`). Shared by the
-/// artifacts listing and the data-dir move so the two don't drift.
 pub fn human_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    if n < 1024 {
-        return format!("{n} B");
-    }
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut size = n as f64;
     let mut unit = 0;
-    while size >= 1024.0 && unit < UNITS.len() - 1 {
+    // 1023.5 rather than 1024, so a size that rounds up reads `1 MiB`, not `1024 KiB`.
+    while size >= 1023.5 && unit < UNITS.len() - 1 {
         size /= 1024.0;
         unit += 1;
     }
-    format!("{:.1} {}", size, UNITS[unit])
+
+    let digits = if unit == 0 || size >= 100.0 {
+        0
+    } else if size >= 10.0 {
+        1
+    } else {
+        2
+    };
+    let number = format!("{size:.digits$}");
+    let number = if digits > 0 {
+        number.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &number
+    };
+    format!("{number} {}", UNITS[unit])
 }
 
-pub fn log_path(run_id: &str) -> PathBuf {
-    // Sanitize the id so malformed local data cannot escape the log directory.
+pub fn log_path(data_dir: &Path, run_id: &str) -> PathBuf {
     let safe: String = run_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    data_dir().join("run-logs").join(format!("{safe}.log"))
+    data_dir.join("run-logs").join(format!("{safe}.log"))
 }
 
-/// A locally tracked run. `backend_json` stores the backend descriptor used by
-/// the detached supervisor.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredRun {
     pub id: String,
@@ -270,28 +248,262 @@ pub struct StoredRun {
     #[serde(serialize_with = "serialize_public_backend")]
     pub backend_json: String,
     pub command: String,
-    /// Unix millis.
     pub created_at: i64,
     pub updated_at: i64,
     pub ended_at: Option<i64>,
     pub exit_code: Option<i64>,
     pub commit_sha: Option<String>,
     pub result_markdown: Option<String>,
-    /// Cancel intent polled by the detached supervisor.
     pub cancel_requested: bool,
-    /// Who asked for the cancel; written only by `Store::request_cancel`, never by `upsert_run`.
     pub cancel_reason: Option<String>,
-    /// The `orx up` chat session that launched this run, when it was started by
-    /// an agent harness child (which exports `ORX_CHAT_SESSION_ID`). `None` for
-    /// CLI-launched runs. This records attribution; wake-ups are
-    /// separately and explicitly registered in `chat_run_wakeups`.
     pub chat_session_id: Option<String>,
 }
 
-pub fn public_backend(value: &str) -> Option<serde_json::Value> {
+pub(crate) struct TerminalEvidence {
+    tail: String,
+    last_error: Option<String>,
+    signals: String,
+}
+
+pub const TERMINAL: &str = "terminal";
+pub const ATTENTION: &str = "attention";
+pub(crate) const INCOMPLETE_SIGNAL_NOTICE: &str = "signal-collection-incomplete";
+pub(crate) const SIGNAL_AVAILABILITY_PREFIX: &str = "\n\nSignal availability: ";
+const SIGNAL_COLLECTION_FAILED: &str = "'s signal collection could not finish: ";
+const READ_SAVED_OUTPUT: &str = ". Read any saved output with `orx logs ";
+pub const RECOVERED: &str = "recovered";
+pub const NOTIFY: &str = "notify";
+const TERMINAL_LOG_BYTES: u64 = 4 * 1024;
+const TERMINAL_LOG_SCAN: u64 = 64 * 1024;
+const TERMINAL_LOG_LINES: usize = 40;
+
+pub struct SubmittingRun<'a> {
+    pub id: &'a str,
+    pub experiment_id: &'a str,
+    pub project_id: &'a str,
+    pub metadata: &'a crate::jobs::BackendDescriptor,
+    pub command: &'a str,
+    pub created_at: i64,
+    pub commit_sha: Option<&'a str>,
+    pub chat_session_id: Option<&'a str>,
+    pub spec_digest: &'a str,
+    pub launch: &'a LaunchSpec,
+    pub monitor_config: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LaunchSpec {
+    pub kind: String,
+    pub target: Option<String>,
+    pub options: serde_json::Value,
+}
+
+pub type SeenRow = (String, i64);
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NotifyCursor {
+    pub ident: orx_host_proto::FileIdent,
+    pub offset: u64,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StopBy {
+    User,
+    Agent,
+    Rule,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopContext {
+    pub by: StopBy,
+    #[serde(skip)]
+    pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<serde_json::Value>,
+}
+
+impl StopContext {
+    pub fn by(by: StopBy) -> Self {
+        Self {
+            by,
+            at: 0,
+            reason: None,
+            rule: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Contact {
+    Live,
+    Unreachable { since: i64, cause: String },
+    NeedsAuth { since: i64, cause: String },
+    Unreconciled { since: i64, detail: String },
+    Stopping { since: i64, count: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubmitterIdentity {
+    pub pid: u32,
+    pub starttime: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubmissionFence {
+    pub taken_at: i64,
+    pub submitter: Option<SubmitterIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineRunState {
+    pub started_at: Option<i64>,
+    pub contact: Contact,
+    pub cancel_unconfirmed: Option<Vec<u32>>,
+    pub waiting_reason: Option<String>,
+    pub spec_digest: Option<String>,
+    pub submission_attempt: u32,
+    pub submission_fence: Option<SubmissionFence>,
+    pub cancel_accepted_at: Option<i64>,
+    pub launch: Option<LaunchSpec>,
+    pub notify_cursor: Option<NotifyCursor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunNotice {
+    pub id: i64,
+    pub run_id: String,
+    pub chat_session_id: String,
+    pub kind: String,
+    pub dedupe: String,
+    pub body: String,
+    pub created_at: i64,
+    pub client_turn_id: String,
+}
+
+impl RunNotice {
+    pub(crate) fn terminal_signal_details(run: &str, reason: &str) -> String {
+        let reason = reason.trim_end_matches(['.', ' ']);
+        format!("{reason}\n\nAny signals already read are kept{READ_SAVED_OUTPUT}{run}`.")
+    }
+
+    pub(crate) fn signal_collection_failed(run: &str, cause: &str, kept: bool) -> String {
+        let kept = if kept {
+            "The signals read before then are kept"
+        } else {
+            "No signals were kept"
+        };
+        format!(
+            "[orx] Run `{run}`{SIGNAL_COLLECTION_FAILED}{cause}. {kept}{READ_SAVED_OUTPUT}{run}`."
+        )
+    }
+
+    fn incomplete_signal_cause(&self) -> Option<&str> {
+        if self.kind != ATTENTION || self.dedupe != INCOMPLETE_SIGNAL_NOTICE {
+            return None;
+        }
+        let prefix = format!("[orx] Run `{}`{SIGNAL_COLLECTION_FAILED}", self.run_id);
+        let (cause_and_kept, _) = self
+            .body
+            .strip_prefix(&prefix)?
+            .rsplit_once(READ_SAVED_OUTPUT)?;
+        cause_and_kept.rsplit_once(". ").map(|(cause, _)| cause)
+    }
+
+    pub(crate) fn is_flag_wake(&self) -> bool {
+        matches!(
+            NoticeOutbox::for_turn(&self.client_turn_id),
+            NoticeOutbox::Flag
+        )
+    }
+}
+
+/// Flag wakes have a table of their own because older servers drain `run_notices` and would
+/// deliver a wake they cannot read.
+#[derive(Clone, Copy)]
+enum NoticeOutbox {
+    Run,
+    Flag,
+}
+
+impl NoticeOutbox {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Run => "run_notices",
+            Self::Flag => "flag_wakes",
+        }
+    }
+
+    fn turn_prefix(self) -> &'static str {
+        match self {
+            Self::Run => "run-notice:",
+            Self::Flag => "flag-wake:",
+        }
+    }
+
+    fn for_turn(client_turn_id: &str) -> Self {
+        if client_turn_id.starts_with(Self::Flag.turn_prefix()) {
+            Self::Flag
+        } else {
+            Self::Run
+        }
+    }
+}
+
+pub fn public_backend(value: &str, launch: Option<&LaunchSpec>) -> Option<serde_json::Value> {
     let mut backend = serde_json::from_str::<serde_json::Value>(value).ok()?;
-    if let Some(fields) = backend.as_object_mut() {
-        fields.remove("rentalLease");
+    let Some(fields) = backend.as_object_mut() else {
+        return Some(backend);
+    };
+    if fields.get("kind").and_then(serde_json::Value::as_str) == Some("engine") {
+        let descriptor = fields
+            .get("handle")
+            .and_then(|handle| handle.get("descriptor"))
+            .and_then(serde_json::Value::as_object)
+            .cloned();
+        if let Some(descriptor) = descriptor {
+            for (field, value) in descriptor {
+                if field == "kind" || !fields.contains_key(&field) {
+                    fields.insert(field, value);
+                }
+            }
+        }
+        if let Some(launch) = launch {
+            let options = &launch.options;
+            let directives = &options["directives"];
+            let cpus = directives["cpus-per-task"]
+                .as_str()
+                .and_then(|cpus| cpus.parse::<u64>().ok());
+            let derived = [
+                ("kind", serde_json::json!(launch.kind)),
+                ("namespace", serde_json::json!(launch.target)),
+                ("flavor", options["flavor"].clone()),
+                ("sshContainer", options["container"].clone()),
+                ("context", options["context"].clone()),
+                ("timeoutSecs", options["timeout_seconds"].clone()),
+                ("cpusPerTask", serde_json::json!(cpus)),
+                ("mem", directives["mem"].clone()),
+            ];
+            for (field, value) in derived {
+                let open = fields.get(field).is_none_or(|was| was == "engine");
+                if !value.is_null() && open {
+                    fields.insert(field.into(), value);
+                }
+            }
+        }
+    }
+    fields.remove("rentalLease");
+    if let Some(descriptor) = fields
+        .get_mut("handle")
+        .and_then(|handle| handle.get_mut("descriptor"))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        descriptor.remove("rentalLease");
     }
     Some(backend)
 }
@@ -301,41 +513,23 @@ fn serialize_public_backend<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(
-        &public_backend(value)
+        &public_backend(value, None)
             .map(|value| value.to_string())
             .unwrap_or_default(),
     )
 }
 
-/// Run lifecycle: active states can finish once; terminal outcomes never change.
-/// Both status updates and submission upserts enforce these transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
-    /// Submitted to the backend; not yet observed running.
     Starting,
-    /// The backend has confirmed the job is under way.
     Running,
-    /// Terminal: the job ran to completion with a successful exit.
     Done,
-    /// Terminal: the job errored, or was never observed as launched.
     Failed,
-    /// Terminal: cancellation was requested and honored.
     Cancelled,
-    /// Terminal: the rental ended before its execution outcome could be retrieved.
     Lost,
 }
 
 impl RunStatus {
-    #[cfg(test)]
-    const ALL: [RunStatus; 6] = [
-        Self::Starting,
-        Self::Running,
-        Self::Done,
-        Self::Failed,
-        Self::Cancelled,
-        Self::Lost,
-    ];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Starting => "starting",
@@ -347,9 +541,6 @@ impl RunStatus {
         }
     }
 
-    /// Parses the stored/wire vocabulary. `None` for anything else — callers
-    /// that only need "is this finished" should prefer [`is_terminal_status`],
-    /// which treats an unrecognized string the same as a non-terminal one.
     pub fn parse(status: &str) -> Option<Self> {
         Some(match status {
             "starting" => Self::Starting,
@@ -362,7 +553,6 @@ impl RunStatus {
         })
     }
 
-    /// A run in a terminal state is finished and will never change again.
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -386,9 +576,57 @@ impl std::fmt::Display for RunStatus {
     }
 }
 
-/// Whether a stored run status string denotes a finished run. An unrecognized
-/// string is treated as non-terminal (the conservative choice: it keeps a run
-/// visible as active rather than silently dropping it from "in flight" views).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AfterQuit {
+    Reports,
+    Continues,
+    NeedsApp,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingAgent {
+    pub project_id: String,
+    pub project: Option<String>,
+    pub session_id: String,
+    pub side_parent_id: Option<String>,
+    pub harness: String,
+    pub title: Option<String>,
+    pub resumes_after_restart: bool,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingRun {
+    pub project_id: String,
+    pub project: Option<String>,
+    pub experiment_id: String,
+    pub run_id: String,
+    pub session_id: Option<String>,
+    pub name: String,
+    pub backend: Option<String>,
+    pub after_quit: AfterQuit,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PendingWork {
+    pub agents: Vec<PendingAgent>,
+    pub runs: Vec<PendingRun>,
+}
+
+impl PendingWork {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn blocks_quit(&self) -> bool {
+        self.runs
+            .iter()
+            .any(|run| run.after_quit == AfterQuit::NeedsApp)
+    }
+}
+
 pub fn is_terminal_status(status: &str) -> bool {
     RunStatus::parse(status).is_some_and(RunStatus::is_terminal)
 }
@@ -403,26 +641,87 @@ pub struct ProjectActivitySummary {
     pub last_activity_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delegation {
+    pub depth: u32,
+    pub parent: Option<String>,
+    pub may_delegate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSubscription {
+    pub subscriber_session_id: String,
+    pub target_session_id: String,
+    pub paused: bool,
+    pub told_prompt_id: Option<String>,
+    pub outstanding: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ToldEvent<'a> {
+    Turn(&'a str),
+    Prompt(&'a str),
+}
+
 #[derive(Debug, Clone)]
-pub struct RunWakeup {
-    pub run: StoredRun,
-    pub chat_session_id: String,
-    pub state: String,
-    pub monitoring_alerted: bool,
+pub struct ReadyChatSubscription {
+    pub subscriber_session_id: String,
+    pub target_session_id: String,
+    pub turn_id: String,
+    pub turn_state: String,
+    pub assistant_message_id: String,
+    subscribed_at: i64,
+    told_turn_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunWakeupRegistration {
-    Scheduled,
-    AlreadyPending,
-    AlreadyDelivered,
+const CHAT_SUBSCRIPTION_CLAIM_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+const LATEST_SUBSCRIBED_TURNS: &str = "subscribed AS (
+    SELECT s.subscriber_session_id, s.target_session_id, s.paused, s.told_turn_id,
+           s.told_prompt_id, s.claim_token, s.claimed_at, s.created_at,
+           t.id AS turn_id, t.state,
+           t.assistant_message_id, t.updated_at,
+           t.state IN ('completed', 'failed', 'interrupted') AND NOT EXISTS (
+               SELECT 1 FROM chat_queued_messages q
+               WHERE q.session_id = s.target_session_id
+           ) AS idle
+    FROM chat_subscriptions s
+    LEFT JOIN chat_turns t ON t.id = (
+        SELECT id FROM chat_turns WHERE session_id = s.target_session_id
+        ORDER BY created_at DESC, rowid DESC LIMIT 1
+    )
+),
+latest AS (
+    SELECT *, NOT (idle IS 1 AND told_turn_id IS turn_id) AS pending FROM subscribed
+)";
+
+pub(crate) const CHAT_TURN_LEASE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+const RECOVERY_ACTION_SQL: &str =
+    "CASE WHEN delivery_state IN ('not_sent', 'rejected') THEN 'retry' ELSE 'continue' END";
+
+pub(crate) const QUIT_ERROR_KIND: &str = "server_quit";
+
+const RESTART_RETRY_SQL: &str =
+    "delivery_state IN ('not_sent', 'rejected') AND restart_retried = 0";
+
+fn expire_turn_leases(conn: &Connection, held: &[String]) -> Result<()> {
+    conn.execute(
+        "DELETE FROM chat_turn_leases
+         WHERE heartbeat_at < ?1 AND claim_token NOT IN (SELECT value FROM json_each(?2))",
+        params![
+            expired_before(CHAT_TURN_LEASE_TTL),
+            serde_json::to_string(held)?
+        ],
+    )?;
+    Ok(())
 }
 
-const RUN_WAKEUP_CLAIM_TTL_MS: i64 = 60 * 1000;
-pub(crate) const CHAT_TURN_LEASE_TTL_MS: i64 = 60 * 1000;
+fn expired_before(ttl: std::time::Duration) -> i64 {
+    now_ms() - crate::config::paced(ttl).as_millis() as i64
+}
 
-fn migrate_chat_spawns(conn: &Connection) -> Result<()> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+fn migrate_chat_spawns(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     let exists: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_spawns')",
         [],
@@ -451,7 +750,7 @@ fn migrate_chat_spawns(conn: &Connection) -> Result<()> {
     for (session_id, prompt, requested_at) in pending {
         let leased: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM chat_turn_leases WHERE chat_session_id = ?1 AND heartbeat_at > ?2)",
-            params![session_id, now_ms() - CHAT_TURN_LEASE_TTL_MS], |row| row.get(0),
+            params![session_id, expired_before(CHAT_TURN_LEASE_TTL)], |row| row.get(0),
         )?;
         if leased {
             return Err(anyhow!(
@@ -495,53 +794,68 @@ fn migrate_chat_spawns(conn: &Connection) -> Result<()> {
         )?;
     }
     tx.execute_batch("DROP TABLE chat_spawns")?;
-    tx.commit()?;
     Ok(())
 }
 
-/// Default SQLite busy_timeout for every store connection (5s). Long enough
-/// to ride out ordinary writer bursts, short enough that a dead writer doesn't
-/// stall a command for long.
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
-/// How long submission and project deletion wait out each other or an orphan scan before failing as busy.
-#[cfg(not(test))]
+
+const SCHEMA: i64 = match i64::from_str_radix(env!("ORX_STORE_SCHEMA"), 10) {
+    Ok(schema) => schema,
+    Err(_) => panic!("ORX_STORE_SCHEMA is not an integer"),
+};
+
+pub(crate) fn is_db_locked(error: &crate::error::Error) -> bool {
+    error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        == Some(rusqlite::ErrorCode::DatabaseBusy)
+}
+
 pub(crate) const RUN_ARTIFACTS_WAIT: Duration = Duration::from_secs(60);
-#[cfg(test)]
-pub(crate) const RUN_ARTIFACTS_WAIT: Duration = Duration::from_secs(1);
 pub(crate) const RUN_ARTIFACTS_POLL: Duration = Duration::from_millis(250);
-/// Bounds removal time per orphan pass; classification is unbudgeted but cheap for finished runs.
 const ORPHAN_PASS_BUDGET: Duration = Duration::from_secs(5);
-/// Finished runs older than each project's newest few lose their rebuildable environments
-/// (local runs) or their remote dirs (SSH and Slurm runs).
 const FULL_RUNS_PER_PROJECT: i64 = 3;
-/// Uploads are written before the message naming them, so the sweep spares recent files.
 const CHAT_ATTACHMENT_SETTLE: Duration = Duration::from_secs(24 * 60 * 60);
-/// A harness writes its session before orx records the id, so the sweep spares recent ones.
 const NATIVE_SESSION_SETTLE: Duration = Duration::from_secs(24 * 60 * 60);
+const SIGNAL_TEMP_SETTLE: Duration = Duration::from_secs(60 * 60);
 const SLIMMED_RUN_PATHS: [&[&str]; 2] = [&["repo", ".venv"], &["repo", ".cache", "uv"]];
 
 const SUBMISSION_HANDLE: (&str, &str) = ("submission-handles", ".json");
 const SUPERVISOR_LOCK: (&str, &str) = ("run-logs", ".supervisor.lock");
-/// Per-run files as (data-dir root, name suffix); the supervisor lock goes last so it excludes until the end.
-const RUN_ARTIFACTS: [(&str, &str); 11] = [
+const CANCEL_LOCK: (&str, &str) = ("run-logs", ".cancel.lock");
+const SHARED_SSH_LOCK: (&str, &str) = ("run-logs", ".supervisor.shared-ssh.lock");
+const TAIL_LOG: (&str, &str) = ("run-logs", ".tail.log");
+const RUN_ARTIFACTS: [(&str, &str); 25] = [
     ("local-runs", ""),
+    ("run-signals", ".json"),
+    ("run-signals", ".config.json"),
+    ("run-signals", ".status.json"),
+    ("run-signals", ".lock"),
+    ("run-signals", ".replay"),
     ("run-logs", ".log"),
+    ("run-logs", ".spool.log"),
+    ("run-logs", ".spool.json"),
+    ("run-logs", ".spool.json.part"),
+    ("run-logs", ".log.part"),
+    ("run-logs", ".log.part.json"),
+    TAIL_LOG,
+    ("run-logs", ".tail.log.part"),
+    ("run-logs", ".tail.log.part.json"),
+    ("run-logs", ".ranges.json"),
     ("run-logs", ".cursor.json"),
     ("run-logs", ".pending.json"),
     ("run-logs", ".cursor.lock"),
-    ("run-logs", ".supervisor.shared-ssh.lock"),
+    SHARED_SSH_LOCK,
     ("run-logs", ".supervisor.log"),
     ("run-logs", ".supervisor.log.1"),
-    ("run-logs", ".cancel.lock"),
+    CANCEL_LOCK,
     SUBMISSION_HANDLE,
     SUPERVISOR_LOCK,
 ];
 
 #[derive(Default)]
 pub(crate) struct OrphanPass {
-    /// The pass stopped at [`ORPHAN_PASS_BUDGET`] with artifacts left to reclaim.
     pub more: bool,
-    /// Runs whose artifacts were kept because they could not be classified or removed.
     pub kept: Vec<(String, crate::error::Error)>,
 }
 
@@ -551,27 +865,73 @@ enum OrphanFate {
     KeepWithAllSnapshots,
 }
 
-/// Remote dirs waiting for removal; `deleted` entries ignore a target's keep setting.
 pub(crate) struct RemoteCleanup {
     pub run_id: String,
     pub backend_json: String,
     pub deleted: bool,
 }
 
-/// `(id, status)` of runs of `kinds` past each project's newest [`FULL_RUNS_PER_PROJECT`].
-fn runs_past_newest(kinds: &'static str) -> String {
+const LOCAL_RUNS: &str = "CASE WHEN json_valid(backend_json) THEN
+    json_extract(backend_json, '$.kind') IN ('local_job', 'tinker_job')
+    OR json_extract(backend_json, '$.handle.type') IN ('Local', 'Tinker') END";
+const REMOTE_RUNS: &str = "CASE WHEN json_valid(backend_json) THEN
+    json_extract(backend_json, '$.kind') IN ('ssh_job', 'slurm_job')
+    OR json_extract(backend_json, '$.handle.type') IN ('Ssh', 'Slurm') END";
+
+fn remove_attachment(dir: &std::path::Path, file_name: &str) {
+    let _ = std::fs::remove_file(crate::local::chat::attachment_path(dir, file_name));
+    if let Some((folder, _)) = file_name.split_once('/') {
+        let _ = std::fs::remove_dir(dir.join(folder));
+    }
+}
+
+fn attachment_files(entry: std::fs::DirEntry) -> Vec<(String, std::path::PathBuf)> {
+    let Ok(name) = entry.file_name().into_string() else {
+        return Vec::new();
+    };
+    if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        return vec![(name, entry.path())];
+    }
+    std::fs::read_dir(entry.path())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| {
+            let file_name = file.file_name().into_string().ok()?;
+            Some((format!("{name}/{file_name}"), file.path()))
+        })
+        .collect()
+}
+
+fn runs_past_newest(runs: &'static str) -> String {
     format!(
         "SELECT id, status FROM (
            SELECT id, status, ROW_NUMBER() OVER
              (PARTITION BY project_id ORDER BY created_at DESC, id DESC) AS position
            FROM runs
-           WHERE CASE WHEN json_valid(backend_json) THEN json_extract(backend_json, '$.kind') END
-             IN ({kinds}))
+           WHERE {runs})
          WHERE position > {FULL_RUNS_PER_PROJECT}"
     )
 }
 
-/// Queues the SSH/Slurm runs whose `column` equals `value`; deletion wins over a pending finish.
+fn remote_collections_settled(run_id: &'static str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM log_collections WHERE run_id = {run_id} AND done = 0)
+        AND NOT EXISTS (SELECT 1 FROM signal_collections WHERE run_id = {run_id} AND done = 0)"
+    )
+}
+
+fn remote_cleanup_eligibility() -> String {
+    let settled = remote_collections_settled("remote_cleanups.run_id");
+    format!(
+        "NOT EXISTS (SELECT 1 FROM runs WHERE id = run_id AND
+          (contact IS NOT NULL OR status IN ('submitting','starting','running')))
+        AND {settled}
+        AND (deleted = 1 OR run_id IN (SELECT id FROM ({})))",
+        runs_past_newest(REMOTE_RUNS)
+    )
+}
+
 fn queue_remote_cleanups(
     conn: &Connection,
     column: &'static str,
@@ -581,9 +941,10 @@ fn queue_remote_cleanups(
     conn.execute(
         &format!(
             "INSERT INTO remote_cleanups (run_id, backend_json, deleted, next_attempt_at)
-             SELECT id, backend_json, ?2, ?3 FROM runs
-             WHERE {column} = ?1 AND CASE WHEN json_valid(backend_json)
-               THEN json_extract(backend_json, '$.kind') END IN ('ssh_job', 'slurm_job')
+             SELECT id, CASE WHEN json_extract(launch_spec, '$.options.container') IS NULL
+                 THEN backend_json ELSE json_set(backend_json, '$.sshContainer',
+                   json(json_extract(launch_spec, '$.options.container'))) END, ?2, ?3
+             FROM runs WHERE {column} = ?1 AND {REMOTE_RUNS}
              ON CONFLICT(run_id) DO UPDATE SET backend_json = excluded.backend_json,
                deleted = MAX(deleted, excluded.deleted), attempts = 0,
                next_attempt_at = excluded.next_attempt_at"
@@ -607,11 +968,33 @@ fn validate_deleted_runs(runs: &[StoredRun]) -> Result<()> {
     Ok(())
 }
 
-/// Failed remote cleanups retry after 5 minutes, doubling up to a day.
+const LOG_COLLECTION_RETRY_MS: i64 = 60 * 1000;
+const LOG_COLLECTION_MAX_RETRY_MS: i64 = 60 * 60 * 1000;
+const LOG_COLLECTION_FAILED_AFTER: u32 = 7;
 const REMOTE_CLEANUP_RETRY_MS: i64 = 5 * 60 * 1000;
 const REMOTE_CLEANUP_MAX_RETRY_MS: i64 = 24 * 60 * 60 * 1000;
-/// Just past the source cache's idle window, so tars a pass had to skip are removable.
 const SOURCE_SWEEP_DELAY_MS: i64 = (crate::jobs::ssh::cleanup::SOURCE_IDLE_MINUTES + 1) * 60 * 1000;
+
+fn check_reader_floor(conn: &Connection) -> Result<()> {
+    let has_floor: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'store_metadata')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_floor {
+        let floor: Option<i64> = conn
+            .query_row(
+                "SELECT value FROM store_metadata WHERE key = 'min_reader_version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(floor) = floor.filter(|floor| *floor > 1) {
+            return Err(anyhow!("This database requires a newer OpenResearch reader (min_reader_version {floor}). Update orx before opening it."));
+        }
+    }
+    Ok(())
+}
 
 pub struct Store {
     conn: Connection,
@@ -623,6 +1006,10 @@ impl Store {
     /// VLResearch: the connection for `src/flavor`, which keeps its own SQL there.
     pub(crate) fn flavor_conn(&self) -> &Connection {
         &self.conn
+    }
+
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub(crate) fn relocate_project_paths(&self, paths: &[(String, String)]) -> Result<()> {
@@ -637,33 +1024,62 @@ impl Store {
         Ok(())
     }
 
-    /// Open (creating dirs/schema as needed). WAL so the supervise writers and
-    /// the serve readers never block each other.
     pub fn open() -> Result<Self> {
         Self::open_at_with_move_lock(data_dir(), data_dir_move_lock_path(), BUSY_TIMEOUT)
     }
 
-    /// Open like `open`, but cap SQLite's lock wait — `orx exp wait` shrinks
-    /// this to its deadline so one blocked open can't overshoot it.
-    pub fn open_with_busy_timeout(busy_timeout: Duration) -> Result<Self> {
-        Self::open_at_with_move_lock(data_dir(), data_dir_move_lock_path(), busy_timeout)
-    }
-
-    /// Open a store rooted at an explicit directory, bypassing `data_dir()`
-    /// resolution. For tests: a throwaway temp dir here avoids mutating the
-    /// process-global `$ORX_DATA_DIR`, which the localbox lifecycle test owns
-    /// (tests in different modules share env under the parallel runner).
     pub fn open_at(dir: PathBuf) -> Result<Self> {
         let move_lock_path = dir.join(".orx-data-dir-move.lock");
         Self::open_at_with_move_lock(dir, move_lock_path, BUSY_TIMEOUT)
     }
 
-    /// Shrink this connection's lock wait (e.g. to a wait loop's remaining
-    /// deadline). The next call can pass the default back to restore it.
-    pub(crate) fn set_busy_timeout(&self, timeout: Duration) -> Result<()> {
-        self.conn
-            .pragma_update(None, "busy_timeout", timeout.as_millis() as u64)?;
-        Ok(())
+    pub fn open_for_reading() -> Result<Self> {
+        Self::open_for_reading_within(BUSY_TIMEOUT)
+    }
+
+    pub fn open_for_reading_within(busy_timeout: Duration) -> Result<Self> {
+        let dir = data_dir();
+        let db = dir.join("orx.db");
+        let exists = db
+            .try_exists()
+            .with_context(|| format!("Could not read {}", db.display()))?;
+        let writable =
+            || Self::open_at_with_move_lock(data_dir(), data_dir_move_lock_path(), busy_timeout);
+        if !exists {
+            return writable();
+        }
+        let conn = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .with_context(|| format!("Could not open {}", db.display()))?;
+        if !conn.is_readonly(rusqlite::DatabaseName::Main)? {
+            drop(conn);
+            return writable();
+        }
+        conn.busy_timeout(busy_timeout)?;
+        check_reader_floor(&conn)?;
+        Ok(Self {
+            conn,
+            data_dir: dir,
+            data_dir_move_lock_path: data_dir_move_lock_path(),
+        })
+    }
+
+    pub(crate) fn open_read_only(dir: PathBuf) -> Result<Self> {
+        let db = dir.join("orx.db");
+        let exists = db
+            .try_exists()
+            .with_context(|| format!("Could not read {}", db.display()))?;
+        if !exists {
+            return Self::open_at_with_move_lock(dir, data_dir_move_lock_path(), BUSY_TIMEOUT);
+        }
+        let conn = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("Could not open {}", db.display()))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        check_reader_floor(&conn)?;
+        Ok(Self {
+            conn,
+            data_dir: dir,
+            data_dir_move_lock_path: data_dir_move_lock_path(),
+        })
     }
 
     fn open_at_with_move_lock(
@@ -671,20 +1087,67 @@ impl Store {
         data_dir_move_lock_path: PathBuf,
         busy_timeout: Duration,
     ) -> Result<Self> {
-        std::fs::create_dir_all(&dir)?;
+        crate::paths::create_dir_all(&dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            // SQLite and its sidecars contain scoped rental capabilities.
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         }
-        std::fs::create_dir_all(dir.join("run-logs"))
-            .map_err(|e| anyhow!("Could not create {}: {}", dir.display(), e))?;
+        crate::paths::create_dir_all(&dir.join("run-logs"))?;
         let conn = Connection::open(dir.join("orx.db"))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "busy_timeout", busy_timeout.as_millis() as u64)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS runs (
+        let opened_at = std::time::Instant::now();
+        conn.busy_timeout(busy_timeout)?;
+        check_reader_floor(&conn)?;
+        // WAL conversion can return SQLITE_BUSY without invoking SQLite's busy handler.
+        conn.busy_timeout(busy_timeout.saturating_sub(opened_at.elapsed()))?;
+        let mut delay = Duration::from_millis(1);
+        while let Err(error) = conn.pragma_update(None, "journal_mode", "WAL") {
+            let remaining = busy_timeout.saturating_sub(opened_at.elapsed());
+            if remaining.is_zero()
+                || error.sqlite_error_code() != Some(rusqlite::ErrorCode::DatabaseBusy)
+            {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Could not prepare the database at {}. Try again.",
+                        dir.join("orx.db").display()
+                    )
+                });
+            }
+            std::thread::sleep(delay.min(remaining));
+            conn.busy_timeout(busy_timeout.saturating_sub(opened_at.elapsed()))?;
+            delay = (delay * 2).min(Duration::from_millis(50));
+        }
+        conn.busy_timeout(busy_timeout.saturating_sub(opened_at.elapsed()))?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let has_metadata: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'store_metadata')",
+            [],
+            |row| row.get(0),
+        )?;
+        let set_up: bool = has_metadata
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM store_metadata WHERE key = 'schema' AND value = ?1)
+                    AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_spawns')",
+                params![SCHEMA],
+                |row| row.get(0),
+            )?;
+        if set_up {
+            conn.busy_timeout(busy_timeout)?;
+            return Ok(Self {
+                conn,
+                data_dir: dir,
+                data_dir_move_lock_path,
+            });
+        }
+        let schema =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        schema.execute_batch(
+            "CREATE TABLE IF NOT EXISTS store_metadata (
+                key TEXT PRIMARY KEY,
+                value INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO store_metadata (key, value) VALUES ('min_reader_version', 1);
+            CREATE TABLE IF NOT EXISTS runs (
                 id           TEXT PRIMARY KEY,
                 experiment_id TEXT NOT NULL,
                 project_id   TEXT NOT NULL,
@@ -695,6 +1158,92 @@ impl Store {
                 updated_at   INTEGER NOT NULL,
                 ended_at     INTEGER,
                 exit_code    INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS engine_host_auth (
+                alias TEXT PRIMARY KEY,
+                state_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS engine_hosts (
+                alias TEXT NOT NULL,
+                root TEXT NOT NULL,
+                state_json TEXT NOT NULL,
+                PRIMARY KEY(alias, root)
+            );
+            CREATE TABLE IF NOT EXISTS run_subscriptions (
+                run_id TEXT NOT NULL,
+                chat_session_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY(run_id, chat_session_id)
+            );
+            CREATE TABLE IF NOT EXISTS run_dismissals (
+                chat_session_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                PRIMARY KEY(chat_session_id, run_id)
+            );
+            CREATE TABLE IF NOT EXISTS run_notices (
+                id INTEGER PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                chat_session_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                dedupe TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                client_turn_id TEXT,
+                delivered_at INTEGER,
+                delivery_failures INTEGER NOT NULL DEFAULT 0,
+                first_failure_at INTEGER,
+                next_delivery_at INTEGER,
+                delivery_error TEXT,
+                retired_at INTEGER,
+                UNIQUE(run_id, chat_session_id, dedupe)
+            );
+            CREATE INDEX IF NOT EXISTS idx_run_notices_pending
+                ON run_notices(chat_session_id, client_turn_id, id) WHERE delivered_at IS NULL;
+            CREATE TABLE IF NOT EXISTS flag_wakes (
+                id INTEGER PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                chat_session_id TEXT NOT NULL,
+                flag_id TEXT NOT NULL,
+                dedupe TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                client_turn_id TEXT,
+                delivered_at INTEGER,
+                delivery_failures INTEGER NOT NULL DEFAULT 0,
+                first_failure_at INTEGER,
+                next_delivery_at INTEGER,
+                delivery_error TEXT,
+                retired_at INTEGER,
+                UNIQUE(run_id, chat_session_id, flag_id, dedupe)
+            );
+            CREATE INDEX IF NOT EXISTS idx_flag_wakes_pending
+                ON flag_wakes(chat_session_id, client_turn_id, id)
+                WHERE delivered_at IS NULL AND retired_at IS NULL;
+            CREATE VIEW IF NOT EXISTS pending_chat_run_outbox AS
+                SELECT id, run_id, chat_session_id, kind, dedupe, body, created_at,
+                       client_turn_id, next_delivery_at, 0 AS is_flag
+                FROM run_notices WHERE delivered_at IS NULL AND retired_at IS NULL
+                UNION ALL
+                SELECT id, run_id, chat_session_id, NULL, dedupe, body, created_at,
+                       client_turn_id, next_delivery_at, 1
+                FROM flag_wakes w WHERE delivered_at IS NULL AND retired_at IS NULL
+                  AND w.dedupe NOT GLOB 'resume:*'
+                  AND (w.client_turn_id IS NULL OR w.client_turn_id GLOB 'flag-wake:*')
+                  AND (EXISTS (
+                      SELECT 1 FROM chat_turns t WHERE t.session_id = w.chat_session_id
+                        AND t.client_turn_id = w.client_turn_id
+                  ) OR (NOT EXISTS (
+                      SELECT 1 FROM run_notices n
+                      WHERE n.run_id = w.run_id AND n.chat_session_id = w.chat_session_id
+                        AND n.kind = 'terminal' AND n.delivered_at IS NULL AND n.retired_at IS NULL
+                  ) AND NOT EXISTS (
+                      SELECT 1 FROM legacy_watches l JOIN runs r ON r.id = l.run_id
+                      WHERE l.run_id = w.run_id AND r.status IN ('done', 'failed', 'lost')
+                  )));
+            CREATE TABLE IF NOT EXISTS legacy_watches (
+                run_id TEXT PRIMARY KEY,
+                seen_status TEXT,
+                seen_updated_at INTEGER
             );
             CREATE TABLE IF NOT EXISTS native_invocation_identities (
                 harness TEXT NOT NULL,
@@ -845,6 +1394,17 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_chat_queued_messages_session
                 ON chat_queued_messages(session_id, created_at);
+            CREATE TABLE IF NOT EXISTS usage_limits (
+                harness     TEXT NOT NULL,
+                profile     TEXT NOT NULL DEFAULT '',
+                reset_at    INTEGER NOT NULL,
+                since       INTEGER NOT NULL,
+                PRIMARY KEY(harness, profile)
+            );
+            CREATE TABLE IF NOT EXISTS chat_limit_timer_stops (
+                session_id TEXT PRIMARY KEY,
+                stopped_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS chat_run_wakeups (
                 run_id          TEXT NOT NULL,
                 chat_session_id TEXT NOT NULL,
@@ -858,11 +1418,58 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_chat_run_wakeups_requested
                 ON chat_run_wakeups(requested_at);
+            CREATE TABLE IF NOT EXISTS chat_delegates (
+                session_id        TEXT PRIMARY KEY,
+                parent_session_id TEXT NOT NULL,
+                may_delegate      INTEGER NOT NULL,
+                created_at        INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chat_subscriptions (
+                subscriber_session_id TEXT NOT NULL,
+                target_session_id     TEXT NOT NULL,
+                created_at            INTEGER NOT NULL,
+                paused                INTEGER NOT NULL DEFAULT 0,
+                told_turn_id          TEXT,
+                told_prompt_id        TEXT,
+                claim_token           TEXT,
+                claimed_at            INTEGER,
+                PRIMARY KEY (subscriber_session_id, target_session_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_subscriptions_target
+                ON chat_subscriptions(target_session_id);
+            CREATE TABLE IF NOT EXISTS chat_project_moves (
+                session_id   TEXT PRIMARY KEY,
+                name         TEXT NOT NULL,
+                path         TEXT NOT NULL,
+                requested_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS project_moves_in_flight (
+                project_id TEXT PRIMARY KEY,
+                state_json TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS chat_turn_leases (
                 chat_session_id TEXT PRIMARY KEY,
                 claim_token     TEXT NOT NULL,
                 heartbeat_at    INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS chat_turn_checkpoints (
+                turn_id    TEXT PRIMARY KEY,
+                keep_id    TEXT NOT NULL,
+                offset     INTEGER NOT NULL,
+                state_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS chat_turn_checkpoints_end
+            AFTER UPDATE OF state ON chat_turns
+            WHEN NEW.state NOT IN ('preparing', 'retrying', 'running')
+            BEGIN
+                DELETE FROM chat_turn_checkpoints WHERE turn_id = NEW.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS chat_turn_checkpoints_gone
+            AFTER DELETE ON chat_turns
+            BEGIN
+                DELETE FROM chat_turn_checkpoints WHERE turn_id = OLD.id;
+            END;
             CREATE TABLE IF NOT EXISTS data_dir_move_lease (
                 id           INTEGER PRIMARY KEY CHECK (id = 1),
                 claim_token  TEXT NOT NULL,
@@ -885,6 +1492,79 @@ impl Store {
                 next_attempt_at INTEGER NOT NULL,
                 last_error      TEXT
             );
+            CREATE TABLE IF NOT EXISTS log_collections (
+                run_id          TEXT PRIMARY KEY,
+                collected       INTEGER NOT NULL DEFAULT 0,
+                done            INTEGER NOT NULL DEFAULT 0,
+                attempts        INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at INTEGER NOT NULL DEFAULT 0,
+                last_error      TEXT
+            );
+            CREATE TABLE IF NOT EXISTS run_monitor_state (
+                run_id TEXT PRIMARY KEY,
+                state_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS run_monitor_events (
+                run_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                body_json TEXT NOT NULL,
+                PRIMARY KEY (run_id, seq)
+            );
+            CREATE TABLE IF NOT EXISTS watch_looks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_session_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                state TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                done_at INTEGER,
+                summary_template TEXT,
+                summary_text TEXT,
+                usage_json TEXT,
+                error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_watch_looks_chat ON watch_looks(chat_session_id, created_at);
+            CREATE TABLE IF NOT EXISTS watch_look_runs (
+                look_id INTEGER NOT NULL,
+                run_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                role TEXT NOT NULL,
+                result TEXT,
+                template TEXT,
+                text TEXT,
+                whole REAL,
+                basis_json TEXT,
+                cursor_json TEXT,
+                PRIMARY KEY(look_id, run_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_watch_look_runs_run ON watch_look_runs(run_id, look_id);
+            CREATE TABLE IF NOT EXISTS watch_auth_refusals (
+                harness TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                revision TEXT NOT NULL,
+                PRIMARY KEY (harness, profile)
+            );
+            CREATE TABLE IF NOT EXISTS chat_watch_models (
+                chat_session_id TEXT PRIMARY KEY,
+                route           TEXT
+            );
+            CREATE TABLE IF NOT EXISTS watch_counts (
+                run_id TEXT NOT NULL,
+                pattern TEXT NOT NULL,
+                lines INTEGER NOT NULL,
+                offset INTEGER NOT NULL,
+                ident TEXT NOT NULL,
+                PRIMARY KEY(run_id, pattern)
+            );
+            CREATE TABLE IF NOT EXISTS signal_collections (
+                run_id TEXT PRIMARY KEY,
+                done INTEGER NOT NULL DEFAULT 0,
+                refold INTEGER NOT NULL DEFAULT 0,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS remote_source_sweeps (
                 host   TEXT NOT NULL,
                 root   TEXT NOT NULL,
@@ -906,6 +1586,45 @@ impl Store {
                 launch_json TEXT NOT NULL,
                 configuration_json TEXT NOT NULL DEFAULT '[]'
             );
+            CREATE TABLE IF NOT EXISTS project_env_vars (
+                project_id  TEXT NOT NULL,
+                key         TEXT NOT NULL,
+                value       TEXT NOT NULL,
+                description TEXT,
+                created_at  INTEGER NOT NULL,
+                PRIMARY KEY (project_id, key)
+            );
+            CREATE TABLE IF NOT EXISTS env_var_descriptions (
+                key         TEXT PRIMARY KEY,
+                description TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS chat_report_versions (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_session_id TEXT NOT NULL,
+                written_at      INTEGER NOT NULL,
+                body            TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_report_versions_chat
+                ON chat_report_versions(chat_session_id, id);
+            CREATE TABLE IF NOT EXISTS chat_reports (
+                chat_session_id TEXT PRIMARY KEY,
+                enabled         INTEGER,
+                confirmed_at    INTEGER,
+                error           TEXT,
+                error_at        INTEGER,
+                due_at          INTEGER,
+                turn_due_at     INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS dismissed_announcements (
+                id TEXT PRIMARY KEY
+            );
+            CREATE TABLE IF NOT EXISTS chat_report_notes (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_session_id TEXT NOT NULL,
+                note            TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_report_notes_chat
+                ON chat_report_notes(chat_session_id, id);
             CREATE TABLE IF NOT EXISTS ui_state (
                 id                       INTEGER PRIMARY KEY CHECK (id = 1),
                 onboarding_completed     INTEGER NOT NULL DEFAULT 0,
@@ -917,8 +1636,6 @@ impl Store {
                 preferred_reasoning_level TEXT
             );",
         )?;
-        // Best-effort migrations for pre-existing dbs; re-runs fail with
-        // "duplicate column name", which is exactly the no-op we want.
         for ddl in [
             "ALTER TABLE native_invocation_identities ADD COLUMN session_id TEXT",
             "ALTER TABLE native_invocation_identities ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
@@ -926,6 +1643,7 @@ impl Store {
             "ALTER TABLE runs ADD COLUMN commit_sha TEXT",
             "ALTER TABLE runs ADD COLUMN result_markdown TEXT",
             "ALTER TABLE runs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE chat_reports ADD COLUMN read_version INTEGER",
             "ALTER TABLE runs ADD COLUMN chat_session_id TEXT",
             "ALTER TABLE chat_sessions ADD COLUMN permission_mode TEXT",
             "ALTER TABLE chat_sessions ADD COLUMN service_tier TEXT",
@@ -936,11 +1654,18 @@ impl Store {
             "ALTER TABLE chat_sessions ADD COLUMN context_usage_json TEXT",
             "ALTER TABLE chat_sessions ADD COLUMN bootstrap_context TEXT",
             "ALTER TABLE chat_sessions ADD COLUMN title_source TEXT",
+            "ALTER TABLE chat_sessions ADD COLUMN lit_sources_json TEXT",
             "ALTER TABLE local_projects ADD COLUMN paper_id TEXT",
             "ALTER TABLE local_projects ADD COLUMN github_sync_enabled INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE local_projects ADD COLUMN workspace_state_json TEXT",
+            "ALTER TABLE local_projects ADD COLUMN icon_json TEXT",
+            "ALTER TABLE local_projects ADD COLUMN settings_json TEXT",
+            "ALTER TABLE local_projects ADD COLUMN proposal_id TEXT",
+            "ALTER TABLE chat_project_moves ADD COLUMN proposal_id TEXT",
+            "ALTER TABLE chat_project_moves ADD COLUMN scratch INTEGER",
             "ALTER TABLE local_experiments ADD COLUMN chat_session_id TEXT",
             "ALTER TABLE local_experiments ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE local_experiments ADD COLUMN run_monitor_json TEXT",
             "ALTER TABLE ssh_host_tests ADD COLUMN tools_found INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE ssh_host_tests ADD COLUMN missing_tools TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE chat_run_wakeups ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'",
@@ -948,50 +1673,202 @@ impl Store {
             "ALTER TABLE chat_run_wakeups ADD COLUMN claimed_at INTEGER",
             "ALTER TABLE chat_run_wakeups ADD COLUMN delivered_at INTEGER",
             "ALTER TABLE chat_run_wakeups ADD COLUMN monitoring_alerted INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE chat_run_wakeups ADD COLUMN engine_migrated INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE chat_messages ADD COLUMN parent_id TEXT",
             "ALTER TABLE chat_messages ADD COLUMN base_native_session_id TEXT",
             "ALTER TABLE chat_messages ADD COLUMN result_native_session_id TEXT",
+            "ALTER TABLE chat_messages ADD COLUMN native_harness TEXT",
+            "ALTER TABLE chat_messages ADD COLUMN result_native_message_id TEXT",
+            "ALTER TABLE chat_sessions ADD COLUMN native_fork_at TEXT",
             "ALTER TABLE chat_sessions ADD COLUMN active_leaf_id TEXT",
             "ALTER TABLE chat_sessions ADD COLUMN parent_session_id TEXT",
             "ALTER TABLE chat_sessions ADD COLUMN goal TEXT",
             "ALTER TABLE chat_sessions ADD COLUMN autonomy TEXT",
+            "ALTER TABLE chat_turns ADD COLUMN flag_input TEXT",
             "ALTER TABLE chat_sessions ADD COLUMN side_parent_session_id TEXT",
             "ALTER TABLE chat_sessions ADD COLUMN side_parent_leaf_id TEXT",
             "ALTER TABLE ui_state ADD COLUMN preferred_service_tier TEXT",
             "ALTER TABLE ui_state ADD COLUMN workspace_state_json TEXT",
             "ALTER TABLE ui_state ADD COLUMN preferred_autonomy TEXT",
+            "ALTER TABLE ui_state ADD COLUMN nested_delegation INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE ui_state ADD COLUMN run_banner TEXT NOT NULL DEFAULT 'strip'",
+            "ALTER TABLE ui_state ADD COLUMN run_watching INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE chat_messages ADD COLUMN completed_at INTEGER",
             "ALTER TABLE runs ADD COLUMN cancel_reason TEXT",
+            "ALTER TABLE runs ADD COLUMN cancel_unconfirmed TEXT",
+            "ALTER TABLE runs ADD COLUMN contact TEXT",
+            "ALTER TABLE runs ADD COLUMN spec_digest TEXT",
+            "ALTER TABLE runs ADD COLUMN submission_attempt INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE runs ADD COLUMN submission_fence TEXT",
+            "ALTER TABLE runs ADD COLUMN cancel_accepted_at INTEGER",
+            "ALTER TABLE runs ADD COLUMN launch_spec TEXT",
+            "ALTER TABLE runs ADD COLUMN notify_cursor TEXT",
+            "ALTER TABLE runs ADD COLUMN started_at INTEGER",
+            "ALTER TABLE ui_state ADD COLUMN opencode_free_models INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE ui_state ADD COLUMN opencode_review_model TEXT",
+            "ALTER TABLE chat_sessions ADD COLUMN profile_id TEXT",
+            "ALTER TABLE ui_state ADD COLUMN preferred_profile TEXT",
+            "ALTER TABLE ui_state ADD COLUMN favorite_models TEXT",
+            "ALTER TABLE ui_state ADD COLUMN hidden_models TEXT",
+            "ALTER TABLE ui_state ADD COLUMN hidden_agents TEXT",
+            "ALTER TABLE ui_state ADD COLUMN model_section_order TEXT",
+            "ALTER TABLE ui_state ADD COLUMN collapsed_model_sections TEXT",
+            "ALTER TABLE ui_state ADD COLUMN model_sightings TEXT",
+            "ALTER TABLE runs ADD COLUMN waiting_reason TEXT",
+            "ALTER TABLE runs ADD COLUMN price_json TEXT",
+            "ALTER TABLE runs ADD COLUMN billed_json TEXT",
+            "ALTER TABLE runs ADD COLUMN monitor_config_json TEXT",
+            "ALTER TABLE runs ADD COLUMN stop_context_json TEXT",
+            "ALTER TABLE chat_usage_samples ADD COLUMN cost_micros INTEGER",
+            "ALTER TABLE chat_usage_samples ADD COLUMN cost_currency TEXT",
+            "ALTER TABLE chat_usage_samples ADD COLUMN recorded_at INTEGER",
+            "ALTER TABLE ui_state ADD COLUMN seen_nudges TEXT",
+            "ALTER TABLE ui_state ADD COLUMN created_at INTEGER",
+            "ALTER TABLE chat_turns ADD COLUMN restart_retried INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE ui_state ADD COLUMN status_for_new_chats INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE ui_state ADD COLUMN machine_icon TEXT",
+            "ALTER TABLE ui_state ADD COLUMN machine_names TEXT",
         ] {
-            let _ = conn.execute(ddl, []);
+            if let Err(error) = schema.execute(ddl, []) {
+                if !matches!(
+                    &error,
+                    rusqlite::Error::SqliteFailure(_, Some(message))
+                        if message.starts_with("duplicate column name:")
+                ) {
+                    return Err(error).with_context(|| format!("Could not apply database update {ddl}"));
+                }
+            }
         }
-        // Covers the periodic native-id scan so it never reads the large parts_json.
-        conn.execute_batch(
+        schema.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_chat_usage_samples_recorded
+                 ON chat_usage_samples(recorded_at);
+             CREATE INDEX IF NOT EXISTS idx_chat_usage_executions_turn
+                 ON chat_usage_executions(turn_id);
+             CREATE TRIGGER IF NOT EXISTS delete_run_outbox AFTER DELETE ON runs BEGIN
+                 DELETE FROM run_notices WHERE run_id = OLD.id;
+                 DELETE FROM run_subscriptions WHERE run_id = OLD.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_chat_outbox AFTER DELETE ON chat_sessions BEGIN
+                 DELETE FROM run_notices WHERE chat_session_id = OLD.id;
+                 DELETE FROM run_subscriptions WHERE chat_session_id = OLD.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_run_flag_wakes AFTER DELETE ON runs BEGIN
+                 DELETE FROM flag_wakes WHERE run_id = OLD.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_chat_flag_wakes AFTER DELETE ON chat_sessions BEGIN
+                 DELETE FROM flag_wakes WHERE chat_session_id = OLD.id;
+             END;",
+        )?;
+        schema.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS delete_run_dismissals AFTER DELETE ON runs BEGIN
+                 DELETE FROM run_dismissals WHERE run_id = OLD.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_chat_run_dismissals AFTER DELETE ON chat_sessions BEGIN
+                 DELETE FROM run_dismissals WHERE chat_session_id = OLD.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_chat_report AFTER DELETE ON chat_sessions BEGIN
+                 DELETE FROM chat_reports WHERE chat_session_id = OLD.id;
+                 DELETE FROM chat_report_versions WHERE chat_session_id = OLD.id;
+                 DELETE FROM chat_report_notes WHERE chat_session_id = OLD.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_chat_watch_model AFTER DELETE ON chat_sessions BEGIN
+                 DELETE FROM chat_watch_models WHERE chat_session_id = OLD.id;
+             END;",
+        )?;
+        schema.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_chat_messages_native_ids
              ON chat_messages(base_native_session_id, result_native_session_id, session_id);",
         )?;
-        conn.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_chat_steer_receipts AFTER DELETE ON chat_sessions BEGIN DELETE FROM chat_steer_receipts WHERE session_id = OLD.id; END;")?;
-        conn.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_chat_invocation_identities AFTER DELETE ON chat_sessions BEGIN DELETE FROM native_invocation_identities WHERE session_id = OLD.id; END;")?;
-        conn.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_acp_session AFTER DELETE ON chat_sessions BEGIN DELETE FROM acp_sessions WHERE session_id = OLD.id; END;")?;
-        conn.execute(
-            "DELETE FROM native_invocation_identities WHERE session_id IS NULL AND created_at < ?1",
-            [now_ms() - 7 * 24 * 60 * 60 * 1000],
+        schema.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_chat_messages_prompts
+             ON chat_messages(session_id) WHERE instr(parts_json, '\"prompt\"') > 0;",
         )?;
-        // Legacy tool failures cannot identify the missing dependency, so require one fresh check.
-        conn.execute(
+        schema.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_runs_unsettled ON runs(chat_session_id, id) WHERE {UNSETTLED_RUN};
+             CREATE INDEX IF NOT EXISTS idx_runs_experiment ON runs(experiment_id, created_at);
+             CREATE INDEX IF NOT EXISTS idx_runs_chat ON runs(chat_session_id, created_at);
+             CREATE INDEX IF NOT EXISTS idx_run_notices_terminal ON run_notices(chat_session_id, delivered_at) WHERE kind = 'terminal' AND delivered_at IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_chat_turns_completed ON chat_turns(session_id, updated_at) WHERE state = 'completed';
+             CREATE INDEX IF NOT EXISTS idx_run_monitor_flags ON run_monitor_events(run_id) WHERE kind = 'flag';"
+        ))?;
+        schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_signal_collection AFTER DELETE ON runs BEGIN DELETE FROM signal_collections WHERE run_id = OLD.id; END;")?;
+        let cleanup_guard_installed: bool = schema.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema
+                            WHERE type = 'trigger' AND name = 'protect_remote_cleanup')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !cleanup_guard_installed {
+            let enqueue_settled = remote_collections_settled("NEW.run_id");
+            let queued_settled = remote_collections_settled("remote_cleanups.run_id");
+            // Released writers queue the log before publishing the terminal phase. Triggers, so a
+            // writer that knows only `log_collections` still owes signals and cannot clean up first.
+            schema.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS queue_remote_signal_collection
+                 AFTER INSERT ON log_collections WHEN NEW.done = 0 BEGIN
+                     INSERT INTO signal_collections (run_id)
+                     SELECT id FROM runs WHERE id = NEW.run_id AND {REMOTE_RUNS}
+                     ON CONFLICT(run_id) DO NOTHING;
+                 END;
+                 CREATE TRIGGER protect_remote_cleanup
+                 BEFORE INSERT ON remote_cleanups
+                 WHEN NEW.deleted = 0 AND NOT ({enqueue_settled}) BEGIN
+                     SELECT RAISE(IGNORE);
+                 END;
+                 INSERT INTO signal_collections (run_id)
+                 SELECT runs.id FROM log_collections JOIN runs ON runs.id = log_collections.run_id
+                 WHERE log_collections.done = 0 AND {REMOTE_RUNS}
+                 ON CONFLICT(run_id) DO NOTHING;
+                 DELETE FROM remote_cleanups WHERE deleted = 0 AND NOT ({queued_settled});"
+            ))?;
+        }
+        schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_run_monitor_state AFTER DELETE ON runs BEGIN DELETE FROM run_monitor_state WHERE run_id = OLD.id; END;")?;
+        schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_run_monitor_events AFTER DELETE ON runs BEGIN DELETE FROM run_monitor_events WHERE run_id = OLD.id; END;")?;
+        schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_run_watch_counts AFTER DELETE ON runs BEGIN DELETE FROM watch_counts WHERE run_id = OLD.id; END;")?;
+        schema.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS delete_run_watch_looks AFTER DELETE ON runs BEGIN
+                 DELETE FROM watch_look_runs WHERE run_id = OLD.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_chat_watch_looks AFTER DELETE ON chat_sessions BEGIN
+                 DELETE FROM watch_look_runs WHERE look_id IN (SELECT id FROM watch_looks WHERE chat_session_id = OLD.id);
+                 DELETE FROM watch_looks WHERE chat_session_id = OLD.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS delete_empty_watch_look AFTER DELETE ON watch_look_runs BEGIN
+                 UPDATE watch_looks SET summary_template = NULL, summary_text = NULL WHERE id = OLD.look_id;
+                 DELETE FROM watch_looks WHERE id = OLD.look_id
+                   AND NOT EXISTS (SELECT 1 FROM watch_look_runs WHERE look_id = OLD.look_id);
+             END;",
+        )?;
+        schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_project_env_vars AFTER DELETE ON local_projects BEGIN DELETE FROM project_env_vars WHERE project_id = OLD.id; END;")?;
+        // Released orx versions write a project's whole row from an earlier read; once a scratch
+        // repository (`scratch/<id>` in any data directory) has moved out, such a write would point
+        // the project back at a folder that is gone.
+        schema.execute_batch(
+            r"CREATE TRIGGER IF NOT EXISTS keep_promoted_repo_path
+             BEFORE UPDATE OF repo_path ON local_projects
+             WHEN substr(NEW.repo_path, -length(NEW.id) - 9) IN ('/scratch/' || NEW.id, '\scratch\' || NEW.id)
+              AND substr(OLD.repo_path, -length(OLD.id) - 9) NOT IN ('/scratch/' || OLD.id, '\scratch\' || OLD.id)
+             BEGIN
+                 SELECT RAISE(ABORT, 'This project moved to its own folder while the change was being made. Run the command again to apply it there.');
+             END;",
+        )?;
+        schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_log_collection AFTER DELETE ON runs BEGIN DELETE FROM log_collections WHERE run_id = OLD.id; END;")?;
+        schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_chat_steer_receipts AFTER DELETE ON chat_sessions BEGIN DELETE FROM chat_steer_receipts WHERE session_id = OLD.id; END;")?;
+        schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_chat_project_move AFTER DELETE ON chat_sessions BEGIN DELETE FROM chat_project_moves WHERE session_id = OLD.id; END;")?;
+        schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_chat_invocation_identities AFTER DELETE ON chat_sessions BEGIN DELETE FROM native_invocation_identities WHERE session_id = OLD.id; END;")?;
+        schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_acp_session AFTER DELETE ON chat_sessions BEGIN DELETE FROM acp_sessions WHERE session_id = OLD.id; END;")?;
+        schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_chat_subscriptions AFTER DELETE ON chat_sessions BEGIN DELETE FROM chat_subscriptions WHERE subscriber_session_id = OLD.id OR target_session_id = OLD.id; END;")?;
+        schema.execute_batch("CREATE TRIGGER IF NOT EXISTS delete_chat_delegates AFTER DELETE ON chat_sessions BEGIN DELETE FROM chat_delegates WHERE session_id = OLD.id OR parent_session_id = OLD.id; END;")?;
+        schema.execute_batch(swarm::SWARM_SCHEMA_SQL)?;
+        schema.execute(
             "DELETE FROM ssh_host_tests
              WHERE reachable = 1 AND tools_found = 0 AND missing_tools = ''",
             [],
         )?;
-        migrate_chat_spawns(&conn)?;
-        // Chat messages became a tree (forked turns). Legacy rows are one linear
-        // chain each; after this a NULL parent_id genuinely means "branch root".
-        // All-or-nothing, because a half-applied backfill that still bumped the
-        // marker would leave those transcripts unparented for good.
-        let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        migrate_chat_spawns(&schema)?;
+        let schema_version: i64 = schema.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if schema_version < 1 {
-            let tx = conn.unchecked_transaction()?;
-            tx.execute(
+            schema.execute(
                 "UPDATE chat_messages AS m SET parent_id = (
                      SELECT p.id FROM chat_messages p
                      WHERE p.session_id = m.session_id
@@ -1000,18 +1877,14 @@ impl Store {
                  ) WHERE m.parent_id IS NULL",
                 [],
             )?;
-            tx.execute(
+            schema.execute(
                 "UPDATE chat_sessions SET active_leaf_id = (
                      SELECT m.id FROM chat_messages m WHERE m.session_id = chat_sessions.id
                      ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1
                  ) WHERE active_leaf_id IS NULL",
                 [],
             )?;
-            // Legacy turns never recorded where the harness stood, so hand the
-            // session's live id to its newest message: without it, switching
-            // back to a pre-upgrade branch would resume from nothing and strand
-            // that conversation's harness history.
-            tx.execute(
+            schema.execute(
                 "UPDATE chat_messages SET result_native_session_id = (
                      SELECT s.native_session_id FROM chat_sessions s WHERE s.id = session_id
                  ) WHERE id IN (
@@ -1019,30 +1892,25 @@ impl Store {
                  )",
                 [],
             )?;
-            tx.pragma_update(None, "user_version", 1)?;
-            tx.commit()?;
+            schema.pragma_update(None, "user_version", 1)?;
         }
-        // Older builds of this branch created a one-root-per-project unique
-        // index; multiple baselines are allowed, so make sure it's gone.
-        let _ = conn.execute(
+        schema.execute_batch(include_str!("store/search.sql"))?;
+        schema.execute(
             "DROP INDEX IF EXISTS uidx_local_experiments_project_baseline",
             [],
-        );
-        // Provider-owned permission ids + the independent Codex/OpenCode Plan
-        // axis. These updates are idempotent and intentionally do not touch
-        // Claude's native `plan`, Manual, or Accept edits modes.
-        let _ = conn.execute(
+        )?;
+        schema.execute(
             "UPDATE chat_sessions
              SET plan_mode = 1, permission_mode = 'ask'
              WHERE harness = 'codex' AND permission_mode = 'plan'",
             [],
-        );
-        let _ = conn.execute(
+        )?;
+        schema.execute(
             "UPDATE chat_sessions
-             SET plan_mode = 1, permission_mode = 'default'
+             SET plan_mode = 1, permission_mode = 'auto-approve'
              WHERE harness = 'opencode' AND permission_mode = 'plan'",
             [],
-        );
+        )?;
         for (harness, old, new) in [
             ("claude-code", "ask", "manual"),
             ("claude-code", "default", "manual"),
@@ -1052,74 +1920,72 @@ impl Store {
             ("codex", "bypass", "full-access"),
             ("codex", "accept-edits", "ask"),
             ("codex", "acceptEdits", "ask"),
-            ("opencode", "auto", "default"),
+            ("opencode", "default", "auto-approve"),
             ("opencode", "bypass", "auto-approve"),
-            ("opencode", "ask", "default"),
-            ("opencode", "accept-edits", "default"),
-            ("opencode", "acceptEdits", "default"),
+            ("opencode", "ask", "auto-approve"),
+            ("opencode", "accept-edits", "auto-approve"),
+            ("opencode", "acceptEdits", "auto-approve"),
         ] {
-            let _ = conn.execute(
+            schema.execute(
                 "UPDATE chat_sessions SET permission_mode = ?3
                  WHERE harness = ?1 AND permission_mode = ?2",
                 params![harness, old, new],
-            );
+            )?;
         }
-        let _ = conn.execute(
+        schema.execute(
             "UPDATE chat_sessions SET permission_mode = 'auto'
              WHERE harness = 'claude-code'
                AND (permission_mode IS NULL OR permission_mode NOT IN
                     ('manual', 'acceptEdits', 'plan', 'auto', 'bypassPermissions'))",
             [],
-        );
-        let _ = conn.execute(
+        )?;
+        schema.execute(
             "UPDATE chat_sessions SET permission_mode = 'approve-for-me'
              WHERE harness = 'codex'
                AND (permission_mode IS NULL OR permission_mode NOT IN
                     ('ask', 'approve-for-me', 'full-access'))",
             [],
-        );
-        let _ = conn.execute(
-            "UPDATE chat_sessions SET permission_mode = 'default'
+        )?;
+        schema.execute(
+            "UPDATE chat_sessions SET permission_mode = 'auto-approve'
              WHERE harness = 'opencode'
                AND (permission_mode IS NULL OR permission_mode NOT IN
-                    ('default', 'auto-approve'))",
+                    ('manual', 'auto', 'auto-approve'))",
             [],
-        );
-        // Seed before normalizing preferences: on the first open of an older
-        // database the latest session may itself carry a retired mode or Plan.
-        conn.execute(
+        )?;
+        schema.execute(
             "INSERT OR IGNORE INTO ui_state (
                  id, onboarding_completed, tour_completed,
                  preferred_harness, preferred_model,
-                 preferred_service_tier, preferred_permission_mode, preferred_reasoning_level
+                 preferred_service_tier, preferred_permission_mode, preferred_reasoning_level,
+                 created_at
              )
              SELECT 1,
                     EXISTS(SELECT 1 FROM local_projects),
                     EXISTS(SELECT 1 FROM local_projects),
-                    harness, model, service_tier, permission_mode, reasoning_level
+                    harness, model, service_tier, permission_mode, reasoning_level,
+                    ?1
              FROM (SELECT 1) seed
              LEFT JOIN chat_sessions ON chat_sessions.id = (
                  SELECT id FROM chat_sessions ORDER BY updated_at DESC LIMIT 1
              )",
-            [],
+            [now_ms()],
         )?;
-        // Preferred-agent state never carries Plan for command-activated
-        // harnesses: new sessions start in Build/Default until `/plan` is used.
-        let _ = conn.execute(
+        schema.execute(
             "UPDATE ui_state SET preferred_permission_mode = 'ask'
              WHERE preferred_harness = 'codex' AND preferred_permission_mode = 'plan'",
             [],
-        );
-        let _ = conn.execute(
-            "UPDATE ui_state SET preferred_permission_mode = 'default'
+        )?;
+        schema.execute(
+            "UPDATE ui_state SET preferred_permission_mode = 'auto-approve'
              WHERE preferred_harness = 'opencode' AND preferred_permission_mode = 'plan'",
             [],
-        );
-        let _ = conn.execute(
+        )?;
+        schema.execute(
             "UPDATE ui_state SET preferred_permission_mode = 'auto'
              WHERE preferred_harness = 'claude-code' AND preferred_permission_mode = 'plan'",
             [],
-        );
+        )?;
         for (harness, old, new) in [
             ("claude-code", "ask", "manual"),
             ("claude-code", "default", "manual"),
@@ -1127,34 +1993,34 @@ impl Store {
             ("claude-code", "bypass", "bypassPermissions"),
             ("codex", "auto", "approve-for-me"),
             ("codex", "bypass", "full-access"),
-            ("opencode", "auto", "default"),
+            ("opencode", "default", "auto-approve"),
             ("opencode", "bypass", "auto-approve"),
         ] {
-            let _ = conn.execute(
+            schema.execute(
                 "UPDATE ui_state SET preferred_permission_mode = ?3
                  WHERE preferred_harness = ?1 AND preferred_permission_mode = ?2",
                 params![harness, old, new],
-            );
+            )?;
         }
-        let _ = conn.execute(
+        schema.execute(
             "UPDATE ui_state SET preferred_permission_mode = 'auto'
              WHERE preferred_harness = 'claude-code'
                AND preferred_permission_mode NOT IN
                    ('manual', 'acceptEdits', 'plan', 'auto', 'bypassPermissions')",
             [],
-        );
-        let _ = conn.execute(
+        )?;
+        schema.execute(
             "UPDATE ui_state SET preferred_permission_mode = 'approve-for-me'
              WHERE preferred_harness = 'codex'
                AND preferred_permission_mode NOT IN ('ask', 'approve-for-me', 'full-access')",
             [],
-        );
-        let _ = conn.execute(
-            "UPDATE ui_state SET preferred_permission_mode = 'default'
+        )?;
+        schema.execute(
+            "UPDATE ui_state SET preferred_permission_mode = 'auto-approve'
              WHERE preferred_harness = 'opencode'
-               AND preferred_permission_mode NOT IN ('default', 'auto-approve')",
+               AND preferred_permission_mode NOT IN ('manual', 'auto', 'auto-approve')",
             [],
-        );
+        )?;
         // NOTE: `reasoning_level` deliberately has NO migration for issue #123,
         // unlike the permission modes above. Rows written by older builds carry
         // an implicit effort (`high`), but every value the old builds wrote is
@@ -1165,6 +2031,13 @@ impl Store {
         // to do it safely exists: `reconcileReasoning` in `ui/src/api.ts` drops
         // one the selected model doesn't offer, and each harness's mapper drops
         // it again before it can reach a CLI.
+        schema.execute(
+            "INSERT INTO store_metadata (key, value) VALUES ('schema', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SCHEMA],
+        )?;
+        schema.commit()?;
+        conn.busy_timeout(busy_timeout)?;
         Ok(Self {
             conn,
             data_dir: dir,
@@ -1172,14 +2045,10 @@ impl Store {
         })
     }
 
-    /// Short write transaction over this connection; rolls back when dropped
-    /// without `commit()`. Keep network I/O out of the closure it guards.
     pub fn begin(&self) -> Result<rusqlite::Transaction<'_>> {
-        Ok(self.conn.unchecked_transaction()?)
+        self.begin_immediate()
     }
 
-    /// `begin` that takes the write lock up front, so a check made inside it
-    /// cannot be raced by another writer between the check and the insert.
     pub fn begin_immediate(&self) -> Result<rusqlite::Transaction<'_>> {
         Ok(rusqlite::Transaction::new_unchecked(
             &self.conn,
@@ -1187,11 +2056,6 @@ impl Store {
         )?)
     }
 
-    /// Coalesce the WAL back into the main `orx.db` file and truncate it, so a
-    /// filesystem-level copy of `orx.db` alone captures all committed data.
-    /// Best-effort — used before relocating the data dir. Errors are returned so
-    /// the caller can decide, but a busy checkpoint is non-fatal (the WAL sidecar
-    /// gets copied too when present).
     pub fn checkpoint(&self) -> Result<()> {
         self.conn
             .pragma_update(None, "wal_checkpoint", "TRUNCATE")?;
@@ -1203,20 +2067,33 @@ impl Store {
             "SELECT onboarding_completed, tour_completed, preferred_harness,
                     preferred_model, preferred_service_tier,
                     preferred_permission_mode, preferred_reasoning_level, workspace_state_json,
-                    preferred_autonomy
+                    nested_delegation, opencode_free_models, preferred_profile,
+                    favorite_models, hidden_models, model_section_order,
+                    collapsed_model_sections, model_sightings, hidden_agents,
+                    run_banner, run_watching, seen_nudges,
+                    opencode_review_model, created_at, status_for_new_chats, machine_icon,
+                    machine_names
              FROM ui_state WHERE id = 1",
             [],
             |row| {
+                let profile: Option<String> = row.get(10)?;
                 let harness = row.get::<_, Option<String>>(2)?;
                 let model = row.get::<_, Option<String>>(3)?;
                 let service_tier = row.get::<_, Option<String>>(4)?;
                 let permission_mode = row.get::<_, Option<String>>(5)?;
                 let reasoning_level = row.get::<_, Option<String>>(6)?;
                 let workspace_json = row.get::<_, Option<String>>(7)?;
+                let list = |index| -> rusqlite::Result<Vec<String>> {
+                    Ok(row
+                        .get::<_, Option<String>>(index)?
+                        .and_then(|json| serde_json::from_str(&json).ok())
+                        .unwrap_or_default())
+                };
                 Ok(StoredUiState {
                     onboarding_completed: row.get(0)?,
                     tour_completed: row.get(1)?,
                     preferred_agent: harness.map(|harness| StoredAgentSelection {
+                        profile,
                         harness,
                         model,
                         service_tier,
@@ -1226,13 +2103,80 @@ impl Store {
                     workspace: workspace_json
                         .as_deref()
                         .and_then(GlobalWorkspaceState::from_stored),
-                    preferred_autonomy: row
-                        .get::<_, Option<String>>(8)?
-                        .as_deref()
-                        .and_then(Autonomy::from_id),
+                    nested_delegation: row.get(8)?,
+                    opencode_free_models: row.get(9)?,
+                    opencode_review_model: row.get(20)?,
+                    favorite_models: list(11)?,
+                    hidden_models: list(12)?,
+                    hidden_agents: list(16)?,
+                    model_section_order: list(13)?,
+                    collapsed_model_sections: list(14)?,
+                    model_sightings: row
+                        .get::<_, Option<String>>(15)?
+                        .and_then(|json| serde_json::from_str(&json).ok()),
+                    run_banner: RunBannerLevel::parse(&row.get::<_, String>(17)?)
+                        .unwrap_or(RunBannerLevel::Strip),
+                    run_watching: row.get(18)?,
+                    seen_nudges: list(19)?,
+                    created_at: row.get(21)?,
+                    status_for_new_chats: row.get(22)?,
+                    machine_icon: row
+                        .get::<_, Option<String>>(23)?
+                        .and_then(|json| serde_json::from_str(&json).ok()),
+                    machine_names: row
+                        .get::<_, Option<String>>(24)?
+                        .and_then(|json| serde_json::from_str(&json).ok())
+                        .unwrap_or_default(),
                 })
             },
         )?)
+    }
+
+    pub fn dismiss_announcement(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO dismissed_announcements (id) VALUES (?1)",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn announcement_dismissed(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM dismissed_announcements WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn set_run_banner(&self, level: RunBannerLevel) -> Result<()> {
+        self.conn.execute(
+            "UPDATE ui_state SET run_banner = ?1 WHERE id = 1",
+            [level.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_run_watching(&self, on: bool) -> Result<()> {
+        self.conn
+            .execute("UPDATE ui_state SET run_watching = ?1 WHERE id = 1", [on])?;
+        Ok(())
+    }
+
+    pub fn set_machine_icon(&self, icon: Option<&serde_json::Value>) -> Result<()> {
+        let json = icon.map(serde_json::to_string).transpose()?;
+        self.conn.execute(
+            "UPDATE ui_state SET machine_icon = ?1 WHERE id = 1",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_status_for_new_chats(&self, on: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE ui_state SET status_for_new_chats = ?1 WHERE id = 1",
+            [on],
+        )?;
+        Ok(())
     }
 
     pub fn set_onboarding_completed(&self, completed: bool) -> Result<()> {
@@ -1273,6 +2217,67 @@ impl Store {
         )? > 0)
     }
 
+    pub fn chat_lit_sources(&self, id: &str) -> Result<Option<Vec<String>>> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT lit_sources_json FROM chat_sessions WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        json.map(|json| {
+            serde_json::from_str(&json).with_context(|| {
+                format!("The literature sources saved for chat {id} are unreadable.")
+            })
+        })
+        .transpose()
+    }
+
+    pub fn set_chat_lit_sources(&self, id: &str, disabled: Option<&[String]>) -> Result<bool> {
+        let json = disabled.map(serde_json::to_string).transpose()?;
+        Ok(self.conn.execute(
+            "UPDATE chat_sessions SET lit_sources_json = ?2 WHERE id = ?1",
+            params![id, json],
+        )? > 0)
+    }
+
+    pub fn project_settings(&self, id: &str) -> Result<ProjectSettings> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT settings_json FROM local_projects WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        json.map_or(Ok(ProjectSettings::default()), |json| {
+            serde_json::from_str(&json)
+                .with_context(|| format!("The settings saved for project {id} are unreadable."))
+        })
+    }
+
+    pub fn update_project_settings(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut ProjectSettings),
+    ) -> Result<ProjectSettings> {
+        let tx = self.begin_immediate()?;
+        if self.get_local_project(id)?.is_none() {
+            return Err(anyhow!("Project {id} is not registered in the orx store."));
+        }
+        let mut settings = self.project_settings(id)?;
+        edit(&mut settings);
+        self.conn.execute(
+            "UPDATE local_projects SET settings_json = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(&settings)?],
+        )?;
+        tx.commit()?;
+        Ok(settings)
+    }
+
     pub fn set_tour_completed(&self, completed: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE ui_state SET tour_completed = ?1 WHERE id = 1",
@@ -1281,10 +2286,34 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_preferred_autonomy(&self, autonomy: Autonomy) -> Result<()> {
+    pub fn set_nested_delegation(&self, allowed: bool) -> Result<()> {
         self.conn.execute(
-            "UPDATE ui_state SET preferred_autonomy = ?1 WHERE id = 1",
-            params![autonomy.id()],
+            "UPDATE ui_state SET nested_delegation = ?1 WHERE id = 1",
+            params![allowed],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_ui_json(&self, column: &'static str, value: &impl Serialize) -> Result<()> {
+        self.conn.execute(
+            &format!("UPDATE ui_state SET {column} = ?1 WHERE id = 1"),
+            params![serde_json::to_string(value)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_opencode_review_model(&self, model: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE ui_state SET opencode_review_model = ?1 WHERE id = 1",
+            params![model],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_opencode_free_models(&self, offered: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE ui_state SET opencode_free_models = ?1 WHERE id = 1",
+            params![offered],
         )?;
         Ok(())
     }
@@ -1294,7 +2323,7 @@ impl Store {
             "UPDATE ui_state
              SET preferred_harness = ?1, preferred_model = ?2,
                  preferred_service_tier = ?3,
-                 preferred_permission_mode = ?4, preferred_reasoning_level = ?5
+                 preferred_permission_mode = ?4, preferred_reasoning_level = ?5, preferred_profile = ?6
              WHERE id = 1",
             params![
                 selection.harness,
@@ -1302,6 +2331,7 @@ impl Store {
                 selection.service_tier,
                 selection.permission_mode,
                 selection.reasoning_level,
+                selection.profile,
             ],
         )?;
         Ok(())
@@ -1324,9 +2354,6 @@ impl Store {
              ON CONFLICT(id) DO UPDATE SET
                backend_json = excluded.backend_json,
                commit_sha = excluded.commit_sha",
-            // chat_session_id is deliberately absent from the DO UPDATE SET:
-            // run ownership is immutable, so a later status upsert never
-            // rewrites (or clears) the session that launched the run.
             params![
                 run.id,
                 run.experiment_id,
@@ -1344,7 +2371,6 @@ impl Store {
                 run.chat_session_id,
             ],
         )?;
-        // Late submission handles must survive even when their status update is stale.
         if self.update_status(&run.id, status, run.ended_at, run.exit_code)? {
             self.conn.execute(
                 "UPDATE runs SET result_markdown = ?2, updated_at = ?3 WHERE id = ?1",
@@ -1357,7 +2383,6 @@ impl Store {
         Ok(())
     }
 
-    /// Atomically apply a legal transition; false leaves the outcome untouched.
     pub fn update_status(
         &self,
         run_id: &str,
@@ -1405,7 +2430,17 @@ impl Store {
         Ok(run)
     }
 
-    /// Newest first (creation time).
+    pub fn latest_chat_run(&self, session_id: &str) -> Result<Option<StoredRun>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("{SELECT_RUN} WHERE chat_session_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1"),
+                params![session_id],
+                row_to_run,
+            )
+            .optional()?)
+    }
+
     pub fn list_runs(&self, limit: usize) -> Result<Vec<StoredRun>> {
         let mut stmt = self
             .conn
@@ -1414,16 +2449,109 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// Count runs in an active state (`starting`/`running`) — SQL-side and
-    /// unbounded, so a long-running job older than the newest N rows still
-    /// counts. Used by the data-dir move's in-flight guard.
-    pub fn count_active_runs(&self) -> Result<usize> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM runs WHERE status IN ('starting', 'running')",
-            [],
-            |r| r.get(0),
+    pub(crate) fn pending_work(&self, working: &[String]) -> Result<PendingWork> {
+        let mut statement = self.conn.prepare(
+            "SELECT s.project_id, p.name, s.id, s.side_parent_session_id, s.harness, NULLIF(TRIM(s.title), '')
+             FROM chat_sessions s LEFT JOIN local_projects p ON p.id = s.project_id
+             WHERE s.id IN (SELECT value FROM json_each(?1))
+             ORDER BY s.updated_at DESC",
         )?;
-        Ok(n as usize)
+        let agents = statement
+            .query_map([serde_json::to_string(working)?], |row| {
+                Ok(PendingAgent {
+                    project_id: row.get(0)?,
+                    project: row.get(1)?,
+                    session_id: row.get(2)?,
+                    side_parent_id: row.get(3)?,
+                    harness: row.get(4)?,
+                    title: row.get(5)?,
+                    resumes_after_restart: false,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+
+        let mut statement = self.conn.prepare(
+            "SELECT r.status, r.project_id, p.name, r.experiment_id, r.id,
+                    COALESCE(r.chat_session_id, e.chat_session_id),
+                    COALESCE(NULLIF(e.title, ''), e.slug, r.id),
+                    COALESCE(json_extract(r.launch_spec, '$.kind'),
+                             json_extract(r.backend_json, '$.handle.descriptor.kind'),
+                             json_extract(r.backend_json, '$.kind')),
+                    r.launch_spec IS NOT NULL
+                        AND json_extract(r.backend_json, '$.handle.type') IS NOT 'Legacy',
+                    (EXISTS(SELECT 1 FROM run_notices n WHERE n.run_id = r.id
+                           AND n.delivered_at IS NULL AND n.retired_at IS NULL)
+                     OR EXISTS(SELECT 1 FROM flag_wakes w WHERE w.run_id = r.id
+                               AND w.delivered_at IS NULL AND w.retired_at IS NULL))
+             FROM runs r
+             LEFT JOIN local_experiments e ON e.id = r.experiment_id
+             LEFT JOIN local_projects p ON p.id = r.project_id
+             ORDER BY r.created_at",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut runs = Vec::new();
+        while let Some(row) = rows.next()? {
+            let status: String = row.get(0)?;
+            let backend: Option<String> = row.get(7)?;
+            let engine_owned: bool = row.get(8)?;
+            let unreported: bool = row.get(9)?;
+            let phase = crate::engine::Phase::parse(&status)
+                .ok_or_else(|| anyhow!("Unknown run status: {status}"))?;
+            let after_quit = match (phase.is_terminal(), backend.as_deref(), engine_owned) {
+                (true, _, _) if unreported => AfterQuit::Reports,
+                (true, _, _) => continue,
+                (false, Some("local_job" | "tinker_job"), _)
+                | (false, Some("vercel_job" | "openresearch_job"), true) => AfterQuit::NeedsApp,
+                (false, _, _) => AfterQuit::Continues,
+            };
+            runs.push(PendingRun {
+                project_id: row.get(1)?,
+                project: row.get(2)?,
+                experiment_id: row.get(3)?,
+                run_id: row.get(4)?,
+                session_id: row.get(5)?,
+                name: row.get(6)?,
+                backend,
+                after_quit,
+            });
+        }
+        Ok(PendingWork { agents, runs })
+    }
+
+    pub fn count_active_runs(&self) -> Result<usize> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id FROM runs WHERE status IN ('submitting', 'starting', 'running')")?;
+        let active = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<std::collections::HashSet<_>, _>>()?;
+        let mut count = active.len();
+        let entries = match std::fs::read_dir(self.data_dir.join("local-runs")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(count),
+            Err(_) => return Ok(count + 1),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => return Ok(count + 1),
+            };
+            if active.contains(entry.file_name().to_string_lossy().as_ref()) {
+                continue;
+            }
+            if crate::jobs::localbox::orphaned_job_is_running(&entry.path()).unwrap_or(true) {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn list_engine_runs(&self) -> Result<Vec<StoredRun>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{SELECT_RUN} WHERE status IN ('submitting', 'starting', 'running') OR contact IS NOT NULL"
+        ))?;
+        let rows = stmt.query_map([], row_to_run)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     pub fn list_active_runs(&self) -> Result<Vec<StoredRun>> {
@@ -1462,196 +2590,331 @@ impl Store {
         Ok(run)
     }
 
-    pub fn register_run_wakeup(
-        &self,
-        run_id: &str,
-        chat_session_id: &str,
-    ) -> Result<RunWakeupRegistration> {
-        let inserted = self.conn.execute(
-            "INSERT OR IGNORE INTO chat_run_wakeups (run_id, chat_session_id, requested_at)
-             VALUES (?1, ?2, ?3)",
-            params![run_id, chat_session_id, now_ms()],
-        )?;
-        if inserted == 1 {
-            return Ok(RunWakeupRegistration::Scheduled);
-        }
-        let state: String = self.conn.query_row(
-            "SELECT state FROM chat_run_wakeups WHERE run_id = ?1 AND chat_session_id = ?2",
-            params![run_id, chat_session_id],
-            |row| row.get(0),
-        )?;
-        Ok(if state == "delivered" {
-            RunWakeupRegistration::AlreadyDelivered
-        } else {
-            RunWakeupRegistration::AlreadyPending
-        })
-    }
-
-    pub fn remove_run_wakeup(&self, run_id: &str, chat_session_id: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM chat_run_wakeups WHERE run_id = ?1 AND chat_session_id = ?2",
-            params![run_id, chat_session_id],
-        )?;
-        Ok(())
-    }
-
-    pub fn prune_run_wakeups(&self) -> Result<()> {
-        self.clear_stale_data_dir_move_lease()?;
-        self.conn.execute(
-            "UPDATE chat_run_wakeups
-             SET state = 'pending', claim_token = NULL, claimed_at = NULL
-             WHERE state = 'claimed' AND claimed_at < ?1
-               AND NOT EXISTS (SELECT 1 FROM data_dir_move_lease WHERE id = 1)",
-            params![now_ms() - RUN_WAKEUP_CLAIM_TTL_MS],
-        )?;
-        self.conn.execute(
-            "DELETE FROM chat_run_wakeups
-             WHERE NOT EXISTS (SELECT 1 FROM data_dir_move_lease WHERE id = 1)
-               AND (
-                 NOT EXISTS (SELECT 1 FROM runs WHERE runs.id = chat_run_wakeups.run_id)
-                OR NOT EXISTS (
-                    SELECT 1 FROM chat_sessions
-                    WHERE chat_sessions.id = chat_run_wakeups.chat_session_id
-                )
-                OR EXISTS (
-                    SELECT 1 FROM runs
-                    WHERE runs.id = chat_run_wakeups.run_id
-                      AND runs.status = 'cancelled'
-                )
-               )",
-            [],
-        )?;
-        Ok(())
-    }
-
-    pub fn list_ready_run_wakeups(&self) -> Result<Vec<RunWakeup>> {
-        self.list_run_wakeups(
-            "w.state IN ('pending', 'claimed') AND r.status IN ('done', 'failed', 'lost')
-             ORDER BY COALESCE(r.ended_at, r.updated_at), w.requested_at, r.id",
-        )
-    }
-
-    /// Pending wake-ups whose run is still live, for monitoring alerts.
-    pub fn list_active_run_wakeups(&self) -> Result<Vec<RunWakeup>> {
-        self.list_run_wakeups(
-            "w.state = 'pending' AND r.status IN ('starting', 'running')
-             ORDER BY w.requested_at, r.id",
-        )
-    }
-
-    fn list_run_wakeups(&self, filter: &'static str) -> Result<Vec<RunWakeup>> {
+    pub fn chat_active_runs(&self) -> Result<Vec<(String, StoredRun)>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT r.id, r.experiment_id, r.project_id, r.status, r.backend_json, r.command,
-                    r.created_at, r.updated_at, r.ended_at, r.exit_code,
-                    r.commit_sha, r.result_markdown, r.cancel_requested, r.chat_session_id,
-                    r.cancel_reason, w.chat_session_id, w.state, w.monitoring_alerted
-             FROM chat_run_wakeups w
-             JOIN runs r ON r.id = w.run_id
-             WHERE {filter}"
+            "SELECT * FROM (
+                 SELECT chat_session_id AS chat, r.* FROM ({SELECT_RUN}) r
+                 WHERE chat_session_id IS NOT NULL
+                 UNION SELECT s.chat_session_id AS chat, r.* FROM run_subscriptions s
+                 JOIN ({SELECT_RUN}) r ON r.id = s.run_id
+             ) WHERE status IN ('submitting', 'starting', 'running')
+             ORDER BY chat, id"
         ))?;
         let rows = stmt.query_map([], |row| {
-            Ok(RunWakeup {
-                run: row_to_run(row)?,
-                chat_session_id: row.get(15)?,
-                state: row.get(16)?,
-                monitoring_alerted: row.get(17)?,
+            let chat: String = row.get(0)?;
+            let run = row_to_run_at(row, 1)?;
+            Ok((chat, run))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn chat_shown_runs(&self) -> Result<Vec<StoredChatShownRun>> {
+        let mut stmt = self.conn.prepare(&shown_runs_sql())?;
+        let rows = stmt.query_map([], |row| {
+            Ok(StoredChatShownRun {
+                session_id: row.get(0)?,
+                experiment_name: row.get(1)?,
+                experiment_slug: row.get(2)?,
+                run_no: row.get(3)?,
+                run_count: row.get(4)?,
+                run: row_to_run_at(row, 5)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// Flips a pending wake-up's monitoring alert flag; `true` when this call changed it,
-    /// which makes setting it an atomic claim across `orx up` processes.
-    pub fn set_run_wakeup_monitoring_alerted(
-        &self,
-        run_id: &str,
-        chat_session_id: &str,
-        alerted: bool,
-    ) -> Result<bool> {
-        let changed = self.conn.execute(
-            "UPDATE chat_run_wakeups SET monitoring_alerted = ?3
-             WHERE run_id = ?1 AND chat_session_id = ?2
-               AND state = 'pending' AND monitoring_alerted != ?3",
-            params![run_id, chat_session_id, alerted],
+    pub fn dismiss_chat_run(&mut self, session_id: &str, run_id: &str) -> Result<RunDismissal> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let state = tx.query_row(
+            "SELECT status, contact, cancel_unconfirmed FROM runs r WHERE id = ?2
+             AND EXISTS (SELECT 1 FROM chat_sessions WHERE id = ?1)
+             AND (chat_session_id = ?1 OR EXISTS (
+                 SELECT 1 FROM run_subscriptions s WHERE s.run_id = r.id AND s.chat_session_id = ?1))",
+            params![session_id, run_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?)),
+        ).optional()?;
+        let Some((status, contact, unconfirmed)) = state else {
+            return Ok(RunDismissal::NotAssociated);
+        };
+        if !is_terminal_status(&status) {
+            return Ok(RunDismissal::Refused(
+                "This run is still active. Stop it before dismissing it.",
+            ));
+        }
+        let Ok(contact) = contact
+            .as_deref()
+            .map(serde_json::from_str::<Contact>)
+            .transpose()
+        else {
+            return Ok(RunDismissal::Refused(
+                "This run's process state was written by a newer orx, so this one cannot tell whether its processes have stopped. Update orx before dismissing it.",
+            ));
+        };
+        if matches!(contact, Some(Contact::Stopping { .. })) {
+            return Ok(RunDismissal::Refused("This run has processes that are still stopping. Wait for them to stop before dismissing it."));
+        }
+        if unconfirmed.is_some() {
+            return Ok(RunDismissal::Refused(
+                "This run's stop is not confirmed. Check its processes before dismissing it.",
+            ));
+        }
+        tx.execute(
+            "INSERT INTO run_dismissals (chat_session_id, run_id) VALUES (?1, ?2)
+             ON CONFLICT(chat_session_id, run_id) DO NOTHING",
+            params![session_id, run_id],
         )?;
-        Ok(changed == 1)
+        tx.commit()?;
+        Ok(RunDismissal::Dismissed)
     }
 
-    pub fn claim_run_wakeup(&self, run_id: &str, chat_session_id: &str) -> Result<Option<String>> {
-        let token = uuid::Uuid::new_v4().to_string();
-        let claimed = self.conn.execute(
-            "UPDATE chat_run_wakeups
-             SET state = 'claimed', claim_token = ?3, claimed_at = ?4
-             WHERE run_id = ?1 AND chat_session_id = ?2 AND state = 'pending'",
-            params![run_id, chat_session_id, token, now_ms()],
-        )?;
-        Ok((claimed == 1).then_some(token))
-    }
-
-    pub fn renew_run_wakeup_claim(
+    pub fn record_chat_delegate(
         &self,
-        run_id: &str,
-        chat_session_id: &str,
-        token: &str,
-    ) -> Result<bool> {
-        let renewed = self.conn.execute(
-            "UPDATE chat_run_wakeups SET claimed_at = ?4
-             WHERE run_id = ?1 AND chat_session_id = ?2
-               AND state = 'claimed' AND claim_token = ?3",
-            params![run_id, chat_session_id, token, now_ms()],
-        )?;
-        Ok(renewed == 1)
-    }
-
-    pub fn release_run_wakeup(
-        &self,
-        run_id: &str,
-        chat_session_id: &str,
-        token: &str,
+        child: &str,
+        parent: &str,
+        may_delegate: bool,
     ) -> Result<()> {
         self.conn.execute(
-            "UPDATE chat_run_wakeups
-             SET state = 'pending', claim_token = NULL, claimed_at = NULL
-             WHERE run_id = ?1 AND chat_session_id = ?2
-               AND state = 'claimed' AND claim_token = ?3",
-            params![run_id, chat_session_id, token],
+            "INSERT OR IGNORE INTO chat_delegates (session_id, parent_session_id, may_delegate, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![child, parent, may_delegate, now_ms()],
         )?;
         Ok(())
     }
 
-    pub fn mark_run_wakeup_delivered(
-        &self,
-        run_id: &str,
-        chat_session_id: &str,
-        token: &str,
-    ) -> Result<bool> {
-        let delivered = self.conn.execute(
-            "UPDATE chat_run_wakeups
-             SET state = 'delivered', claim_token = NULL, claimed_at = NULL, delivered_at = ?4
-             WHERE run_id = ?1 AND chat_session_id = ?2
-               AND state = 'claimed' AND claim_token = ?3",
-            params![run_id, chat_session_id, token, now_ms()],
+    pub fn remove_chat_delegate(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM chat_delegates WHERE session_id = ?1", [id])?
+            == 1)
+    }
+
+    pub fn chat_delegates_of(&self, parent: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id FROM chat_delegates WHERE parent_session_id = ?1
+             ORDER BY created_at, session_id",
         )?;
-        Ok(delivered == 1)
+        let rows = stmt.query_map([parent], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn delegation(&self, id: &str) -> Result<Delegation> {
+        Ok(self.conn.query_row(
+            "WITH RECURSIVE chain(id, depth) AS (
+                 SELECT ?1, 0
+                 UNION ALL
+                 SELECT d.parent_session_id, chain.depth + 1 FROM chain
+                 JOIN chat_delegates d ON d.session_id = chain.id
+             )
+             SELECT (SELECT MAX(depth) FROM chain), d.parent_session_id,
+                    COALESCE(d.may_delegate, 1)
+             FROM (SELECT 1) LEFT JOIN chat_delegates d ON d.session_id = ?1",
+            params![id],
+            |row| {
+                Ok(Delegation {
+                    depth: row.get(0)?,
+                    parent: row.get(1)?,
+                    may_delegate: row.get(2)?,
+                })
+            },
+        )?)
+    }
+
+    pub fn subscribe_chat(
+        &self,
+        subscriber: &str,
+        target: &str,
+        told_turn_id: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO chat_subscriptions
+             (subscriber_session_id, target_session_id, told_turn_id, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![subscriber, target, told_turn_id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn pause_chat_subscription(&self, subscriber: &str, target: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE chat_subscriptions SET paused = 1
+             WHERE subscriber_session_id = ?1 AND target_session_id = ?2",
+            params![subscriber, target],
+        )? == 1)
+    }
+
+    pub fn unsubscribe_chat(&self, subscriber: &str, target: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM chat_subscriptions
+             WHERE subscriber_session_id = ?1 AND target_session_id = ?2 AND paused = 0",
+            params![subscriber, target],
+        )? == 1)
+    }
+
+    pub fn list_chat_subscriptions(
+        &self,
+        subscriber: Option<&str>,
+    ) -> Result<Vec<ChatSubscription>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "WITH {LATEST_SUBSCRIBED_TURNS}
+             SELECT subscriber_session_id, target_session_id, paused, told_prompt_id, pending
+             FROM latest
+             WHERE ?1 IS NULL OR subscriber_session_id = ?1
+             ORDER BY created_at, target_session_id"
+        ))?;
+        let rows = stmt.query_map([subscriber], |row| {
+            Ok(ChatSubscription {
+                subscriber_session_id: row.get(0)?,
+                target_session_id: row.get(1)?,
+                paused: row.get(2)?,
+                told_prompt_id: row.get(3)?,
+                outstanding: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_ready_chat_subscriptions(&self) -> Result<Vec<ReadyChatSubscription>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "WITH {LATEST_SUBSCRIBED_TURNS}
+             SELECT subscriber_session_id, target_session_id, turn_id, state,
+                    assistant_message_id, created_at, told_turn_id
+             FROM latest l
+             WHERE l.idle AND l.paused = 0
+               AND l.told_turn_id IS NOT l.turn_id
+               AND (l.claim_token IS NULL OR l.claimed_at < ?1)
+               AND NOT EXISTS (
+                   SELECT 1 FROM latest own
+                   JOIN chat_delegates d ON d.session_id = own.target_session_id
+                       AND d.parent_session_id = own.subscriber_session_id
+                   WHERE own.subscriber_session_id = l.target_session_id
+                     AND own.pending
+               )
+             ORDER BY l.updated_at"
+        ))?;
+        let rows = stmt.query_map([expired_before(CHAT_SUBSCRIPTION_CLAIM_TTL)], |row| {
+            Ok(ReadyChatSubscription {
+                subscriber_session_id: row.get(0)?,
+                target_session_id: row.get(1)?,
+                turn_id: row.get(2)?,
+                turn_state: row.get(3)?,
+                assistant_message_id: row.get(4)?,
+                subscribed_at: row.get(5)?,
+                told_turn_id: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn untold_chat_answers(&self, ready: &ReadyChatSubscription) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.assistant_message_id FROM chat_turns e
+             JOIN chat_turns now ON now.id = ?2
+             WHERE e.session_id = ?1 AND e.id != now.id
+               AND e.state IN ('completed', 'failed', 'interrupted')
+               AND e.updated_at >= ?3
+               AND (e.created_at, e.rowid) < (now.created_at, now.rowid)
+               AND NOT EXISTS (
+                   SELECT 1 FROM chat_turns told WHERE told.id = ?4
+                     AND (e.created_at, e.rowid) <= (told.created_at, told.rowid)
+               )
+             ORDER BY e.created_at, e.rowid",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                ready.target_session_id,
+                ready.turn_id,
+                ready.subscribed_at,
+                ready.told_turn_id
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn claim_chat_subscription(
+        &self,
+        subscriber: &str,
+        target: &str,
+        event: ToldEvent,
+    ) -> Result<Option<String>> {
+        let token = uuid::Uuid::new_v4().to_string();
+        let (told, id, newer) = match event {
+            ToldEvent::Turn(id) => (
+                "told_turn_id",
+                id,
+                "AND NOT EXISTS (
+                     SELECT 1 FROM chat_turns e JOIN chat_turns t ON t.id = told_turn_id
+                     WHERE e.id = ?3 AND (e.created_at, e.rowid) <= (t.created_at, t.rowid)
+                 )",
+            ),
+            ToldEvent::Prompt(id) => ("told_prompt_id", id, ""),
+        };
+        let claimed = self.conn.execute(
+            &format!(
+                "UPDATE chat_subscriptions SET claim_token = ?4, claimed_at = ?5
+                 WHERE subscriber_session_id = ?1 AND target_session_id = ?2
+                   AND {told} IS NOT ?3 {newer}
+                   AND (claim_token IS NULL OR claimed_at < ?6)"
+            ),
+            params![
+                subscriber,
+                target,
+                id,
+                token,
+                now_ms(),
+                expired_before(CHAT_SUBSCRIPTION_CLAIM_TTL)
+            ],
+        )?;
+        Ok((claimed == 1).then_some(token))
+    }
+
+    pub fn settle_chat_subscription(
+        &self,
+        subscriber: &str,
+        target: &str,
+        token: &str,
+        told: Option<ToldEvent>,
+    ) -> Result<bool> {
+        let (turn, prompt) = match told {
+            Some(ToldEvent::Turn(id)) => (Some(id), None),
+            Some(ToldEvent::Prompt(id)) => (None, Some(id)),
+            None => (None, None),
+        };
+        let settled = self.conn.execute(
+            "UPDATE chat_subscriptions
+             SET claim_token = NULL, claimed_at = NULL,
+                 told_turn_id = COALESCE(?4, told_turn_id),
+                 told_prompt_id = COALESCE(?5, told_prompt_id)
+             WHERE subscriber_session_id = ?1 AND target_session_id = ?2 AND claim_token = ?3",
+            params![subscriber, target, token, turn, prompt],
+        )?;
+        Ok(settled == 1)
     }
 
     pub fn chat_turn_leased(&self, chat_session_id: &str) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM chat_turn_leases WHERE chat_session_id = ?1 AND heartbeat_at >= ?2)",
-            params![chat_session_id, now_ms() - CHAT_TURN_LEASE_TTL_MS], |row| row.get(0),
+            params![chat_session_id, expired_before(CHAT_TURN_LEASE_TTL)], |row| row.get(0),
         )?)
     }
 
-    pub fn claim_chat_turn(&self, chat_session_id: &str, token: &str) -> Result<bool> {
+    pub fn claim_chat_turn(
+        &self,
+        chat_session_id: &str,
+        token: &str,
+        held: &[String],
+    ) -> Result<bool> {
         self.clear_stale_data_dir_move_lease()?;
+        expire_turn_leases(&self.conn, held)?;
         self.conn.execute(
             "DELETE FROM chat_turn_leases
-             WHERE heartbeat_at < ?1
-                OR NOT EXISTS (
-                    SELECT 1 FROM chat_sessions
-                    WHERE chat_sessions.id = chat_turn_leases.chat_session_id
-                )",
-            params![now_ms() - CHAT_TURN_LEASE_TTL_MS],
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM chat_sessions
+                 WHERE chat_sessions.id = chat_turn_leases.chat_session_id
+             )",
+            [],
         )?;
         let claimed = self.conn.execute(
             "INSERT OR IGNORE INTO chat_turn_leases
@@ -1672,6 +2935,32 @@ impl Store {
         Ok(renewed == 1)
     }
 
+    pub fn write_chat_turn_checkpoint(&self, checkpoint: TurnCheckpointWrite<'_>) -> Result<()> {
+        write_turn_checkpoint(&self.conn, checkpoint)
+    }
+
+    pub fn chat_turn_checkpoint(&self, turn_id: &str) -> Result<Option<StoredTurnCheckpoint>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT keep_id, offset, state_json FROM chat_turn_checkpoints WHERE turn_id = ?1",
+                params![turn_id],
+                |row| {
+                    Ok(StoredTurnCheckpoint {
+                        keep_id: row.get(0)?,
+                        offset: row.get::<_, i64>(1)? as u64,
+                        state_json: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn clear_chat_turn_leases(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM chat_turn_leases", [])?;
+        Ok(())
+    }
+
     pub fn release_chat_turn(&self, chat_session_id: &str, token: &str) -> Result<()> {
         self.conn.execute(
             "DELETE FROM chat_turn_leases
@@ -1681,11 +2970,8 @@ impl Store {
         Ok(())
     }
 
-    pub fn claim_data_dir_move(&self, token: &str) -> Result<bool> {
-        self.conn.execute(
-            "DELETE FROM chat_turn_leases WHERE heartbeat_at < ?1",
-            params![now_ms() - CHAT_TURN_LEASE_TTL_MS],
-        )?;
+    pub fn claim_data_dir_move(&self, token: &str, held: &[String]) -> Result<bool> {
+        expire_turn_leases(&self.conn, held)?;
         self.clear_stale_data_dir_move_lease()?;
         let claimed = self.conn.execute(
             "INSERT OR IGNORE INTO data_dir_move_lease (id, claim_token, heartbeat_at)
@@ -1734,7 +3020,6 @@ impl Store {
         Ok(())
     }
 
-    /// First requester wins; true when this call set the cancel intent.
     pub fn request_cancel(&self, run_id: &str, reason: &str) -> Result<bool> {
         let changed = self.conn.execute(
             "UPDATE runs SET cancel_requested = 1, cancel_reason = ?2, updated_at = ?3
@@ -1742,15 +3027,6 @@ impl Store {
             params![run_id, reason, now_ms()],
         )?;
         Ok(changed == 1)
-    }
-
-    /// Keeps the reason: a live supervisor may already have acted on the request.
-    pub fn withdraw_cancel(&self, run_id: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE runs SET cancel_requested = 0, updated_at = ?2 WHERE id = ?1",
-            params![run_id, now_ms()],
-        )?;
-        Ok(())
     }
 
     pub fn set_result_markdown(&self, run_id: &str, markdown: &str) -> Result<()> {
@@ -1761,9 +3037,14 @@ impl Store {
         Ok(())
     }
 
-    /// Update only the run's backend descriptor — for a supervisor learning
-    /// more about its job mid-flight (e.g. the openresearch box's SSH
-    /// endpoint) without clobbering status/markdown/cancel state.
+    pub fn submission_handle(&self, run_id: &str) -> Result<Option<String>> {
+        match std::fs::read_to_string(self.run_artifact_path(SUBMISSION_HANDLE, run_id)) {
+            Ok(json) => Ok(Some(json)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn set_backend_json(&self, run_id: &str, backend_json: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE runs SET backend_json = ?2, updated_at = ?3 WHERE id = ?1",
@@ -1772,10 +3053,6 @@ impl Store {
         Ok(())
     }
 
-    // --- local projects (orx up) ---
-
-    /// Atomically install a fully-materialized demo project. The project id is
-    /// the idempotency key: a completed prior seed is left byte-for-byte intact.
     pub fn create_demo_snapshot(
         &self,
         project: &LocalProject,
@@ -1786,7 +3063,7 @@ impl Store {
     ) -> Result<bool> {
         let tx = self.begin()?;
         let inserted = tx.execute(
-            &format!("INSERT OR IGNORE INTO local_projects ({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
+            &format!("INSERT OR IGNORE INTO local_projects ({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
             params![
                 project.id,
                 project.name,
@@ -1800,6 +3077,8 @@ impl Store {
                 project.paper_id,
                 project.created_at,
                 project.updated_at,
+                project.icon.as_ref().map(std::string::ToString::to_string),
+                project.proposal,
             ],
         )?;
         if inserted == 0 {
@@ -1854,8 +3133,8 @@ impl Store {
                                             title_source, model, service_tier, permission_mode, plan_mode,
                                             plan_reset_pending, reasoning_level,
                                             archived, context_usage_json, bootstrap_context,
-                                            active_leaf_id, created_at, updated_at, side_parent_session_id, side_parent_leaf_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                                            active_leaf_id, created_at, updated_at, side_parent_session_id, side_parent_leaf_id, profile_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                 params![
                     session.id,
                     session.project_id,
@@ -1877,6 +3156,7 @@ impl Store {
                     session.updated_at,
                     session.side_parent_session_id,
                     session.side_parent_leaf_id,
+                    session.profile_id,
                 ],
             )?;
             if let Some(state) = self.acp_launch_for_session(session)? {
@@ -1887,8 +3167,10 @@ impl Store {
             tx.execute(
                 "INSERT INTO chat_messages (id, session_id, role, parts_json, created_at,
                                             parent_id, base_native_session_id,
-                                            result_native_session_id, completed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                            result_native_session_id, completed_at, native_harness)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                         COALESCE(?10, (SELECT harness FROM chat_sessions WHERE id = ?2
+                             AND (?7 IS NOT NULL OR ?8 IS NOT NULL))))",
                 params![
                     message.id,
                     message.session_id,
@@ -1899,6 +3181,7 @@ impl Store {
                     message.base_native_session_id,
                     message.result_native_session_id,
                     message.completed_at,
+                    message.native_harness,
                 ],
             )?;
         }
@@ -1907,22 +3190,33 @@ impl Store {
     }
 
     pub fn create_local_project(&self, p: &LocalProject) -> Result<()> {
-        self.conn.execute(
-            &format!("INSERT INTO local_projects ({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
-            params![
-                p.id, p.name, p.slug, p.github_owner, p.github_repo,
-                p.github_sync_enabled, p.baseline_branch, p.repo_path, p.run_command, p.paper_id,
-                p.created_at, p.updated_at,
-            ],
-        )?;
-        Ok(())
+        insert_local_project(&self.conn, p)
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            params![table, column],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn project_cols(&self) -> Result<String> {
+        Ok(if self.has_column("local_projects", "proposal_id")? {
+            PROJECT_COLS.to_string()
+        } else {
+            PROJECT_COLS.replace("proposal_id", "NULL AS proposal_id")
+        })
     }
 
     pub fn get_local_project(&self, id: &str) -> Result<Option<LocalProject>> {
         let p = self
             .conn
             .query_row(
-                &format!("SELECT {PROJECT_COLS} FROM local_projects WHERE id = ?1"),
+                &format!(
+                    "SELECT {} FROM local_projects WHERE id = ?1",
+                    self.project_cols()?
+                ),
                 params![id],
                 LocalProject::from_row,
             )
@@ -1935,7 +3229,10 @@ impl Store {
         let p = self
             .conn
             .query_row(
-                &format!("SELECT {PROJECT_COLS} FROM local_projects WHERE slug = ?1"),
+                &format!(
+                    "SELECT {} FROM local_projects WHERE slug = ?1",
+                    self.project_cols()?
+                ),
                 params![slug],
                 LocalProject::from_row,
             )
@@ -1945,7 +3242,8 @@ impl Store {
 
     pub fn list_local_projects(&self) -> Result<Vec<LocalProject>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {PROJECT_COLS} FROM local_projects ORDER BY updated_at DESC"
+            "SELECT {} FROM local_projects ORDER BY updated_at DESC",
+            self.project_cols()?
         ))?;
         let rows = stmt.query_map([], LocalProject::from_row)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -1966,7 +3264,7 @@ impl Store {
             .chain(["source-snapshots"])
         {
             let path = self.data_dir.join(name);
-            match std::fs::symlink_metadata(&path) {
+            match std::fs::metadata(&path) {
                 Ok(metadata) if !metadata.file_type().is_dir() => {
                     return Err(anyhow!(
                         "Refusing artifact cleanup through {}",
@@ -1987,13 +3285,22 @@ impl Store {
                 remove_run_artifact(&entry.path())?;
             }
         }
+        for entry in artifact_entries(&self.data_dir.join("run-signals"))? {
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(signal_generation_run_id)
+                == Some(run_id)
+            {
+                remove_run_artifact(&entry.path())?;
+            }
+        }
         for artifact in RUN_ARTIFACTS {
             remove_run_artifact(&self.run_artifact_path(artifact, run_id))?;
         }
         Ok(())
     }
 
-    /// Reclaim artifacts of deleted runs, then slim finished runs past each project's newest few.
     pub(crate) fn cleanup_orphaned_run_artifacts(&self) -> Result<OrphanPass> {
         let mut lock = self.run_artifacts_lock()?;
         let _guard = match lock.try_write() {
@@ -2003,7 +3310,6 @@ impl Store {
             }
             Err(error) => return Err(error.into()),
         };
-        // Another dashboard may be copying this data directory.
         if self.data_dir_move_claimed()? {
             return Ok(OrphanPass::default());
         }
@@ -2020,9 +3326,7 @@ impl Store {
         started: std::time::Instant,
         pass: &mut OrphanPass,
     ) -> Result<()> {
-        let mut statement = self
-            .conn
-            .prepare(&runs_past_newest("'local_job', 'tinker_job'"))?;
+        let mut statement = self.conn.prepare(&runs_past_newest(LOCAL_RUNS))?;
         let runs = statement
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -2047,7 +3351,6 @@ impl Store {
         Ok(())
     }
 
-    /// Returns whether anything was removed.
     fn slim_run(&self, id: &str) -> Result<bool> {
         let root = self.data_dir.join("local-runs");
         let mut targets = Vec::new();
@@ -2094,7 +3397,6 @@ impl Store {
             retained_runs.insert(id);
             match crate::jobs::BackendDescriptor::parse(&json) {
                 Ok(descriptor) => retained_snapshots.extend(descriptor.source_digest),
-                // An unparseable row could reference any snapshot.
                 Err(_) => retain_all_snapshots = true,
             }
         }
@@ -2105,13 +3407,51 @@ impl Store {
                 let Some(name) = name.to_str() else {
                     continue;
                 };
-                let Some(id) = name.strip_suffix(suffix) else {
-                    continue;
+                let id = match root {
+                    "run-logs" if suffix == ".log" => {
+                        log_generation_run_id(name).or_else(|| name.strip_suffix(suffix))
+                    }
+                    "run-signals" => {
+                        let generation = signal_generation_run_id(name);
+                        if suffix == ".json" && deleting_runs.is_none() {
+                            let status_temporary = name
+                                .strip_prefix(".openresearch-")
+                                .and_then(|name| name.strip_suffix(".tmp"))
+                                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+                            let run_temporary = name.contains(".tmp-")
+                                && generation.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+                            if status_temporary || run_temporary {
+                                let path = entry.path();
+                                let metadata = match entry.metadata() {
+                                    Ok(metadata) => metadata,
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                        continue
+                                    }
+                                    Err(error) => {
+                                        return Err(error).with_context(|| {
+                                            format!(
+                                                "Inspect temporary signal file {}",
+                                                path.display()
+                                            )
+                                        })
+                                    }
+                                };
+                                if metadata.is_file()
+                                    && metadata
+                                        .modified()?
+                                        .elapsed()
+                                        .is_ok_and(|age| age >= SIGNAL_TEMP_SETTLE)
+                                {
+                                    remove_run_artifact(&path)?;
+                                }
+                            }
+                        }
+                        generation.or_else(|| name.strip_suffix(suffix))
+                    }
+                    _ => name.strip_suffix(suffix),
                 };
-                let id = if root == "run-logs" && suffix == ".log" {
-                    log_generation_run_id(name).unwrap_or(id)
-                } else {
-                    id
+                let Some(id) = id else {
+                    continue;
                 };
                 if uuid::Uuid::parse_str(id).is_ok() && !retained_runs.contains(id) {
                     candidates.insert(id.to_string());
@@ -2124,14 +3464,12 @@ impl Store {
             let fate = match self.orphan_fate(id, deleting) {
                 Ok(fate) => fate,
                 Err(error) if deleting => return Err(error),
-                // One unreadable orphan must not stall reclaiming the rest.
                 Err(error) => {
                     pass.kept.push((id.clone(), error));
                     OrphanFate::KeepWithAllSnapshots
                 }
             };
             match fate {
-                // Deletion leaves unrelated orphans to the periodic scan.
                 OrphanFate::Reclaim if deleting || deleting_runs.is_none() => reclaimable.push(id),
                 OrphanFate::Reclaim => {}
                 OrphanFate::Keep { snapshot } => retained_snapshots.extend(snapshot),
@@ -2146,7 +3484,6 @@ impl Store {
                 Err(error) => pass.kept.push((id.clone(), error)),
             }
             remaining -= 1;
-            // Checked after a removal so every pass makes progress.
             if deleting_runs.is_none() && remaining > 0 && started.elapsed() >= ORPHAN_PASS_BUDGET {
                 pass.more = true;
                 return Ok(pass);
@@ -2165,7 +3502,6 @@ impl Store {
                     && matches!(extension, "tar" | "hf" | "zip")
                     && !retained_snapshots.contains(digest)
                 {
-                    // ZIPs are upload-only; submit holds the shared lock until the upload finishes.
                     remove_run_artifact(&entry.path())?;
                 }
             }
@@ -2173,7 +3509,6 @@ impl Store {
         Ok(pass)
     }
 
-    /// Only a run being deleted turns a live job into an error; other errors are the caller's to absorb.
     fn orphan_fate(&self, id: &str, deleting: bool) -> Result<OrphanFate> {
         let live = |reason: &str| {
             if deleting {
@@ -2189,7 +3524,6 @@ impl Store {
             match std::fs::read_to_string(self.run_artifact_path(SUBMISSION_HANDLE, id)) {
                 Ok(json) => {
                     let descriptor = crate::jobs::BackendDescriptor::parse(&json)?;
-                    // Rowless remote handles may be the only way to cancel a still-live provider job.
                     if !matches!(descriptor.kind.as_str(), "local_job" | "tinker_job") {
                         fate = OrphanFate::Keep {
                             snapshot: descriptor.source_digest,
@@ -2204,7 +3538,12 @@ impl Store {
         if dir.exists() && crate::jobs::localbox::orphaned_job_is_running(&dir)? {
             return live("still has running processes");
         }
-        if self.supervisor_is_held(id)? {
+        let forgetting_kill = deleting && self.conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?1 AND contact IS NOT NULL AND {REMOTE_RUNS})"),
+            [id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !forgetting_kill && self.supervisor_is_held(id)? {
             return live("still has a supervisor");
         }
         Ok(fate)
@@ -2213,7 +3552,6 @@ impl Store {
     fn supervisor_is_held(&self, id: &str) -> Result<bool> {
         let path = self.run_artifact_path(SUPERVISOR_LOCK, id);
         match std::fs::symlink_metadata(&path) {
-            // Probing must not create lock files for runs that never had a supervisor.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error.into()),
             Ok(_) => {}
@@ -2245,8 +3583,6 @@ impl Store {
         Ok(())
     }
 
-    /// Runs `f` holding run artifacts shared, excluding deletes and orphan scans; waits up to
-    /// [`RUN_ARTIFACTS_WAIT`].
     pub(crate) fn with_run_artifacts_shared<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let lock = self.run_artifacts_lock()?;
         let deadline = std::time::Instant::now() + RUN_ARTIFACTS_WAIT;
@@ -2270,7 +3606,6 @@ impl Store {
         f()
     }
 
-    /// Runs `delete` with exclusive use of run artifacts, waiting up to [`RUN_ARTIFACTS_WAIT`].
     fn while_deleting(&self, noun: &str, delete: impl FnOnce() -> Result<()>) -> Result<()> {
         let mut lock = self.run_artifacts_lock()?;
         let deadline = std::time::Instant::now() + RUN_ARTIFACTS_WAIT;
@@ -2289,7 +3624,6 @@ impl Store {
                 Err(error) => return Err(error.into()),
             }
         };
-        // A move can start while this waits; its copy must not race the removals below.
         if self.data_dir_move_claimed()? {
             return Err(anyhow!(
                 "The data directory is being moved; retry {noun} deletion afterwards."
@@ -2298,8 +3632,6 @@ impl Store {
         delete()
     }
 
-    /// Delete a childless experiment with its runs' rows and local artifacts, queueing their
-    /// remote dirs. `before_rows` runs once the checks pass, so a refusal leaves it undone.
     pub fn delete_local_experiment(
         &self,
         id: &str,
@@ -2315,7 +3647,6 @@ impl Store {
         id: &str,
         before_rows: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        // A concurrent delete may have won, and a new experiment may now own its branch.
         if self.get_local_experiment(id)?.is_none() {
             return Err(anyhow!("Experiment {id} not found."));
         }
@@ -2338,14 +3669,12 @@ impl Store {
                 "Cannot delete this experiment while its runs are still in flight."
             ));
         }
-        // Refuse what cleanup would, such as a supervisor still winding down, before `before_rows` acts.
         validate_deleted_runs(&runs)?;
         self.validate_run_artifact_roots()?;
         for run in &runs {
             self.orphan_fate(&run.id, true)?;
         }
         before_rows()?;
-        // Keep rows on filesystem errors so deletion can be retried with the same handles.
         self.cleanup_deleted_run_artifacts(&runs, "experiment")?;
         let tx = self.begin()?;
         queue_remote_cleanups(&tx, "experiment_id", id, true)?;
@@ -2355,19 +3684,322 @@ impl Store {
         Ok(())
     }
 
-    /// Queues a finished run's remote dir for removal; non-SSH/Slurm runs are ignored.
+    pub(crate) fn queue_signal_collection(&self, run_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO signal_collections (run_id) VALUES (?1)",
+            [run_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_signal_collection(&self, run_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO signal_collections (run_id, done) VALUES (?1, 1)
+             ON CONFLICT(run_id) DO UPDATE SET done = 1",
+            [run_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn signal_collection_pending(&self, run_id: &str) -> Result<bool> {
+        Ok(self.signal_collection_retry_at(run_id)?.is_some())
+    }
+
+    pub(crate) fn run_monitor_json(&self, experiment: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT run_monitor_json FROM local_experiments WHERE id = ?1",
+                [experiment],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub(crate) fn run_patterns(&self, run: &str) -> Result<orx_signals::Config> {
+        let settings: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT r.experiment_id, e.run_monitor_json FROM runs r
+                 LEFT JOIN local_experiments e ON e.id = r.experiment_id WHERE r.id = ?1",
+                [run],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match settings {
+            Some((experiment, raw)) => {
+                crate::engine::view::stored_patterns(&experiment, raw.as_deref())
+            }
+            None => Ok(orx_signals::Config::default()),
+        }
+    }
+
+    pub(crate) fn patch_run_monitor_json(
+        &self,
+        experiment: &str,
+        expected: &str,
+        patch: impl FnOnce(Option<&str>) -> Result<String>,
+    ) -> Result<Option<String>> {
+        let tx = self.begin_immediate()?;
+        let current = self.run_monitor_json(experiment)?;
+        if crate::engine::view::etag(current.as_deref()) != expected {
+            return Ok(None);
+        }
+        let next = patch(current.as_deref())?;
+        tx.execute(
+            "UPDATE local_experiments SET run_monitor_json = ?2, updated_at = MAX(updated_at + 1, ?3) WHERE id = ?1",
+            params![experiment, next, now_ms()],
+        )?;
+        let desired = crate::engine::view::stored_patterns(experiment, Some(&next))?;
+        if !crate::engine::view::stored_patterns(experiment, current.as_deref())
+            .is_ok_and(|old| old == desired)
+        {
+            tx.execute(
+                "INSERT INTO signal_collections (run_id, done, refold)
+                 SELECT id, 1, 1 FROM runs WHERE experiment_id = ?1
+                   AND status IN ('done', 'failed', 'cancelled', 'lost')
+                   AND json_type(CASE WHEN json_valid(backend_json) THEN backend_json END, '$.jobId') = 'text'
+                 ON CONFLICT(run_id) DO UPDATE SET refold = 1, attempts = 0, next_attempt_at = 0",
+                [experiment],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(next))
+    }
+
+    pub(crate) fn signal_refold_ready(&self, run: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM signal_collections WHERE run_id = ?1 AND refold = 1)
+             AND NOT EXISTS(SELECT 1 FROM log_collections
+                 WHERE run_id = ?1 AND done = 0 AND next_attempt_at <= ?2)",
+            params![run, now_ms()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn finish_signal_refold(
+        &self,
+        run: &str,
+        config: &orx_signals::Config,
+    ) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        if self.run_patterns(run)? == *config {
+            tx.execute(
+                "UPDATE signal_collections SET refold = 0 WHERE run_id = ?1",
+                [run],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn run_monitor_state(&self, run_id: &str) -> Result<Option<serde_json::Value>> {
+        let text: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state_json FROM run_monitor_state WHERE run_id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        text.map(|text| {
+            serde_json::from_str(&text)
+                .map_err(|e| anyhow!("Run {run_id}'s monitor state is unreadable: {e}"))
+        })
+        .transpose()
+    }
+
+    pub(crate) fn set_run_monitor_published(
+        &self,
+        run_id: &str,
+        published: &serde_json::Value,
+    ) -> Result<bool> {
+        let tx = self.begin_immediate()?;
+        let mut state = match self.run_monitor_state(run_id)? {
+            Some(serde_json::Value::Object(state)) => state,
+            _ => serde_json::Map::new(),
+        };
+        let rev = state
+            .get("published")
+            .and_then(|pointer| pointer["summary"]["rev"].as_u64())
+            .unwrap_or_default();
+        let predecessor = published["summary"]["rev"]
+            .as_u64()
+            .and_then(|rev| rev.checked_sub(1));
+        if predecessor != Some(rev) {
+            return Ok(false);
+        }
+
+        state.insert("published".into(), published.clone());
+        tx.execute(
+            "INSERT INTO run_monitor_state (run_id, state_json) VALUES (?1, ?2)
+             ON CONFLICT(run_id) DO UPDATE SET state_json = excluded.state_json",
+            params![run_id, serde_json::Value::Object(state).to_string()],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn signal_collection_retry_at(&self, run_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT next_attempt_at FROM signal_collections WHERE run_id=?1 AND (done=0 OR refold=1)",
+                [run_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn pending_signal_collections(
+        &self,
+        due: bool,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT run_id FROM signal_collections
+             WHERE (done = 0 OR refold = 1) AND (?1 = 0 OR (next_attempt_at <= ?2 AND (refold = 1 OR NOT EXISTS (
+                 SELECT 1 FROM log_collections l WHERE l.run_id = signal_collections.run_id
+                 AND l.done = 0 AND l.collected = 0
+             ))))
+             ORDER BY next_attempt_at LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![due, now_ms(), limit as i64], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub(crate) fn retry_signal_collections_now(&self, run_id: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE signal_collections SET next_attempt_at = 0
+             WHERE (done = 0 OR refold = 1) AND (?1 IS NULL OR run_id = ?1)",
+            [run_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn defer_signal_collection(&self, run_id: &str) -> Result<bool> {
+        let attempts: u32 = self.conn.query_row(
+            "UPDATE signal_collections SET attempts = attempts + 1,
+             next_attempt_at = ?2 + MIN(?3 * (1 << MIN(attempts, 10)), ?4)
+             WHERE run_id = ?1 RETURNING attempts",
+            params![
+                run_id,
+                now_ms(),
+                LOG_COLLECTION_RETRY_MS,
+                LOG_COLLECTION_MAX_RETRY_MS
+            ],
+            |r| r.get(0),
+        )?;
+        Ok(attempts >= LOG_COLLECTION_FAILED_AFTER)
+    }
+
+    pub(crate) fn queue_log_collection(&self, run_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO log_collections (run_id, next_attempt_at) VALUES (?1, ?2)",
+            params![run_id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn log_output_collected(&self, run_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT collected FROM log_collections WHERE run_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub(crate) fn checkpoint_log_collection(&self, run_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE log_collections SET collected = 1 WHERE run_id = ?1",
+            [run_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_log_collection(&self, run_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO log_collections (run_id, done, collected) VALUES (?1, 1, 1)
+             ON CONFLICT(run_id) DO UPDATE SET done = 1, collected = 1, last_error = NULL",
+            params![run_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn log_collection_pending(&self, run_id: &str) -> Result<bool> {
+        Ok(self.log_collection(run_id)?.is_some())
+    }
+
+    pub(crate) fn log_collection(&self, run_id: &str) -> Result<Option<(bool, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT attempts >= ?2, last_error FROM log_collections
+                 WHERE run_id = ?1 AND done = 0",
+                params![run_id, LOG_COLLECTION_FAILED_AFTER],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn due_log_collections(&self, limit: usize) -> Result<Vec<String>> {
+        let mut statement = self.conn.prepare(
+            "SELECT run_id FROM log_collections WHERE done = 0 AND next_attempt_at <= ?1
+             ORDER BY next_attempt_at LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![now_ms(), limit as i64], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub(crate) fn pending_log_collections(&self) -> Result<Vec<String>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT run_id FROM log_collections WHERE done = 0")?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub(crate) fn retry_log_collections_now(&self, run_id: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE log_collections SET next_attempt_at = 0
+             WHERE done = 0 AND (?1 IS NULL OR run_id = ?1)",
+            [run_id],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn defer_log_collection(&self, run_id: &str, error: &str) -> Result<bool> {
+        let attempts: u32 = self.conn.query_row(
+            "UPDATE log_collections SET attempts = attempts + 1, last_error = ?2,
+               next_attempt_at = ?3 + MIN(?4 * (1 << MIN(attempts, 10)), ?5)
+             WHERE run_id = ?1 RETURNING attempts",
+            params![
+                run_id,
+                error,
+                now_ms(),
+                LOG_COLLECTION_RETRY_MS,
+                LOG_COLLECTION_MAX_RETRY_MS
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(attempts == LOG_COLLECTION_FAILED_AFTER)
+    }
+
     pub(crate) fn queue_finished_remote_cleanup(&self, run_id: &str) -> Result<()> {
         queue_remote_cleanups(&self.conn, "id", run_id, false)
     }
 
-    /// Due entries; a finished run waits until newer runs push it past its project's newest few.
     pub(crate) fn due_remote_cleanups(&self, limit: usize) -> Result<Vec<RemoteCleanup>> {
         let mut statement = self.conn.prepare(&format!(
             "SELECT run_id, backend_json, deleted FROM remote_cleanups
-             WHERE next_attempt_at <= ?1 AND (deleted = 1 OR run_id IN
-               (SELECT id FROM ({})))
+             WHERE next_attempt_at <= ?1 AND {}
              ORDER BY next_attempt_at LIMIT ?2",
-            runs_past_newest("'ssh_job', 'slurm_job'")
+            remote_cleanup_eligibility()
         ))?;
         let rows = statement.query_map(params![now_ms(), limit as i64], |row| {
             Ok(RemoteCleanup {
@@ -2379,7 +4011,12 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// `deleted` is what the pass acted on; a deletion queued meanwhile stays for the next pass.
+    pub(crate) fn remote_cleanup_eligible(&self, run_id: &str, deleted: bool) -> Result<bool> {
+        Ok(self.conn.query_row(&format!(
+            "SELECT EXISTS(SELECT 1 FROM remote_cleanups WHERE run_id = ?1 AND deleted = ?2 AND {})",
+            remote_cleanup_eligibility()), params![run_id, deleted], |row| row.get(0))?)
+    }
+
     pub(crate) fn finish_remote_cleanup(&self, run_id: &str, deleted: bool) -> Result<()> {
         self.conn.execute(
             "DELETE FROM remote_cleanups WHERE run_id = ?1 AND deleted = ?2",
@@ -2410,7 +4047,6 @@ impl Store {
         Ok(())
     }
 
-    /// Revisits a host's source cache once its tars from this pass have gone idle.
     pub(crate) fn schedule_source_sweep(&self, host: &str, root: Option<&str>) -> Result<()> {
         self.conn.execute(
             "INSERT INTO remote_source_sweeps (host, root, due_at) VALUES (?1, ?2, ?3)
@@ -2424,7 +4060,6 @@ impl Store {
         Ok(())
     }
 
-    /// Due (host, root) source-cache sweeps; `None` is the default root.
     pub(crate) fn due_source_sweeps(&self) -> Result<Vec<(String, Option<String>)>> {
         let mut statement = self
             .conn
@@ -2457,14 +4092,6 @@ impl Store {
         )?)
     }
 
-    #[cfg(test)]
-    pub fn delete_local_project(&self, id: &str) -> Result<()> {
-        self.delete_local_project_with(id, None::<fn() -> Result<()>>)
-    }
-
-    /// Delete a project, its rows, run artifacts and chat attachments; its artifacts folder is the caller's. GitHub repo and cache clone are kept.
-    /// Blocks up to [`RUN_ARTIFACTS_WAIT`] while a submission or orphan scan holds the artifacts lock.
-    /// `native_purge` runs under the native-deletion lock after run-artifact cleanup, just before the rows go.
     pub fn delete_local_project_with(
         &self,
         id: &str,
@@ -2484,12 +4111,12 @@ impl Store {
             .is_some()
             .then(|| self.lock_native_deletion())
             .transpose()?;
-        // Keep rows on filesystem errors so deletion can be retried with the same handles.
         self.cleanup_deleted_run_artifacts(&self.list_runs_by_project(id)?, "project")?;
         if let Some(purge) = native_purge {
             purge()?;
         }
-        let tx = self.begin()?;
+        // A deferred read-to-write upgrade can skip SQLite's busy timeout.
+        let tx = self.begin_immediate()?;
         let attachments = self
             .chat_attachment_names_where(
                 "m.session_id IN (SELECT id FROM chat_sessions WHERE project_id = ?1)",
@@ -2520,21 +4147,37 @@ impl Store {
             params![id],
         )?;
         queue_remote_cleanups(&tx, "project_id", id, true)?;
-        self.conn
-            .execute("DELETE FROM runs WHERE project_id = ?1", params![id])?;
-        self.conn.execute(
+        tx.execute("DELETE FROM runs WHERE project_id = ?1", params![id])?;
+        tx.execute(
             "DELETE FROM local_experiments WHERE project_id = ?1",
             params![id],
         )?;
-        self.conn
-            .execute("DELETE FROM local_projects WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM local_projects WHERE id = ?1", params![id])?;
         tx.commit()?;
         self.remove_unreferenced_chat_attachments(attachments);
         Ok(())
     }
 
-    /// Bump updated_at only — records a visit for the recency sort and fires
-    /// the SSE project.updated diff.
+    pub fn promote_local_project(&self, p: &LocalProject) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE local_projects SET name = ?2, repo_path = ?3, created_at = ?4, updated_at = ?5,
+                    proposal_id = ?6
+             WHERE id = ?1",
+            params![
+                p.id,
+                p.name,
+                p.repo_path,
+                p.created_at,
+                p.updated_at,
+                p.proposal
+            ],
+        )?;
+        if changed == 0 {
+            return Err(anyhow!("Project {} was not found.", p.id));
+        }
+        Ok(())
+    }
+
     pub fn touch_local_project(&self, id: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE local_projects SET updated_at = ?2 WHERE id = ?1",
@@ -2543,39 +4186,79 @@ impl Store {
         Ok(())
     }
 
-    /// Full-row update by id (name / run_command / branch edits).
-    pub fn update_local_project(&self, p: &LocalProject) -> Result<()> {
-        self.conn.execute(
-            "UPDATE local_projects SET name = ?2, slug = ?3, github_owner = ?4, github_repo = ?5,
-                    github_sync_enabled = ?6, baseline_branch = ?7, repo_path = ?8,
-                    run_command = ?9, paper_id = ?10, updated_at = ?11
+    pub fn edit_local_project(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        run_command: Option<Option<&str>>,
+        icon: Option<Option<&serde_json::Value>>,
+    ) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE local_projects SET name = COALESCE(?2, name),
+                    run_command = CASE WHEN ?3 THEN ?4 ELSE run_command END,
+                    icon_json = CASE WHEN ?5 THEN ?6 ELSE icon_json END,
+                    updated_at = ?7
              WHERE id = ?1",
             params![
-                p.id,
-                p.name,
-                p.slug,
-                p.github_owner,
-                p.github_repo,
-                p.github_sync_enabled,
-                p.baseline_branch,
-                p.repo_path,
-                p.run_command,
-                p.paper_id,
+                id,
+                name,
+                run_command.is_some(),
+                run_command.flatten(),
+                icon.is_some(),
+                icon.flatten().map(std::string::ToString::to_string),
                 now_ms(),
             ],
         )?;
-        Ok(())
+        project_found(id, changed)
     }
 
-    // --- local experiments (orx up) ---
+    pub fn set_project_baseline_branch(&self, id: &str, branch: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE local_projects SET baseline_branch = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, branch, now_ms()],
+        )?;
+        project_found(id, changed)
+    }
+
+    pub fn set_project_github_repository(&self, id: &str, owner: &str, repo: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE local_projects SET github_owner = ?2, github_repo = ?3,
+                    github_sync_enabled = 0, updated_at = ?4
+             WHERE id = ?1",
+            params![id, owner, repo, now_ms()],
+        )?;
+        project_found(id, changed)
+    }
+
+    pub fn set_project_github_sync(&self, id: &str, enabled: bool) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE local_projects SET github_sync_enabled = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, enabled, now_ms()],
+        )?;
+        project_found(id, changed)
+    }
 
     pub fn create_local_experiment(&self, e: &LocalExperiment) -> Result<()> {
         self.conn.execute(
-            &format!("INSERT INTO local_experiments ({EXPERIMENT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"),
+            &format!(
+                "INSERT INTO local_experiments ({EXPERIMENT_COLS}, run_monitor_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                         (SELECT run_monitor_json FROM local_experiments WHERE id = ?3))"
+            ),
             params![
-                e.id, e.project_id, e.parent_experiment_id, e.slug, e.branch_name,
-                e.title, e.description, e.run_command, e.agent_status, e.created_at, e.updated_at,
-                e.chat_session_id, e.archived,
+                e.id,
+                e.project_id,
+                e.parent_experiment_id,
+                e.slug,
+                e.branch_name,
+                e.title,
+                e.description,
+                e.run_command,
+                e.agent_status,
+                e.created_at,
+                e.updated_at,
+                e.chat_session_id,
+                e.archived,
             ],
         )?;
         Ok(())
@@ -2611,52 +4294,48 @@ impl Store {
                  UNION SELECT experiment_id FROM runs WHERE chat_session_id = ?1
                  UNION SELECT runs.experiment_id FROM chat_run_wakeups w
                        JOIN runs ON runs.id = w.run_id WHERE w.chat_session_id = ?1
+                 UNION SELECT runs.experiment_id FROM run_subscriptions s
+                       JOIN runs ON runs.id = s.run_id WHERE s.chat_session_id = ?1
              ), headline AS (
-                 SELECT experiment_id AS current_experiment_id, status AS current_status,
-                        cancel_requested AS current_cancel_requested,
+                 SELECT experiment_id AS current_experiment_id, id AS current_run_id, status AS current_status,
                         created_at AS current_created_at, ended_at AS current_ended_at,
                         ROW_NUMBER() OVER (
                             PARTITION BY experiment_id
-                            ORDER BY status IN ('starting', 'running') DESC, created_at DESC, id DESC
+                            ORDER BY status IN ('submitting', 'starting', 'running') DESC, created_at DESC, id DESC
                         ) AS current_rank
                  FROM runs WHERE experiment_id IN (SELECT related_id FROM related)
              )
-             SELECT {EXPERIMENT_COLS}, project_name, current_status,
-                    current_cancel_requested, current_created_at, current_ended_at
+             SELECT {EXPERIMENT_COLS}, project_name, current_run_id
              FROM local_experiments e
              JOIN related ON related_id = e.id
              JOIN (SELECT id AS owner_id, name AS project_name FROM local_projects)
                   ON owner_id = e.project_id
              LEFT JOIN headline ON current_experiment_id = e.id AND current_rank = 1
-             ORDER BY COALESCE(current_status IN ('starting', 'running'), 0) DESC,
+             ORDER BY COALESCE(current_status IN ('submitting', 'starting', 'running'), 0) DESC,
                       e.archived ASC,
                       COALESCE(current_ended_at, current_created_at, e.created_at) DESC,
                       e.id ASC"
         ))?;
         let rows = stmt.query_map(params![session_id], |row| {
-            let current_run = match row.get::<_, Option<String>>(14)? {
-                Some(status) => Some(SessionExperimentRun {
-                    status,
-                    cancel_requested: row.get(15)?,
-                    created_at: row.get(16)?,
-                    ended_at: row.get(17)?,
-                }),
-                None => None,
-            };
-            Ok(SessionExperiment {
-                experiment: LocalExperiment::from_row(row)?,
-                project_name: row.get(13)?,
-                current_run,
-            })
+            Ok((
+                LocalExperiment::from_row(row)?,
+                row.get::<_, String>(13)?,
+                row.get::<_, Option<String>>(14)?,
+            ))
         })?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        let rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(experiment, project_name, run_id)| {
+                let current_run = run_id.map(|id| self.get_run(&id)).transpose()?.flatten();
+                Ok(SessionExperiment {
+                    experiment,
+                    project_name,
+                    current_run,
+                })
+            })
+            .collect()
     }
 
-    /// Full-row update by id (title / description / run_command / agent_status).
-    ///
-    /// `chat_session_id` is deliberately omitted: session ownership is stamped
-    /// once at creation and is immutable thereafter. The parent changes only
-    /// through `set_experiment_parent`, so a stale row cannot undo a move.
     pub fn update_local_experiment(&self, e: &LocalExperiment) -> Result<()> {
         self.conn.execute(
             "UPDATE local_experiments SET slug = ?2, branch_name = ?3,
@@ -2683,7 +4362,9 @@ impl Store {
         ids: &[String],
         archived: bool,
     ) -> Result<Vec<String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut changed = Vec::new();
         for id in ids {
             let rows = tx.execute(
@@ -2698,20 +4379,18 @@ impl Store {
         Ok(changed)
     }
 
-    // --- chat sessions / messages ------------------------------------------
-
     pub fn create_chat_session(&self, s: &StoredChatSession) -> Result<()> {
         let acp_state = self.acp_launch_for_session(s)?;
         let transaction = if acp_state.is_some() && self.conn.is_autocommit() {
-            Some(self.conn.unchecked_transaction()?)
+            Some(self.begin_immediate()?)
         } else {
             None
         };
         self.conn.execute(
             "INSERT INTO chat_sessions (id, project_id, harness, native_session_id, title, title_source, model,
                                         service_tier, permission_mode, plan_mode, plan_reset_pending, reasoning_level, archived, bootstrap_context,
-                                        active_leaf_id, created_at, updated_at, autonomy,
-                                        side_parent_session_id, side_parent_leaf_id)
+                                        active_leaf_id, created_at, updated_at,
+                                        side_parent_session_id, side_parent_leaf_id, profile_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 s.id,
@@ -2731,9 +4410,9 @@ impl Store {
                 s.active_leaf_id,
                 s.created_at,
                 s.updated_at,
-                s.autonomy,
                 s.side_parent_session_id,
                 s.side_parent_leaf_id,
+                s.profile_id,
             ],
         )?;
         if let Some(state) = acp_state {
@@ -2753,28 +4432,20 @@ impl Store {
         Ok(rows.next().transpose()?)
     }
 
+    pub fn get_sidebar_chat_session(&self, id: &str) -> Result<Option<StoredChatSession>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CHAT_SESSION_COLS} FROM chat_sessions WHERE id = ?1 AND {TOP_LEVEL_CHATS}"
+        ))?;
+        let mut rows = stmt.query_map(params![id], row_to_chat_session)?;
+        Ok(rows.next().transpose()?)
+    }
+
     pub fn chat_session_awaiting_input(&self, session_id: &str, busy: bool) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "WITH RECURSIVE active(id, parent_id, parts_json) AS (
-                SELECT m.id, m.parent_id, m.parts_json FROM chat_messages m
-                JOIN chat_sessions s ON s.active_leaf_id = m.id AND s.id = m.session_id
-                WHERE s.id = ?1
-                UNION ALL
-                SELECT m.id, m.parent_id, m.parts_json FROM chat_messages m
-                JOIN active a ON a.parent_id = m.id WHERE m.session_id = ?1
-             )
-             SELECT EXISTS (
-                SELECT 1 FROM active a, json_each(a.parts_json) p
-                WHERE json_extract(p.value, '$.type') = 'prompt'
-                  AND COALESCE(json_extract(p.value, '$.prompt.resolved'), 0) = 0
-                  AND CASE WHEN json_extract(p.value, '$.prompt.nativeId') IS NOT NULL
-                    THEN ?2
-                    ELSE json_extract(p.value, '$.prompt.kind') = 'question'
-                  END
-             )",
-            params![session_id, busy],
-            |row| row.get(0),
-        )?)
+        Ok(self
+            .conn
+            .query_row(AWAITING_INPUT_SQL, params![session_id, busy], |row| {
+                row.get(0)
+            })?)
     }
 
     pub fn list_chat_sessions_by_project(
@@ -2789,11 +4460,23 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// Every project's sessions for the composer's `/resume` picker, capped so a
-    /// long-lived install cannot turn one dialog open into a multi-megabyte read.
+    pub fn chat_session_ids_for_agent(
+        &self,
+        harness: &str,
+        executable: &str,
+    ) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id FROM chat_sessions c LEFT JOIN acp_sessions a ON a.session_id = c.id
+             WHERE c.harness IN (?1, ?2)
+                OR (c.harness LIKE 'acp:%' AND json_extract(a.launch_json, '$.executable') = ?2)",
+        )?;
+        let rows = stmt.query_map(params![harness, executable], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub fn list_all_chat_sessions(&self) -> Result<Vec<StoredChatSession>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {CHAT_SESSION_COLS} FROM chat_sessions WHERE side_parent_session_id IS NULL
+            "SELECT {CHAT_SESSION_COLS} FROM chat_sessions WHERE {TOP_LEVEL_CHATS}
              ORDER BY updated_at DESC LIMIT 500"
         ))?;
         let rows = stmt.query_map([], row_to_chat_session)?;
@@ -2807,7 +4490,7 @@ impl Store {
     ) -> Result<Vec<StoredChatSession>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {CHAT_SESSION_COLS} FROM chat_sessions
-             WHERE side_parent_session_id IS NULL AND (?1 IS NULL OR archived = ?1)
+             WHERE {TOP_LEVEL_CHATS} AND (?1 IS NULL OR archived = ?1)
                AND (?2 IS NULL OR updated_at < ?2 OR (updated_at = ?2 AND id < ?3))
              ORDER BY updated_at DESC, id DESC LIMIT 51"
         ))?;
@@ -2822,6 +4505,41 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    pub fn count_sidebar_chat_sessions(&self, archived: Option<bool>) -> Result<i64> {
+        Ok(self.conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM chat_sessions
+                 WHERE {TOP_LEVEL_CHATS} AND (?1 IS NULL OR archived = ?1)"
+            ),
+            params![archived],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn sidebar_chat_sessions_at_work(
+        &self,
+        archived: Option<bool>,
+        live: &[&str],
+    ) -> Result<Vec<StoredChatSession>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CHAT_SESSION_COLS} FROM chat_sessions
+             WHERE {TOP_LEVEL_CHATS} AND (?1 IS NULL OR archived = ?1)
+               AND (id IN (
+                 SELECT chat_session_id FROM runs
+                 WHERE status IN ('submitting', 'starting', 'running')
+                 UNION SELECT s.chat_session_id FROM run_subscriptions s
+                 JOIN runs r ON r.id = s.run_id
+                 WHERE r.status IN ('submitting', 'starting', 'running')
+                 UNION SELECT session_id FROM swarms
+                 WHERE status = 'running'
+               ) OR id IN (SELECT value FROM json_each(?2)))
+             ORDER BY updated_at DESC, id DESC"
+        ))?;
+        let live = serde_json::to_string(live)?;
+        let rows = stmt.query_map(params![archived, live], row_to_chat_session)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub fn side_chats_of(&self, parent_id: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
@@ -2830,20 +4548,19 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// The session whose worktree `id` runs in: its side-chat parent while that
-    /// parent exists, else itself.
     pub fn chat_worktree_owner(&self, id: &str) -> Result<String> {
-        let owner: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT parent.id FROM chat_sessions side
+        Ok(self.conn.query_row(
+            "WITH RECURSIVE chain(id, depth) AS (
+                 SELECT ?1, 0
+                 UNION ALL
+                 SELECT parent.id, chain.depth + 1 FROM chain
+                 JOIN chat_sessions side ON side.id = chain.id
                  JOIN chat_sessions parent ON parent.id = side.side_parent_session_id
-                 WHERE side.id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(owner.unwrap_or_else(|| id.to_string()))
+             )
+             SELECT id FROM chain ORDER BY depth DESC LIMIT 1",
+            params![id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn list_chat_session_project_ids(&self) -> Result<Vec<(String, String)>> {
@@ -2854,14 +4571,27 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// Project totals include archived sessions so the agent count reflects
-    /// every agent that has worked on the project, not only the visible rail.
+    pub fn chat_agents_used(&self) -> Result<Vec<(String, Option<String>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT harness, profile_id FROM chat_sessions AS s
+             WHERE native_session_id IS NOT NULL
+                OR EXISTS (SELECT 1 FROM chat_turns WHERE session_id = s.id)
+             UNION
+             SELECT m.native_harness, NULL FROM chat_messages AS m
+             JOIN chat_sessions AS s ON s.id = m.session_id
+             WHERE m.native_harness IS NOT NULL AND m.native_harness != s.harness",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub fn list_project_activity_summaries(&self) -> Result<Vec<ProjectActivitySummary>> {
         let mut stmt = self.conn.prepare(
-            "WITH agent_counts AS (
+            &format!(
+                "WITH agent_counts AS (
                  SELECT project_id, COUNT(*) AS total_agents
                  FROM chat_sessions
-                 WHERE side_parent_session_id IS NULL
+                 WHERE {TOP_LEVEL_CHATS}
                  GROUP BY project_id
              ),
              experiment_counts AS (
@@ -2908,7 +4638,8 @@ impl Store {
              LEFT JOIN running_experiment_counts
                ON running_experiment_counts.project_id = local_projects.id
              LEFT JOIN latest_messages ON latest_messages.project_id = local_projects.id
-             JOIN latest_activity ON latest_activity.project_id = local_projects.id",
+             JOIN latest_activity ON latest_activity.project_id = local_projects.id"
+            ),
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(ProjectActivitySummary {
@@ -2923,8 +4654,7 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// Hold through ownership lookup, native purge and local row deletion, across dashboard processes.
-    pub fn lock_native_deletion(&self) -> Result<std::fs::File> {
+    pub fn lock_native_deletion(&self) -> Result<crate::file_lock::FileLock> {
         let path = self
             .conn
             .path()
@@ -2940,7 +4670,7 @@ impl Store {
                 "Could not lock native chat deletion; retry when other deletions finish: {error}"
             )
         })?;
-        Ok(lock)
+        Ok(crate::file_lock::FileLock::new(lock))
     }
 
     pub fn native_sessions_for_deletion(
@@ -2957,10 +4687,10 @@ impl Store {
                 WHERE harness IN (SELECT value FROM json_each(?2))
                 UNION
                 SELECT s.id, m.base_native_session_id FROM chat_sessions s JOIN chat_messages m
-                ON m.session_id = s.id WHERE s.harness IN (SELECT value FROM json_each(?2))
+                ON m.session_id = s.id WHERE COALESCE(m.native_harness, s.harness) IN (SELECT value FROM json_each(?2))
                 UNION
                 SELECT s.id, m.result_native_session_id FROM chat_sessions s JOIN chat_messages m
-                ON m.session_id = s.id WHERE s.harness IN (SELECT value FROM json_each(?2))
+                ON m.session_id = s.id WHERE COALESCE(m.native_harness, s.harness) IN (SELECT value FROM json_each(?2))
              )
              SELECT native_id, MAX(chat_id IN (SELECT value FROM json_each(?1))),
                  MAX(chat_id NOT IN (SELECT value FROM json_each(?1))) FROM refs
@@ -2991,6 +4721,145 @@ impl Store {
         Ok((deleting, retained))
     }
 
+    pub fn begin_project_move(
+        &self,
+        project_id: &str,
+        state_json: &str,
+        session_id: &str,
+        requested_at: i64,
+    ) -> Result<bool> {
+        let tx = self.begin_immediate()?;
+        let unfinished: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_moves_in_flight WHERE project_id = ?1)",
+            params![project_id],
+            |row| row.get(0),
+        )?;
+        if unfinished {
+            return Err(anyhow!(
+                "An earlier move of this project didn't finish. Restart OpenResearch to finish or undo it, then try again."
+            ));
+        }
+        let taken = tx.execute(
+            "DELETE FROM chat_project_moves WHERE session_id = ?1 AND requested_at = ?2",
+            params![session_id, requested_at],
+        )?;
+        if taken == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO project_moves_in_flight (project_id, state_json) VALUES (?1, ?2)",
+            params![project_id, state_json],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn end_project_move(&self, project_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM project_moves_in_flight WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn project_moves_in_flight(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT project_id, state_json FROM project_moves_in_flight")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn set_chat_project_move(
+        &self,
+        session_id: &str,
+        name: &str,
+        path: &str,
+        proposal: Option<&str>,
+        scratch: Option<bool>,
+    ) -> Result<i64> {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static LAST: AtomicI64 = AtomicI64::new(0);
+        let requested_at = loop {
+            let last = LAST.load(Ordering::SeqCst);
+            let next = now_ms().max(last + 1);
+            if LAST
+                .compare_exchange(last, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                break next;
+            }
+        };
+        self.conn.execute(
+            "INSERT OR REPLACE INTO chat_project_moves (session_id, name, path, requested_at, proposal_id, scratch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![session_id, name, path, requested_at, proposal, scratch],
+        )?;
+        Ok(requested_at)
+    }
+
+    pub fn chat_project_move(&self, session_id: &str) -> Result<Option<ChatProjectMove>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT name, path, {} FROM chat_project_moves WHERE session_id = ?1",
+                    self.project_move_cols()?
+                ),
+                params![session_id],
+                ChatProjectMove::from_row,
+            )
+            .optional()?)
+    }
+
+    fn project_move_cols(&self) -> Result<&'static str> {
+        Ok(if self.has_column("chat_project_moves", "scratch")? {
+            "proposal_id, requested_at, scratch"
+        } else {
+            "NULL, requested_at, NULL"
+        })
+    }
+
+    pub fn chat_project_move_sessions(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT session_id FROM chat_project_moves")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn take_chat_project_move(
+        &self,
+        session_id: &str,
+        requested_at: Option<i64>,
+    ) -> Result<Option<ChatProjectMove>> {
+        let mut stmt = self.conn.prepare(
+            "DELETE FROM chat_project_moves WHERE session_id = ?1 AND (?2 IS NULL OR requested_at = ?2)
+             RETURNING name, path, proposal_id, requested_at, scratch",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id, requested_at], ChatProjectMove::from_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().next())
+    }
+
+    pub fn create_local_project_for_chats(
+        &self,
+        p: &LocalProject,
+        session_ids: &[String],
+    ) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        insert_local_project(&tx, p)?;
+        for id in session_ids {
+            tx.execute(
+                "UPDATE chat_sessions SET project_id = ?2 WHERE id = ?1",
+                params![id, p.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_chat_session(&self, id: &str) -> Result<()> {
         let tx = self.begin_immediate()?;
         let has_children: bool = tx.query_row(
@@ -3008,6 +4877,10 @@ impl Store {
             "DELETE FROM chat_queued_messages WHERE session_id = ?1",
             params![id],
         )?;
+        tx.execute(
+            "DELETE FROM chat_limit_timer_stops WHERE session_id = ?1",
+            params![id],
+        )?;
         tx.execute("DELETE FROM chat_turns WHERE session_id = ?1", params![id])?;
         tx.execute(
             "DELETE FROM chat_messages WHERE session_id = ?1",
@@ -3019,7 +4892,6 @@ impl Store {
         Ok(())
     }
 
-    /// Attachment file names that image parts of matching messages show; only user messages carry them.
     fn chat_attachment_names_where(
         &self,
         filter: &'static str,
@@ -3037,7 +4909,6 @@ impl Store {
         Ok(names)
     }
 
-    /// Best effort once the rows are gone; the periodic sweep retries what is left.
     fn remove_unreferenced_chat_attachments(&self, names: std::collections::HashSet<String>) {
         if names.is_empty() {
             return;
@@ -3051,49 +4922,43 @@ impl Store {
         let dir = self.data_dir.join(crate::local::chat::ATTACHMENTS_DIR);
         for name in names.difference(&referenced) {
             if crate::local::chat::is_attachment_name(name) {
-                let _ = std::fs::remove_file(dir.join(name));
+                remove_attachment(&dir, name);
             }
         }
     }
 
-    /// Keeps any dashboard from starting a data-dir move until dropped; `None` while a move holds or claims it.
-    fn hold_off_data_dir_move(&self) -> Result<Option<std::fs::File>> {
+    fn hold_off_data_dir_move(&self) -> Result<Option<crate::file_lock::FileLock>> {
         if self.data_dir_move_claimed()? {
             return Ok(None);
         }
-        // A move takes this lock exclusively before claiming its lease.
         let hold = open_lifecycle_lock_at(&self.data_dir_move_lock_path)?.into_inner();
         match hold.try_lock_shared() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
+        let hold = crate::file_lock::FileLock::new(hold);
         Ok((!self.data_dir_move_lease_exists()?).then_some(hold))
     }
 
-    /// Remove attachment files no message shows; returns whether the budget ran out first.
     pub(crate) fn cleanup_orphaned_chat_attachments(&self) -> Result<bool> {
         self.cleanup_orphaned_chat_attachments_within(ORPHAN_PASS_BUDGET)
     }
 
-    /// The budget starts at the first removal, so every pass makes progress; removed files leave the listing.
     fn cleanup_orphaned_chat_attachments_within(&self, budget: Duration) -> Result<bool> {
         let Some(_move_hold) = self.hold_off_data_dir_move()? else {
             return Ok(false);
         };
-        let entries =
-            match std::fs::read_dir(self.data_dir.join(crate::local::chat::ATTACHMENTS_DIR)) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(error.into()),
-            };
+        let dir = self.data_dir.join(crate::local::chat::ATTACHMENTS_DIR);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
         let mut started = None;
         let mut referenced = None;
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let settled = entry.metadata().ok().filter(|metadata| {
+        for (name, path) in entries.flatten().flat_map(attachment_files) {
+            let settled = std::fs::symlink_metadata(&path).ok().filter(|metadata| {
                 metadata.is_file()
                     && metadata
                         .modified()
@@ -3110,8 +4975,7 @@ impl Store {
                 continue;
             }
             let started = *started.get_or_insert_with(std::time::Instant::now);
-            // A file that cannot be removed is retried next pass without stalling the rest.
-            let _ = std::fs::remove_file(entry.path());
+            remove_attachment(&dir, &name);
             if started.elapsed() >= budget {
                 return Ok(true);
             }
@@ -3119,7 +4983,6 @@ impl Store {
         Ok(false)
     }
 
-    /// Reclaim orx-launched agent history no chat records; returns whether the budget ran out first.
     pub(crate) fn cleanup_orphaned_native_sessions(&self) -> Result<bool> {
         let Some(_move_hold) = self.hold_off_data_dir_move()? else {
             return Ok(false);
@@ -3132,7 +4995,6 @@ impl Store {
         )
     }
 
-    /// Every native id recorded by chats other than `chat_ids`.
     pub fn native_ids_outside(
         &self,
         chat_ids: &[String],
@@ -3155,18 +5017,70 @@ impl Store {
         Ok(ids)
     }
 
-    /// `None` clears it, which a fork of the session's very first turn needs:
-    /// that turn ran with no harness session to resume from.
     pub fn set_chat_session_native_id(&self, id: &str, native_id: Option<&str>) -> Result<()> {
+        self.set_chat_session_native_fork(id, native_id, None)
+    }
+
+    pub fn set_chat_session_native_fork(
+        &self,
+        id: &str,
+        native_id: Option<&str>,
+        fork_at: Option<&str>,
+    ) -> Result<()> {
         self.conn.execute(
-            "UPDATE chat_sessions SET native_session_id = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, native_id, now_ms()],
+            "UPDATE chat_sessions SET native_session_id = ?2, native_fork_at = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![id, native_id, fork_at, now_ms()],
         )?;
         Ok(())
     }
 
-    /// Deliberately leaves `updated_at` alone: paging between forks is not
-    /// activity, and would otherwise reorder the Recents list.
+    pub fn switch_chat_agent(
+        &self,
+        id: &str,
+        agent: &StoredAgentSelection,
+        native_id: Option<&str>,
+        fork_at: Option<&str>,
+        marker: &StoredChatMessage,
+        plan_mode: bool,
+    ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        tx.execute(
+            "UPDATE chat_messages SET native_harness = (SELECT harness FROM chat_sessions WHERE id = ?1)
+             WHERE session_id = ?1 AND native_harness IS NULL
+               AND (role = 'user' OR base_native_session_id IS NOT NULL OR result_native_session_id IS NOT NULL)",
+            [id],
+        )?;
+        upsert_chat_message_with(&tx, marker)?;
+        tx.execute(
+            "UPDATE chat_sessions SET harness = ?2, model = ?3, service_tier = ?4,
+             permission_mode = ?5, reasoning_level = ?6, native_session_id = ?7,
+             context_usage_json = NULL, active_leaf_id = ?8,
+             plan_mode = ?9,
+             plan_reset_pending = (?2 = 'codex' AND ?7 IS NOT NULL AND NOT ?9),
+             updated_at = ?10, native_fork_at = ?11, profile_id = ?12 WHERE id = ?1",
+            params![
+                id,
+                agent.harness,
+                agent.model,
+                agent.service_tier,
+                agent.permission_mode,
+                agent.reasoning_level,
+                native_id,
+                marker.id,
+                plan_mode,
+                now_ms(),
+                fork_at,
+                agent.profile,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_chat_session_active_leaf(&self, id: &str, leaf_id: Option<&str>) -> Result<()> {
         self.conn.execute(
             "UPDATE chat_sessions SET active_leaf_id = ?2 WHERE id = ?1",
@@ -3195,10 +5109,6 @@ impl Store {
         Ok(())
     }
 
-    /// Persist the latest context-window usage (serialized `ContextUsage`).
-    /// Does not bump `updated_at` — usage is a passive by-product of a turn that
-    /// already bumped it, and re-ordering the session on every token report would
-    /// be noise.
     pub fn set_chat_session_context_usage(&self, id: &str, json: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE chat_sessions SET context_usage_json = ?2 WHERE id = ?1",
@@ -3207,32 +5117,15 @@ impl Store {
         Ok(())
     }
 
-    /// The session bound to an agent's own chat, if one was already adopted.
     pub fn chat_session_for_native_id(&self, native_id: &str) -> Result<Option<StoredChatSession>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {CHAT_SESSION_COLS} FROM chat_sessions WHERE native_session_id = ?1
+             OR id IN (SELECT session_id FROM chat_messages
+                 WHERE base_native_session_id = ?1 OR result_native_session_id = ?1)
              ORDER BY created_at LIMIT 1"
         ))?;
         let mut rows = stmt.query_map(params![native_id], row_to_chat_session)?;
         Ok(rows.next().transpose()?)
-    }
-
-    /// Native ids orx already has a session for, so the `/resume` picker can
-    /// offer each of the agent's own chats exactly once.
-    pub fn native_session_ids(&self) -> Result<std::collections::HashSet<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT native_session_id FROM chat_sessions WHERE native_session_id IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        Ok(rows.flatten().collect())
-    }
-
-    pub fn set_chat_session_autonomy(&self, id: &str, autonomy: Autonomy) -> Result<()> {
-        self.conn.execute(
-            "UPDATE chat_sessions SET autonomy = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, autonomy.id(), now_ms()],
-        )?;
-        Ok(())
     }
 
     pub fn set_chat_session_goal(&self, id: &str, goal: Option<&str>) -> Result<()> {
@@ -3243,8 +5136,6 @@ impl Store {
         Ok(())
     }
 
-    /// Cleared after a compaction: the pre-compaction total would otherwise be
-    /// inherited by the next turn and keep the meter pinned high.
     pub fn clear_chat_session_context_usage(&self, id: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE chat_sessions SET context_usage_json = NULL WHERE id = ?1",
@@ -3320,8 +5211,6 @@ impl Store {
         Ok(())
     }
 
-    /// Archive/unarchive. Doesn't bump `updated_at`, so the session keeps its
-    /// place in the recency ordering when it comes back.
     pub fn set_chat_session_archived(&self, id: &str, archived: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE chat_sessions SET archived = ?2 WHERE id = ?1",
@@ -3330,9 +5219,6 @@ impl Store {
         Ok(())
     }
 
-    /// Unconditional title write. `source` records who wrote it — see
-    /// [`StoredChatSession::title_source`] for the vocabulary — which is what
-    /// later lets auto-titling tell a placeholder from a title worth keeping.
     pub fn set_chat_session_title(&self, id: &str, title: &str, source: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE chat_sessions SET title = ?2, title_source = ?3, updated_at = ?4 WHERE id = ?1",
@@ -3341,11 +5227,6 @@ impl Store {
         Ok(())
     }
 
-    /// Adopt a generated title only while the title is still unset or the
-    /// first-line placeholder. Atomic check-and-set: a user Rename (`'user'`)
-    /// and a legacy row (NULL source with a non-blank title) are never
-    /// overwritten, and a session that already has a `'generated'` title is
-    /// never re-titled. Returns true if a row was written.
     pub fn set_chat_session_title_if_placeholder(&self, id: &str, title: &str) -> Result<bool> {
         let n = self.conn.execute(
             "UPDATE chat_sessions SET title = ?2, title_source = 'generated', updated_at = ?3 \
@@ -3363,22 +5244,24 @@ impl Store {
         Ok(())
     }
 
-    /// Insert or replace a message's parts — assistant messages are rewritten
-    /// as their parts stream in.
     pub fn upsert_chat_message(&self, m: &StoredChatMessage) -> Result<()> {
         upsert_chat_message_with(&self.conn, m)
     }
 
-    /// Persist a message on the session's active branch and report its parent.
-    /// `m.parent_id` is derived from the session's leaf, not read. Immediate: a
-    /// torn read-leaf/append would make a permission card and its own reply
-    /// siblings, hiding one of them.
     pub fn upsert_chat_message_on_branch(&self, m: &StoredChatMessage) -> Result<Option<String>> {
+        self.upsert_chat_message_with_checkpoint(m, TurnCheckpointWrite::Keep)
+    }
+
+    pub fn upsert_chat_message_with_checkpoint(
+        &self,
+        m: &StoredChatMessage,
+        checkpoint: TurnCheckpointWrite<'_>,
+    ) -> Result<Option<String>> {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        // Outer None = no such row yet; inner None = a row that is a branch root.
+        write_turn_checkpoint(&tx, checkpoint)?;
         let known: Option<Option<String>> = tx
             .query_row(
                 "SELECT parent_id FROM chat_messages WHERE id = ?1",
@@ -3412,6 +5295,21 @@ impl Store {
         }
         tx.commit()?;
         Ok(parent)
+    }
+
+    pub fn reattach_root_recovery_cards(&self) -> Result<()> {
+        self.conn.execute(
+            r#"UPDATE chat_messages AS m SET parent_id = (
+                   SELECT p.id FROM chat_messages p
+                   WHERE p.session_id = m.session_id
+                     AND (p.created_at, p.rowid) < (m.created_at, m.rowid)
+                   ORDER BY p.created_at DESC, p.rowid DESC LIMIT 1
+               )
+               WHERE m.parent_id IS NULL AND m.role = 'assistant'
+                 AND instr(m.parts_json, '"id":"turn-recovery"') > 0"#,
+            [],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_chat_recovery_message_if_actionable(
@@ -3450,20 +5348,11 @@ impl Store {
         Ok(actionable)
     }
 
-    /// Admit one user turn and its transcript bubble as one durable operation.
-    /// The `(session_id, client_turn_id)` pair is the browser-to-server
-    /// idempotency key. A duplicate with the same request hash returns the
-    /// existing row; a different payload is rejected without changing either
-    /// the transcript or the turn.
-    pub fn admit_chat_turn(
-        &self,
+    pub(crate) fn append_chat_turn(
+        tx: &rusqlite::Transaction<'_>,
         user_message: Option<&StoredChatMessage>,
         turn: &StoredChatTurn,
     ) -> Result<ChatTurnAdmission> {
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.conn,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
         let session_exists = tx
             .query_row(
                 "SELECT 1 FROM chat_sessions WHERE id = ?1",
@@ -3486,7 +5375,6 @@ impl Store {
             )
             .optional()?;
         if let Some(existing) = existing {
-            tx.commit()?;
             return Ok(if existing.request_hash == turn.request_hash {
                 ChatTurnAdmission::Existing(Box::new(existing))
             } else {
@@ -3499,15 +5387,16 @@ impl Store {
             |row| row.get(0),
         )?;
         if steer_exists {
-            tx.commit()?;
             return Ok(ChatTurnAdmission::Conflict);
         }
         if let Some(message) = user_message {
             tx.execute(
                 "INSERT INTO chat_messages
                  (id, session_id, role, parts_json, created_at, parent_id,
-                  base_native_session_id, result_native_session_id, completed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                  base_native_session_id, result_native_session_id, completed_at, native_harness)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                         COALESCE(?10, (SELECT harness FROM chat_sessions WHERE id = ?2
+                             AND (?7 IS NOT NULL OR ?8 IS NOT NULL))))",
                 params![
                     message.id,
                     message.session_id,
@@ -3518,6 +5407,7 @@ impl Store {
                     message.base_native_session_id,
                     message.result_native_session_id,
                     message.completed_at,
+                    message.native_harness,
                 ],
             )?;
             tx.execute(
@@ -3530,9 +5420,9 @@ impl Store {
              (id, session_id, user_message_id, assistant_message_id, client_turn_id,
               request_hash, prepared_input, settings_json, state, delivery_state,
               attempt_count, next_retry_at, error_kind, error_message, recovery_action,
-              recovered_by_turn_id, created_at, updated_at)
+              recovered_by_turn_id, created_at, updated_at, flag_input)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18)",
+                     ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 turn.id,
                 turn.session_id,
@@ -3552,9 +5442,9 @@ impl Store {
                 turn.recovered_by_turn_id,
                 turn.created_at,
                 turn.updated_at,
+                turn.flag_input,
             ],
         )?;
-        tx.commit()?;
         Ok(ChatTurnAdmission::Inserted)
     }
 
@@ -3566,6 +5456,48 @@ impl Store {
                     "SELECT {CHAT_TURN_COLS} FROM chat_turns WHERE id = ?1 AND session_id = ?2"
                 ),
                 params![turn_id, session_id],
+                row_to_chat_turn,
+            )
+            .optional()?)
+    }
+
+    pub fn chat_turn_for_user_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Option<StoredChatTurn>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {CHAT_TURN_COLS} FROM chat_turns
+                     WHERE session_id = ?1 AND user_message_id = ?2
+                     ORDER BY created_at, rowid LIMIT 1"
+                ),
+                params![session_id, message_id],
+                row_to_chat_turn,
+            )
+            .optional()?)
+    }
+
+    pub fn recent_chat_turns(&self, session_id: &str, limit: usize) -> Result<Vec<StoredChatTurn>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CHAT_TURN_COLS} FROM chat_turns WHERE session_id = ?1
+             ORDER BY created_at DESC, rowid DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![session_id, limit as i64], row_to_chat_turn)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn latest_chat_turn(&self, session_id: &str) -> Result<Option<StoredChatTurn>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {CHAT_TURN_COLS} FROM chat_turns WHERE session_id = ?1
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1"
+                ),
+                params![session_id],
                 row_to_chat_turn,
             )
             .optional()?)
@@ -3693,6 +5625,23 @@ impl Store {
         Ok(())
     }
 
+    pub fn consume_queued_steer_message(&self, id: &str) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO chat_steer_receipts (session_id, client_turn_id, request_hash, delivered)
+             SELECT session_id, client_turn_id, request_hash, 1
+             FROM chat_queued_messages
+             WHERE id = ?1",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM chat_queued_messages WHERE id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn delete_queued_chat_messages_for_session(&self, session_id: &str) -> Result<()> {
         self.conn.execute(
             "DELETE FROM chat_queued_messages WHERE session_id = ?1",
@@ -3749,30 +5698,51 @@ impl Store {
         attempt_count: i64,
         next_retry_at: Option<i64>,
     ) -> Result<()> {
-        self.conn.execute(
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.begin_immediate())
+            .transpose()?;
+        let now = now_ms();
+        let changed = self.conn.execute(
             "UPDATE chat_turns SET state = ?2, delivery_state = ?3, attempt_count = ?4,
                  next_retry_at = ?5, updated_at = ?6
              WHERE id = ?1 AND state IN ('preparing', 'retrying', 'running')",
-            params![
-                id,
-                state,
-                delivery_state,
-                attempt_count,
-                next_retry_at,
-                now_ms()
-            ],
+            params![id, state, delivery_state, attempt_count, next_retry_at, now],
         )?;
+        let accepted = changed != 0 && state == "running" && delivery_state == "accepted";
+        if accepted {
+            self.confirm_flag_wake_delivery(id, now)?;
+        }
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        if accepted {
+            crate::commands::up::api_v2::flag_turn_changed(self, id);
+        }
         Ok(())
     }
 
     pub fn complete_chat_turn(&self, id: &str) -> Result<bool> {
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.begin_immediate())
+            .transpose()?;
+        let now = now_ms();
         let changed = self.conn.execute(
-            "UPDATE chat_turns SET state = 'completed', next_retry_at = NULL,
+            "UPDATE chat_turns SET state = 'completed', delivery_state = 'accepted', next_retry_at = NULL,
                  error_kind = NULL, error_message = NULL, recovery_action = NULL,
                  updated_at = ?2 WHERE id = ?1
                    AND state IN ('preparing', 'retrying', 'running')",
-            params![id, now_ms()],
+            params![id, now],
         )?;
+        if changed != 0 {
+            self.confirm_flag_wake_delivery(id, now)?;
+        }
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
         Ok(changed > 0)
     }
 
@@ -3812,8 +5782,6 @@ impl Store {
         Ok(())
     }
 
-    /// Claim a terminal recovery action exactly once. `Retry` reuses this row;
-    /// `Continue` records the newly-created recovery turn after admission.
     pub fn mark_chat_turn_recovered(&self, id: &str, recovered_by: &str) -> Result<bool> {
         let changed = self.conn.execute(
             "UPDATE chat_turns SET recovered_by_turn_id = ?2, recovery_action = NULL,
@@ -3830,7 +5798,7 @@ impl Store {
         recovered_by: &str,
         message: &StoredChatMessage,
     ) -> Result<bool> {
-        let transaction = self.conn.unchecked_transaction()?;
+        let transaction = self.begin_immediate()?;
         let changed = transaction.execute(
             "UPDATE chat_turns SET recovered_by_turn_id = ?2, recovery_action = NULL,
                  updated_at = ?3
@@ -3845,7 +5813,7 @@ impl Store {
     }
 
     pub fn reset_chat_turn_for_retry(&self, id: &str, started_at: i64) -> Result<bool> {
-        let transaction = self.conn.unchecked_transaction()?;
+        let transaction = self.begin_immediate()?;
         let changed = transaction.execute(
             "UPDATE chat_turns SET state = 'preparing', delivery_state = 'not_sent',
                  attempt_count = 0, next_retry_at = NULL, error_kind = NULL,
@@ -3882,7 +5850,7 @@ impl Store {
         plan_state: Option<(bool, bool)>,
         reasoning_level: Option<&str>,
     ) -> Result<()> {
-        let transaction = self.conn.unchecked_transaction()?;
+        let transaction = self.begin_immediate()?;
         let (plan_mode, plan_reset_pending) = plan_state
             .map(|(mode, reset)| (Some(mode), Some(reset)))
             .unwrap_or((None, None));
@@ -3908,28 +5876,58 @@ impl Store {
         Ok(())
     }
 
-    /// On server startup no in-flight task survives. Convert unfinished rows
-    /// into explicit, user-recoverable terminal states without replaying them.
-    pub fn reconcile_unfinished_chat_turns(&self) -> Result<Vec<StoredChatTurn>> {
-        // Sub-agent usage outliving its parent turn: its native connection died with the server.
-        self.finalize_usage_turns("codex-late:", "cancelled")?;
-        self.reconcile_unfinished_chat_turns_inner(true)
+    pub fn fail_chat_turn_for_quit(&self, turn_id: &str) -> Result<()> {
+        self.conn.execute(
+            &format!(
+                "UPDATE chat_turns
+                 SET state = 'failed', error_kind = '{QUIT_ERROR_KIND}',
+                     error_message = 'OpenResearch quit before this turn finished.',
+                     recovery_action = {RECOVERY_ACTION_SQL},
+                     next_retry_at = NULL, updated_at = ?1
+                 WHERE state IN ('preparing', 'retrying', 'running')
+                   AND id = ?2"
+            ),
+            params![now_ms(), turn_id],
+        )?;
+        Ok(())
     }
 
-    pub fn reconcile_expired_unfinished_chat_turns(&self) -> Result<Vec<StoredChatTurn>> {
-        self.reconcile_unfinished_chat_turns_inner(false)
+    pub fn chat_turns_to_resume(&self) -> Result<Vec<StoredChatTurn>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {CHAT_TURN_COLS} FROM chat_turns
+             WHERE state = 'failed' AND error_kind = '{QUIT_ERROR_KIND}'
+               AND recovery_action IS NOT NULL AND recovered_by_turn_id IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM chat_turns later
+                 WHERE later.session_id = chat_turns.session_id
+                   AND (later.created_at, later.rowid) > (chat_turns.created_at, chat_turns.rowid)
+               )
+             ORDER BY created_at ASC"
+        ))?;
+        let rows = stmt.query_map([], row_to_chat_turn)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn reconcile_unfinished_chat_turns(&self) -> Result<Vec<StoredChatTurn>> {
+        self.finalize_usage_turns("codex-late:", "cancelled")?;
+        self.reconcile_unfinished_chat_turns_inner(true, &[])
+    }
+
+    pub fn reconcile_expired_unfinished_chat_turns(
+        &self,
+        held: &[String],
+    ) -> Result<Vec<StoredChatTurn>> {
+        self.reconcile_unfinished_chat_turns_inner(false, held)
     }
 
     fn reconcile_unfinished_chat_turns_inner(
         &self,
         include_existing_failures: bool,
+        held: &[String],
     ) -> Result<Vec<StoredChatTurn>> {
         let now = now_ms();
-        let transaction = self.conn.unchecked_transaction()?;
-        transaction.execute(
-            "DELETE FROM chat_turn_leases WHERE heartbeat_at < ?1",
-            params![now - CHAT_TURN_LEASE_TTL_MS],
-        )?;
+        let transaction = self.begin_immediate()?;
+        expire_turn_leases(&transaction, held)?;
         let newly_reconciled = {
             let mut statement = transaction.prepare(
                 "SELECT id FROM chat_turns
@@ -3943,19 +5941,21 @@ impl Store {
             rows.collect::<std::result::Result<std::collections::HashSet<_>, _>>()?
         };
         transaction.execute(
-            "UPDATE chat_turns
-             SET state = 'failed', error_kind = 'server_restarted',
-                 error_message = 'ORX restarted before this turn finished',
-                 recovery_action = CASE
-                   WHEN delivery_state IN ('not_sent', 'rejected') THEN 'retry'
-                   ELSE 'continue'
-                 END,
-                 next_retry_at = NULL, updated_at = ?1
-             WHERE state IN ('preparing', 'retrying', 'running')
-               AND NOT EXISTS (
-                 SELECT 1 FROM chat_turn_leases
-                 WHERE chat_turn_leases.chat_session_id = chat_turns.session_id
-               )",
+            &format!(
+                "UPDATE chat_turns
+                 SET state = 'failed',
+                     error_kind = CASE WHEN {RESTART_RETRY_SQL}
+                         THEN 'server_quit' ELSE 'server_restarted' END,
+                     restart_retried = restart_retried OR ({RESTART_RETRY_SQL}),
+                     error_message = 'OpenResearch restarted before this turn finished.',
+                     recovery_action = {RECOVERY_ACTION_SQL},
+                     next_retry_at = NULL, updated_at = ?1
+                 WHERE state IN ('preparing', 'retrying', 'running')
+                   AND NOT EXISTS (
+                     SELECT 1 FROM chat_turn_leases
+                     WHERE chat_turn_leases.chat_session_id = chat_turns.session_id
+                   )"
+            ),
             params![now],
         )?;
         transaction.commit()?;
@@ -3979,14 +5979,37 @@ impl Store {
     }
 
     pub fn list_chat_messages(&self, session_id: &str) -> Result<Vec<StoredChatMessage>> {
+        self.list_chat_messages_since(session_id, i64::MIN)
+    }
+
+    pub fn unconfirmed_chat_replies(
+        &self,
+        session_id: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut query = self.conn.prepare(
+            "SELECT assistant_message_id FROM chat_turns WHERE session_id = ?1
+             AND state != 'completed' AND delivery_state != 'accepted'",
+        )?;
+        let replies = query
+            .query_map([session_id], |row| row.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(replies)
+    }
+
+    pub fn list_chat_messages_since(
+        &self,
+        session_id: &str,
+        since: i64,
+    ) -> Result<Vec<StoredChatMessage>> {
         let mut stmt = self.conn.prepare(
             // rowid tiebreak: a user message and its reply can share a millisecond.
             "SELECT id, session_id, role, parts_json, created_at, parent_id,
-                    base_native_session_id, result_native_session_id, completed_at
+                    base_native_session_id, result_native_session_id, completed_at, native_harness,
+                    result_native_message_id
              FROM chat_messages
-             WHERE session_id = ?1 ORDER BY created_at ASC, rowid ASC",
+             WHERE session_id = ?1 AND created_at >= ?2 ORDER BY created_at ASC, rowid ASC",
         )?;
-        let rows = stmt.query_map(params![session_id], |row| {
+        let rows = stmt.query_map(params![session_id, since], |row| {
             Ok(StoredChatMessage {
                 id: row.get(0)?,
                 session_id: row.get(1)?,
@@ -3997,6 +6020,8 @@ impl Store {
                 parent_id: row.get(5)?,
                 base_native_session_id: row.get(6)?,
                 result_native_session_id: row.get(7)?,
+                native_harness: row.get(9)?,
+                result_native_message_id: row.get(10)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -4010,14 +6035,24 @@ impl Store {
         )?)
     }
 
-    /// A single chat message by id (used to reconcile a message's persisted
-    /// state against an in-memory copy mid-turn). `None` if it doesn't exist.
+    pub fn chat_message_ids_with_prefix(&self, hex: &str) -> Result<Vec<String>> {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM chat_messages WHERE id GLOB ?1 LIMIT 2")?;
+        let rows = stmt.query_map([format!("msg_{hex}*")], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub fn get_chat_message(&self, id: &str) -> Result<Option<StoredChatMessage>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT id, session_id, role, parts_json, created_at, parent_id,
-                        base_native_session_id, result_native_session_id, completed_at
+                        base_native_session_id, result_native_session_id, completed_at, native_harness,
+                        result_native_message_id
                  FROM chat_messages WHERE id = ?1",
                 params![id],
                 |row| {
@@ -4031,13 +6066,14 @@ impl Store {
                         parent_id: row.get(5)?,
                         base_native_session_id: row.get(6)?,
                         result_native_session_id: row.get(7)?,
+                        native_harness: row.get(9)?,
+                        result_native_message_id: row.get(10)?,
                     })
                 },
             )
             .optional()?)
     }
 
-    /// The Overleaf project a `.tex` in this project pushes to, if one is linked.
     pub fn overleaf_link(&self, project_id: &str, tex_path: &str) -> Result<Option<OverleafLink>> {
         Ok(self
             .conn
@@ -4052,10 +6088,6 @@ impl Store {
                         host: row.get(1)?,
                         head: row.get(2)?,
                         root: row.get(4)?,
-                        // A baseline that will not parse is one we cannot trust
-                        // to say who changed what; empty makes the next sync
-                        // treat every difference as a conflict rather than
-                        // guess a direction.
                         baseline: serde_json::from_str(&baseline).unwrap_or_default(),
                     })
                 },
@@ -4147,23 +6179,12 @@ impl Store {
     }
 }
 
-/// The Overleaf project one `.tex` file pushes to. Per file, not per project:
-/// a checkout can hold a paper and a rebuttal, and they are different Overleaf
-/// projects.
 #[derive(Debug, Clone)]
 pub struct OverleafLink {
     pub overleaf_project_id: String,
-    /// `www.overleaf.com`, or a Server Pro site.
     pub host: String,
-    /// Overleaf's HEAD at the last sync. A poll that sees the same sha knows
-    /// nothing moved there, and can skip the clone.
     pub head: String,
-    /// What both sides agreed on at the last sync (path to content hash) — the
-    /// only thing that gives a later difference a direction.
     pub baseline: std::collections::BTreeMap<String, String>,
-    /// The checkout the baseline was taken from. A session worktree and the hub
-    /// clone hold different copies of the same path, and an agreement made
-    /// against one says nothing about the other.
     pub root: String,
 }
 
@@ -4176,9 +6197,6 @@ impl OverleafLink {
     }
 }
 
-/// Most recent preflight result per ssh host alias (Settings → Compute → SSH).
-/// Serializes to the wire shape the UI's `SshPreflight` type expects; `host`
-/// is the row key only (the API embeds results under their host entry).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SshHostTest {
@@ -4188,72 +6206,152 @@ pub struct SshHostTest {
     pub tools_found: bool,
     pub missing_tools: Vec<String>,
     pub error: Option<String>,
-    /// Unix millis.
     pub tested_at: i64,
 }
 
-/// One chat thread with a harness. `native_session_id` is the harness's own
-/// session/rollout id (set after the first turn for CLIs that mint it lazily).
 #[derive(Debug, Clone)]
 pub struct StoredChatSession {
+    pub profile_id: Option<String>,
     pub id: String,
     pub project_id: String,
     pub harness: String,
     pub native_session_id: Option<String>,
+    pub native_fork_at: Option<String>,
     pub title: Option<String>,
-    /// Who wrote `title`: `"fallback"` (first-line placeholder), `"generated"`
-    /// (harness auto-title), `"user"` (explicitly chosen — a rename, or an
-    /// agent's `orx agent spawn --title`, neither of which auto-titling may
-    /// overwrite). NULL on legacy rows, which the conditional setter treats as
-    /// "unknown, don't overwrite".
     pub title_source: Option<String>,
     pub model: Option<String>,
-    /// Codex processing tier (`"default"` or `"priority"`); None uses CLI configuration.
     pub service_tier: Option<String>,
-    /// Permission-mode wire id (`"auto"` / `"plan"` / …); None = harness default.
     pub permission_mode: Option<String>,
-    /// Independent Plan state for Codex/OpenCode. Claude keeps Plan in
-    /// `permission_mode`, matching its native permission-mode model.
     pub plan_mode: bool,
     /// Codex must send one `collaborationMode: default` after leaving Plan;
     /// persisted so a restart cannot strand the native thread in Plan.
     pub plan_reset_pending: bool,
-    /// Reasoning-level wire id (`"low"` / `"medium"` / `"high"`); None = default.
     pub reasoning_level: Option<String>,
-    /// Hidden from the default Recents list, but fully intact and resumable.
     pub archived: bool,
-    /// Serialized `ContextUsage` for the latest turn; None until first reported.
     pub context_usage_json: Option<String>,
-    /// Hidden context prepended only when a seeded transcript starts its first
-    /// real native harness session. Never serialized to the UI.
     pub bootstrap_context: Option<String>,
-    /// What the user asked the agent to keep working toward (`/goal`), carried
-    /// into every turn until they clear it.
     pub goal: Option<String>,
-    /// Research autonomy level id (`crate::local::autonomy`); `None` is the default.
-    pub autonomy: Option<String>,
-    /// Tip of the branch the UI is currently showing. Forked turns make the
-    /// transcript a tree; this picks which path through it is live.
     pub active_leaf_id: Option<String>,
-    /// Session that spawned this one with `orx agent spawn`. `None` for
-    /// sessions the user started from the dashboard.
-    /// Chat this side chat branched from. Side chats share that chat's
-    /// worktree, stay out of history, and are deleted with it.
     pub side_parent_session_id: Option<String>,
-    /// Parent branch tip captured when this side chat was created.
     pub side_parent_leaf_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredAgentSelection {
+    pub profile: Option<String>,
     pub harness: String,
     pub model: Option<String>,
     pub service_tier: Option<String>,
     pub permission_mode: Option<String>,
     pub reasoning_level: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<ComputeDefault>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<StoredAgentSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_lit_sources: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "SlurmDefaults::is_empty")]
+    pub slurm: SlurmDefaults,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k8s_namespace: Option<String>,
+    /// Fields from a newer orx, kept across this version's saves.
+    #[serde(flatten)]
+    unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SlurmDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qos: Option<String>,
+}
+
+impl SlurmDefaults {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputeDefault {
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flavor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RunBannerLevel {
+    Line,
+    Strip,
+}
+
+impl RunBannerLevel {
+    pub fn parse(level: &str) -> Option<Self> {
+        match level {
+            "line" => Some(Self::Line),
+            "strip" => Some(Self::Strip),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Line => "line",
+            Self::Strip => "strip",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunDismissal {
+    Dismissed,
+    NotAssociated,
+    Refused(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatProjectMove {
+    pub name: String,
+    pub path: String,
+    pub proposal: Option<String>,
+    pub requested_at: i64,
+    pub scratch: Option<bool>,
+}
+
+impl ChatProjectMove {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            name: row.get(0)?,
+            path: row.get(1)?,
+            proposal: row.get(2)?,
+            requested_at: row.get(3)?,
+            scratch: row.get(4)?,
+        })
+    }
+}
+
+pub struct StoredChatShownRun {
+    pub session_id: String,
+    pub run: StoredRun,
+    pub experiment_name: Option<String>,
+    pub experiment_slug: String,
+    pub run_no: i64,
+    pub run_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -4263,12 +6361,24 @@ pub struct StoredUiState {
     pub tour_completed: bool,
     pub preferred_agent: Option<StoredAgentSelection>,
     pub workspace: Option<GlobalWorkspaceState>,
-    pub preferred_autonomy: Option<Autonomy>,
+    pub nested_delegation: bool,
+    pub opencode_free_models: bool,
+    pub opencode_review_model: Option<String>,
+    pub favorite_models: Vec<String>,
+    pub hidden_models: Vec<String>,
+    pub hidden_agents: Vec<String>,
+    pub model_section_order: Vec<String>,
+    pub collapsed_model_sections: Vec<String>,
+    pub model_sightings: Option<serde_json::Value>,
+    pub run_banner: RunBannerLevel,
+    pub run_watching: bool,
+    pub seen_nudges: Vec<String>,
+    pub created_at: Option<i64>,
+    pub status_for_new_chats: bool,
+    pub machine_icon: Option<serde_json::Value>,
+    pub machine_names: std::collections::BTreeMap<String, String>,
 }
 
-/// Normalized transcript entry; `parts_json` is the wire-format parts array
-/// the UI renders (orx is the system of record for transcripts, not the
-/// harness's own storage).
 #[derive(Debug, Clone)]
 pub struct StoredChatMessage {
     pub id: String,
@@ -4277,32 +6387,77 @@ pub struct StoredChatMessage {
     pub parts_json: String,
     pub created_at: i64,
     pub completed_at: Option<i64>,
-    /// Message this one follows on its branch. NULL only for a branch root.
     pub parent_id: Option<String>,
-    /// Harness session id current *before* this turn ran. Re-sampling a turn
-    /// resumes from it, so a fork branches the harness's own history instead of
-    /// appending onto the sibling's.
     pub base_native_session_id: Option<String>,
-    /// Harness session id this turn ended at, recorded on the assistant reply.
-    /// Selecting a branch restores it, so the next message continues the branch
-    /// on screen rather than whichever fork ran most recently.
     pub result_native_session_id: Option<String>,
+    pub result_native_message_id: Option<String>,
+    pub native_harness: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTurnCheckpoint {
+    pub keep_id: String,
+    pub offset: u64,
+    pub state_json: String,
+}
+
+pub enum TurnCheckpointWrite<'a> {
+    Keep,
+    Set {
+        turn_id: &'a str,
+        keep_id: &'a str,
+        offset: u64,
+        state_json: &'a str,
+    },
+    Clear {
+        turn_id: &'a str,
+    },
+}
+
+fn write_turn_checkpoint(conn: &Connection, checkpoint: TurnCheckpointWrite<'_>) -> Result<()> {
+    match checkpoint {
+        TurnCheckpointWrite::Keep => {}
+        TurnCheckpointWrite::Set {
+            turn_id,
+            keep_id,
+            offset,
+            state_json,
+        } => {
+            conn.execute(
+                "INSERT INTO chat_turn_checkpoints (turn_id, keep_id, offset, state_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(turn_id) DO UPDATE SET keep_id = ?2, offset = ?3, state_json = ?4,
+                     updated_at = ?5",
+                params![turn_id, keep_id, offset as i64, state_json, now_ms()],
+            )?;
+        }
+        TurnCheckpointWrite::Clear { turn_id } => {
+            conn.execute(
+                "DELETE FROM chat_turn_checkpoints WHERE turn_id = ?1",
+                params![turn_id],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn upsert_chat_message_with(conn: &Connection, m: &StoredChatMessage) -> Result<()> {
     conn.execute(
-        // A streaming message is written many times; only its parts and a
-        // late-arriving harness session id may change, never its place in
-        // the tree.
         "INSERT INTO chat_messages
                  (id, session_id, role, parts_json, created_at, parent_id,
-                  base_native_session_id, result_native_session_id, completed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                  base_native_session_id, result_native_session_id, completed_at, native_harness,
+                  result_native_message_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                     COALESCE(?10, (SELECT harness FROM chat_sessions WHERE id = ?2
+                         AND (?7 IS NOT NULL OR ?8 IS NOT NULL))), ?11)
              ON CONFLICT(id) DO UPDATE SET
                  parts_json = excluded.parts_json,
                  completed_at = COALESCE(excluded.completed_at, completed_at),
                  result_native_session_id = COALESCE(
-                     excluded.result_native_session_id, result_native_session_id)",
+                     excluded.result_native_session_id, result_native_session_id),
+                 result_native_message_id = COALESCE(
+                     excluded.result_native_message_id, result_native_message_id),
+                 native_harness = COALESCE(excluded.native_harness, native_harness)",
         params![
             m.id,
             m.session_id,
@@ -4312,7 +6467,9 @@ fn upsert_chat_message_with(conn: &Connection, m: &StoredChatMessage) -> Result<
             m.parent_id,
             m.base_native_session_id,
             m.result_native_session_id,
-            m.completed_at
+            m.completed_at,
+            m.native_harness,
+            m.result_native_message_id
         ],
     )?;
     Ok(())
@@ -4328,6 +6485,8 @@ pub struct StoredChatTurn {
     pub client_turn_id: String,
     pub request_hash: String,
     pub prepared_input: String,
+    #[serde(skip)]
+    pub flag_input: Option<String>,
     pub settings_json: String,
     pub state: String,
     pub delivery_state: String,
@@ -4361,7 +6520,7 @@ pub enum ChatTurnAdmission {
 const CHAT_TURN_COLS: &str = "id, session_id, user_message_id, assistant_message_id, \
     client_turn_id, request_hash, prepared_input, settings_json, state, delivery_state, \
     attempt_count, next_retry_at, error_kind, error_message, recovery_action, \
-    recovered_by_turn_id, created_at, updated_at";
+    recovered_by_turn_id, created_at, updated_at, flag_input";
 
 fn row_to_chat_turn(
     row: &rusqlite::Row<'_>,
@@ -4374,6 +6533,7 @@ fn row_to_chat_turn(
         client_turn_id: row.get(4)?,
         request_hash: row.get(5)?,
         prepared_input: row.get(6)?,
+        flag_input: row.get(18)?,
         settings_json: row.get(7)?,
         state: row.get(8)?,
         delivery_state: row.get(9)?,
@@ -4388,10 +6548,15 @@ fn row_to_chat_turn(
     })
 }
 
+const TOP_LEVEL_CHATS: &str = "side_parent_session_id IS NULL
+     AND id NOT IN (SELECT session_id FROM chat_delegates)
+     AND id NOT IN (SELECT session_id FROM swarm_members)
+     AND id NOT IN (SELECT companion_session_id FROM swarms WHERE companion_session_id IS NOT NULL)";
+
 const CHAT_SESSION_COLS: &str = "id, project_id, harness, native_session_id, title, model, service_tier, \
      permission_mode, plan_mode, plan_reset_pending, reasoning_level, archived, context_usage_json, \
      created_at, updated_at, title_source, bootstrap_context, active_leaf_id, \
-     goal, autonomy, side_parent_session_id, side_parent_leaf_id";
+     goal, side_parent_session_id, side_parent_leaf_id, native_fork_at, profile_id";
 
 fn row_to_chat_session(
     row: &rusqlite::Row<'_>,
@@ -4416,9 +6581,1263 @@ fn row_to_chat_session(
         bootstrap_context: row.get(16)?,
         active_leaf_id: row.get(17)?,
         goal: row.get(18)?,
-        autonomy: row.get(19)?,
-        side_parent_session_id: row.get(20)?,
-        side_parent_leaf_id: row.get(21)?,
+        side_parent_session_id: row.get(19)?,
+        side_parent_leaf_id: row.get(20)?,
+        native_fork_at: row.get(21)?,
+        profile_id: row.get(22)?,
+    })
+}
+
+const RUN_NOTICE_RETRY_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+
+impl Store {
+    pub(crate) fn engine_host_auth(
+        &self,
+        alias: &str,
+    ) -> Result<crate::engine::transport::AuthState> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state_json FROM engine_host_auth WHERE alias = ?1",
+                [alias],
+                |row| row.get(0),
+            )
+            .optional()?;
+        json.map(|json| serde_json::from_str(&json).map_err(Into::into))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    pub(crate) fn save_engine_host_auth(
+        &self,
+        alias: &str,
+        state: &crate::engine::transport::AuthState,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO engine_host_auth (alias, state_json) VALUES (?1, ?2) ON CONFLICT(alias) DO UPDATE SET state_json = excluded.state_json",
+            params![alias, serde_json::to_string(state)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn engine_hosts(
+        &self,
+    ) -> Result<Vec<(String, String, crate::engine::transport::HostState)>> {
+        let mut query = self
+            .conn
+            .prepare("SELECT alias, root FROM engine_hosts ORDER BY alias, root")?;
+        let rows = query.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (alias, root) = row?;
+            let state = self.engine_host(&alias, &root)?.unwrap();
+            Ok((alias, root, state))
+        })
+        .collect()
+    }
+
+    pub(crate) fn engine_root(
+        &self,
+        alias: &str,
+        root: &str,
+    ) -> Result<Option<crate::engine::transport::HostState>> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state_json FROM engine_hosts WHERE alias = ?1 AND root = ?2",
+                params![alias, root],
+                |row| row.get(0),
+            )
+            .optional()?;
+        json.map(|json| serde_json::from_str(&json).map_err(Into::into))
+            .transpose()
+    }
+
+    pub fn engine_host(
+        &self,
+        alias: &str,
+        root: &str,
+    ) -> Result<Option<crate::engine::transport::HostState>> {
+        let Some(mut state) = self.engine_root(alias, root)? else {
+            return Ok(None);
+        };
+        if let Some((since, cause)) = self.engine_host_auth(alias)?.blocked {
+            state.status = crate::engine::transport::Status::NeedsAuth;
+            state.since_ms = since;
+            state.cause = Some(cause);
+            state.next_retry_ms = None;
+        }
+        Ok(Some(state))
+    }
+
+    pub fn save_engine_host(
+        &self,
+        alias: &str,
+        root: &str,
+        state: &crate::engine::transport::HostState,
+    ) -> Result<()> {
+        use crate::engine::transport::Status;
+        let blocked = state.status == Status::NeedsAuth;
+        let json = serde_json::json!({
+            "status": if blocked { &Status::Idle } else { &state.status },
+            "since_ms": state.since_ms, "failures": state.failures,
+            "last_live_ms": state.last_live_ms,
+            "next_retry_ms": state.next_retry_ms,
+            "cause": if blocked { None } else { state.cause.as_ref() },
+        });
+        self.conn.execute(
+            "INSERT INTO engine_hosts (alias, root, state_json) VALUES (?1, ?2, ?3) ON CONFLICT(alias, root) DO UPDATE SET state_json = excluded.state_json",
+            params![alias, root, json.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn forget_engine_host(&self, alias: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM engine_hosts WHERE alias = ?1", params![alias])?;
+        self.conn.execute(
+            "DELETE FROM engine_host_auth WHERE alias = ?1",
+            params![alias],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_submitting_run(&self, run: SubmittingRun<'_>) -> Result<()> {
+        let backend_json = crate::engine::handle::backend_json(run.id, None, run.metadata)?;
+        self.conn.execute(
+            "INSERT INTO runs (id, experiment_id, project_id, status, backend_json, command,
+                               created_at, updated_at, commit_sha, chat_session_id, spec_digest,
+                               launch_spec, monitor_config_json)
+             VALUES (?1, ?2, ?3, 'submitting', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                run.id,
+                run.experiment_id,
+                run.project_id,
+                backend_json,
+                run.command,
+                run.created_at,
+                run.created_at,
+                run.commit_sha,
+                run.chat_session_id,
+                run.spec_digest,
+                serde_json::to_string(run.launch)?,
+                run.monitor_config,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn run_monitor_config(&self, run_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT monitor_config_json FROM runs WHERE id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn engine_run_state(&self, run_id: &str) -> Result<Option<EngineRunState>> {
+        fn json<T: serde::de::DeserializeOwned>(value: Option<String>) -> Result<Option<T>> {
+            Ok(value.map(|json| serde_json::from_str(&json)).transpose()?)
+        }
+
+        let row = self
+            .conn
+            .query_row(
+                "SELECT contact, spec_digest, submission_attempt, submission_fence,
+                        cancel_accepted_at, launch_spec, notify_cursor, cancel_unconfirmed, started_at,
+                        CASE WHEN status IN ('submitting', 'starting') THEN waiting_reason END
+                 FROM runs WHERE id = ?1",
+                [run_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, u32>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<i64>>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            contact,
+            spec_digest,
+            submission_attempt,
+            fence,
+            cancel_accepted_at,
+            launch,
+            notify,
+            cancel_unconfirmed,
+            started_at,
+            waiting_reason,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        Ok(Some(EngineRunState {
+            started_at,
+            contact: json(contact)?.unwrap_or(Contact::Live),
+            cancel_unconfirmed: json(cancel_unconfirmed)?,
+            waiting_reason,
+            spec_digest,
+            submission_attempt,
+            submission_fence: json(fence)?,
+            cancel_accepted_at,
+            launch: json(launch)?,
+            notify_cursor: json(notify)?,
+        }))
+    }
+
+    pub fn set_notify_cursor(&self, run_id: &str, cursor: &NotifyCursor) -> Result<()> {
+        self.conn.execute(
+            "UPDATE runs SET notify_cursor = ?2 WHERE id = ?1",
+            params![run_id, serde_json::to_string(cursor)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn legacy_watches(&self) -> Result<Vec<(String, Option<SeenRow>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT run_id, seen_status, seen_updated_at FROM legacy_watches ORDER BY run_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let seen = match (row.get(1)?, row.get(2)?) {
+                (Some(status), Some(updated_at)) => Some((status, updated_at)),
+                _ => None,
+            };
+            Ok((row.get(0)?, seen))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn watch_legacy_run(&self, run_id: &str, seen: Option<(&str, i64)>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO legacy_watches (run_id, seen_status, seen_updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(run_id) DO UPDATE SET
+               seen_status = COALESCE(excluded.seen_status, seen_status),
+               seen_updated_at = COALESCE(excluded.seen_updated_at, seen_updated_at)",
+            params![run_id, seen.map(|seen| seen.0), seen.map(|seen| seen.1)],
+        )?;
+        Ok(())
+    }
+
+    pub fn unwatch_legacy_run(&self, run_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM legacy_watches WHERE run_id = ?1", [run_id])?;
+        Ok(())
+    }
+
+    pub fn last_notice_at(&self, run_id: &str, kind: &str) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(created_at) FROM run_notices WHERE run_id = ?1 AND kind = ?2",
+            params![run_id, kind],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn set_run_contact(&self, run_id: &str, contact: &Contact) -> Result<bool> {
+        let json = match contact {
+            Contact::Live => None,
+            _ => Some(serde_json::to_string(contact)?),
+        };
+        Ok(self.conn.execute(
+            "UPDATE runs SET contact = ?2 WHERE id = ?1",
+            params![run_id, json],
+        )? == 1)
+    }
+
+    pub fn set_submission_fence(
+        &self,
+        run_id: &str,
+        attempt: u32,
+        fence: &SubmissionFence,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE runs SET submission_fence = ?3
+             WHERE id = ?1 AND status = 'submitting' AND submission_attempt = ?2
+               AND submission_fence IS NULL AND cancel_accepted_at IS NULL",
+            params![run_id, attempt, serde_json::to_string(fence)?],
+        )? == 1)
+    }
+
+    pub fn clear_submission_fence(&self, run_id: &str, attempt: u32) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE runs SET submission_fence = NULL
+             WHERE id = ?1 AND status = 'submitting' AND submission_attempt = ?2",
+            params![run_id, attempt],
+        )? == 1)
+    }
+
+    pub fn advance_submission_attempt(&self, run_id: &str, attempt: u32) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE runs SET submission_attempt = submission_attempt + 1, submission_fence = NULL
+             WHERE id = ?1 AND status = 'submitting' AND submission_attempt = ?2
+               AND submission_attempt < ?3 AND cancel_accepted_at IS NULL",
+            params![run_id, attempt, u32::MAX],
+        )? == 1)
+    }
+
+    pub fn record_run_handle(
+        &self,
+        run_id: &str,
+        attempt: u32,
+        handle: &crate::engine::handle::Handle,
+    ) -> Result<bool> {
+        let tx = self
+            .conn
+            .is_autocommit()
+            .then(|| self.begin_immediate())
+            .transpose()?;
+        let run = self
+            .get_run(run_id)?
+            .ok_or_else(|| anyhow!("Run {run_id} not found"))?;
+        let metadata = crate::jobs::BackendDescriptor::parse(&run.backend_json)?;
+        let json = crate::engine::handle::backend_json(run_id, Some(handle), &metadata)?;
+        let changed = self.conn.execute(
+            "UPDATE runs SET backend_json = ?3,
+               status = CASE WHEN status = 'submitting' THEN 'starting' ELSE status END,
+               updated_at = ?4
+             WHERE id = ?1 AND submission_attempt = ?2 AND submission_fence IS NOT NULL
+               AND json_extract(backend_json, '$.handle') IS NULL
+               AND (status = 'submitting' OR
+                 (status IN ('done','failed','cancelled','lost') AND contact IS NOT NULL))",
+            params![run_id, attempt, json, now_ms()],
+        )?;
+        if changed == 1
+            && crate::engine::Phase::parse(&run.status)
+                .is_some_and(crate::engine::Phase::is_terminal)
+        {
+            self.queue_log_collection(run_id)?;
+            self.queue_signal_collection(run_id)?;
+        }
+        if let Some(tx) = tx {
+            tx.commit()?;
+        }
+        Ok(changed == 1)
+    }
+
+    pub fn record_submitter(
+        &self,
+        run_id: &str,
+        attempt: u32,
+        fence: &SubmissionFence,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE runs SET submission_fence = ?3
+             WHERE id = ?1 AND status = 'submitting' AND submission_attempt = ?2
+               AND submission_fence IS NOT NULL",
+            params![run_id, attempt, serde_json::to_string(fence)?],
+        )? == 1)
+    }
+
+    pub fn set_engine_phase(
+        &self,
+        run_id: &str,
+        from: &str,
+        to: &str,
+        ended_at: Option<i64>,
+        exit_code: Option<i64>,
+        started_at: Option<i64>,
+    ) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE runs SET status = ?3, updated_at = ?4, ended_at = COALESCE(?5, ended_at),
+                             exit_code = COALESCE(?6, exit_code),
+                             started_at = COALESCE(started_at, ?7)
+             WHERE id = ?1 AND status = ?2",
+            params![run_id, from, to, now_ms(), ended_at, exit_code, started_at],
+        )? == 1;
+        if let Some(status) = RunStatus::parse(to).filter(|status| changed && status.is_terminal())
+        {
+            self.stage_run_terminal(run_id, status)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn supervisor_lock_paths(&self, run_id: &str) -> Result<[PathBuf; 2]> {
+        Ok([
+            self.run_lock_path(SUPERVISOR_LOCK, run_id)?,
+            self.run_lock_path(SHARED_SSH_LOCK, run_id)?,
+        ])
+    }
+
+    fn run_lock_path(&self, artifact: (&str, &str), run_id: &str) -> Result<PathBuf> {
+        if run_id.is_empty()
+            || !run_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(anyhow!("Invalid run id: {run_id}"));
+        }
+        Ok(self.run_artifact_path(artifact, run_id))
+    }
+
+    pub fn settle_outage_notice(&self, run_id: &str, chat: &str) -> Result<bool> {
+        let dedupe = self.outage_dedupe(run_id, chat, ATTENTION)?;
+        let withdrawn = self.conn.execute(
+            "DELETE FROM run_notices WHERE run_id = ?1 AND chat_session_id = ?2 AND dedupe = ?3
+               AND client_turn_id IS NULL",
+            params![run_id, chat, dedupe],
+        )?;
+        self.conn.execute(
+            "UPDATE run_notices SET dedupe = 'retired:' || client_turn_id || ':' || dedupe
+             WHERE run_id = ?1 AND chat_session_id = ?2 AND dedupe = ?3 AND retired_at IS NOT NULL",
+            params![run_id, chat, dedupe],
+        )?;
+        Ok(withdrawn == 0
+            && self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM run_notices
+                   WHERE run_id = ?1 AND chat_session_id = ?2 AND dedupe = ?3)",
+                params![run_id, chat, dedupe],
+                |row| row.get(0),
+            )?)
+    }
+
+    pub fn accept_run_cancel(&self, run_id: &str, reason: Option<&str>) -> Result<Option<i64>> {
+        self.accept_run_stop(run_id, reason, None)
+    }
+
+    pub fn accept_run_stop(
+        &self,
+        run_id: &str,
+        reason: Option<&str>,
+        stop: Option<&StopContext>,
+    ) -> Result<Option<i64>> {
+        let path = self.run_lock_path(CANCEL_LOCK, run_id)?;
+        let mut lock = open_lifecycle_lock_at(&path)?;
+        let _guard = lock.write()?;
+        self.accept_run_stop_locked(run_id, reason, stop)
+    }
+
+    pub(super) fn accept_run_stop_locked(
+        &self,
+        run_id: &str,
+        reason: Option<&str>,
+        stop: Option<&StopContext>,
+    ) -> Result<Option<i64>> {
+        let now = now_ms();
+        let stop = stop.map(serde_json::to_string).transpose()?;
+        Ok(self.conn.query_row(
+            "UPDATE runs SET cancel_accepted_at = COALESCE(cancel_accepted_at, ?2),
+                             updated_at = CASE WHEN cancel_accepted_at IS NULL THEN ?2
+                                               ELSE updated_at END,
+                             cancel_reason = CASE WHEN cancel_requested = 0 AND cancel_accepted_at IS NULL
+                                                  THEN COALESCE(?3, cancel_reason)
+                                                  ELSE cancel_reason END,
+                             stop_context_json = CASE WHEN cancel_requested = 0 AND cancel_accepted_at IS NULL
+                                                      THEN ?4 ELSE stop_context_json END
+             WHERE id = ?1 AND status IN ('submitting', 'starting', 'running')
+               AND (cancel_requested = 1 OR cancel_accepted_at IS NOT NULL OR ?3 IS NOT NULL)
+             RETURNING cancel_accepted_at",
+            params![run_id, now, reason, stop],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(crate) fn record_rules(
+        &self,
+        run: &StoredRun,
+        counts: &serde_json::Value,
+        flags: &[NewFlag],
+        stop: Option<(&str, &StopContext)>,
+        fresh: impl FnOnce(Option<&str>) -> Result<bool>,
+    ) -> Result<Option<i64>> {
+        let settings = self.run_monitor_json(&run.experiment_id)?;
+        if !fresh(settings.as_deref())? {
+            return Ok(None);
+        }
+
+        let run_id = &run.id;
+        let mut lock = stop
+            .map(|_| open_lifecycle_lock_at(&self.run_lock_path(CANCEL_LOCK, run_id)?))
+            .transpose()?;
+        let _guard = lock.as_mut().map(fd_lock::RwLock::write).transpose()?;
+        let tx = self.begin_immediate()?;
+        let contact = tx
+            .query_row(
+                "SELECT contact FROM runs WHERE id = ?1 AND status = 'running'
+             AND cancel_requested = 0 AND cancel_accepted_at IS NULL",
+                [run_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        let Some(contact) = contact else {
+            return Ok(None);
+        };
+        if contact
+            .as_deref()
+            .map(serde_json::from_str::<Contact>)
+            .transpose()?
+            .is_some_and(|contact| contact != Contact::Live)
+            || self.run_monitor_json(&run.experiment_id)? != settings
+        {
+            return Ok(None);
+        }
+        let now = now_ms();
+        let accepted = match stop {
+            Some((reason, stop)) => {
+                self.accept_run_stop_locked(run_id, Some(reason), Some(stop))?
+            }
+            None => None,
+        };
+        let mut state = match self.run_monitor_state(run_id)? {
+            Some(serde_json::Value::Object(state)) => state,
+            _ => serde_json::Map::new(),
+        };
+        state.insert("ruleState".into(), counts.clone());
+        tx.execute(
+            "INSERT INTO run_monitor_state (run_id, state_json) VALUES (?1, ?2)
+             ON CONFLICT(run_id) DO UPDATE SET state_json = excluded.state_json",
+            params![run_id, serde_json::Value::Object(state).to_string()],
+        )?;
+        self.append_flags(flags, now)?;
+        tx.commit()?;
+        Ok(accepted)
+    }
+
+    pub(crate) fn record_revision(&self, run_id: &str, turn: &str) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        let now = now_ms();
+        let body = serde_json::json!({"turnId": turn});
+        tx.execute(
+            "INSERT INTO run_monitor_events (run_id, seq, kind, created_at, body_json)
+             VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_monitor_events WHERE run_id = ?1),
+                     'revision', ?2, ?3)",
+            params![run_id, now, body.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn run_revising(&self, run: &StoredRun) -> Result<bool> {
+        if run.status != "cancelled" {
+            return Ok(false);
+        }
+        let revision: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT body_json FROM run_monitor_events WHERE run_id = ?1 AND kind = 'revision'
+                 ORDER BY seq DESC LIMIT 1",
+                [&run.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(revision) = revision else {
+            return Ok(false);
+        };
+        let revision: serde_json::Value = serde_json::from_str(&revision)
+            .map_err(|e| anyhow!("Run {}'s revision is unreadable: {e}", run.id))?;
+        let turn = revision["turnId"].as_str().unwrap_or_default();
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_turns WHERE id = ?1
+                             AND state IN ('preparing', 'retrying', 'running'))
+                    AND NOT EXISTS(SELECT 1 FROM runs WHERE experiment_id = ?2 AND id != ?3
+                                     AND created_at >= ?4)",
+            params![turn, run.experiment_id, run.id, run.created_at],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn active_chat_turn(&self, chat: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM chat_turns WHERE session_id = ?1
+                   AND state IN ('preparing', 'retrying', 'running')
+                 ORDER BY created_at DESC LIMIT 1",
+                [chat],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn run_stop(&self, run_id: &str) -> Result<Option<StopContext>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT stop_context_json, cancel_accepted_at FROM runs WHERE id = ?1",
+                [run_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((Some(text), at)) = row else {
+            return Ok(None);
+        };
+        let mut stop: StopContext = serde_json::from_str(&text)
+            .map_err(|e| anyhow!("Run {run_id}'s record of who stopped it is unreadable: {e}"))?;
+        stop.at = at.with_context(|| format!("Run {run_id}'s stop has no acceptance time"))?;
+        Ok(Some(stop))
+    }
+
+    pub fn subscribe_run(
+        &self,
+        run_id: &str,
+        chat_session_id: &str,
+        created_at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO run_subscriptions (run_id, chat_session_id, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(run_id, chat_session_id) DO NOTHING",
+            params![run_id, chat_session_id, created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn run_subscribers(&self, run_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT chat_session_id FROM runs WHERE id = ?1 AND chat_session_id IS NOT NULL
+             UNION SELECT chat_session_id FROM run_subscriptions WHERE run_id = ?1
+             ORDER BY chat_session_id",
+        )?;
+        let rows = stmt.query_map([run_id], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn insert_run_notice(
+        &self,
+        run_id: &str,
+        chat_session_id: &str,
+        kind: &str,
+        dedupe: &str,
+        body: &str,
+        created_at: i64,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT INTO run_notices (run_id, chat_session_id, kind, dedupe, body, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE NOT EXISTS (
+                SELECT 1 FROM run_notices WHERE run_id = ?1 AND chat_session_id = ?2 AND dedupe = 'chat-done'
+             ) ON CONFLICT(run_id, chat_session_id, dedupe) DO NOTHING",
+            params![run_id, chat_session_id, kind, dedupe, body, created_at],
+        )? == 1)
+    }
+
+    pub(crate) fn dismiss_run_notices(&self, run_id: &str, chat: &str, now: i64) -> Result<()> {
+        let tx = self.begin_immediate()?;
+        tx.execute(
+            "INSERT INTO run_notices (run_id, chat_session_id, kind, dedupe, body, created_at, delivered_at)
+             VALUES (?1, ?2, 'chat-done', 'chat-done', '', ?3, ?3)
+             ON CONFLICT(run_id, chat_session_id, dedupe) DO NOTHING",
+            params![run_id, chat, now],
+        )?;
+        tx.execute(
+            "DELETE FROM run_notices WHERE run_id = ?1 AND chat_session_id = ?2
+             AND delivered_at IS NULL AND client_turn_id IS NULL",
+            params![run_id, chat],
+        )?;
+        tx.execute(
+            "UPDATE run_notices SET retired_at = ?3, next_delivery_at = NULL, delivery_error = NULL
+             WHERE run_id = ?1 AND chat_session_id = ?2
+             AND delivered_at IS NULL AND retired_at IS NULL",
+            params![run_id, chat, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn result_read_by_agent(&self, run_id: &str, chat: &str, now: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE run_notices SET delivered_at = ?3, next_delivery_at = NULL
+             WHERE run_id = ?1 AND chat_session_id = ?2 AND kind = ?4 AND delivered_at IS NULL
+               AND client_turn_id IS NULL AND retired_at IS NULL
+               AND EXISTS (SELECT 1 FROM runs WHERE id = ?1
+                           AND status IN ('done', 'failed', 'cancelled', 'lost'))",
+            params![run_id, chat, now, TERMINAL],
+        )? > 0)
+    }
+
+    pub(crate) fn queue_cancel_settled_notice(
+        &self,
+        run_id: &str,
+        chat: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let notified: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM run_notices WHERE run_id = ?1 AND chat_session_id = ?2
+             AND kind = ?3)",
+            params![run_id, chat, TERMINAL],
+            |row| row.get(0),
+        )?;
+        if !notified {
+            return Ok(false);
+        }
+        let run = self
+            .get_run(run_id)?
+            .ok_or_else(|| anyhow!("Run {run_id} not found"))?;
+        let view = crate::plane::Run::from_store(self, &run)?;
+        let status = view.display_status();
+        let detail = if view.cancel_unconfirmed.is_some() {
+            run.result_markdown.as_deref().unwrap_or_default()
+        } else {
+            "All remaining processes have stopped."
+        };
+        self.insert_run_notice(
+            run_id,
+            chat,
+            ATTENTION,
+            "cancel-stopped",
+            &format!("[orx] Run `{run_id}`: {status}. {detail}"),
+            now,
+        )
+    }
+
+    pub fn pending_run_notice_sessions(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT chat_session_id FROM pending_chat_run_outbox
+             WHERE next_delivery_at IS NULL OR next_delivery_at <= ?1 ORDER BY chat_session_id",
+        )?;
+        let rows = stmt.query_map([now_ms()], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn record_run_notice_failure(
+        &self,
+        chat: &str,
+        client_turn_id: &str,
+        reason: &str,
+        permanent: bool,
+        now: i64,
+    ) -> Result<Option<i64>> {
+        let tx = self.begin_immediate()?;
+        let table = NoticeOutbox::for_turn(client_turn_id).table();
+        let prior: Option<(i64, Option<i64>)> = tx
+            .query_row(
+                &format!(
+                    "SELECT delivery_failures, first_failure_at FROM {table}
+             WHERE chat_session_id = ?1 AND client_turn_id = ?2
+             AND delivered_at IS NULL AND retired_at IS NULL LIMIT 1"
+                ),
+                params![chat, client_turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((failures, first)) = prior else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let first = first.unwrap_or(now);
+        let deadline = first.saturating_add(RUN_NOTICE_RETRY_WINDOW_MS);
+        let retired = (permanent || now >= deadline).then_some(now);
+        let delay_minutes = match failures {
+            0 => 1,
+            1 => 5,
+            2 => 15,
+            _ => 60,
+        };
+        let next = retired
+            .is_none()
+            .then(|| now.saturating_add(delay_minutes * 60 * 1000).min(deadline));
+        let reason = if !permanent && now >= deadline {
+            format!("Retry window expired after 24 hours: {reason}")
+        } else {
+            reason.to_string()
+        };
+        tx.execute(
+            &format!("UPDATE {table} SET delivery_failures = ?3, first_failure_at = ?4,
+             next_delivery_at = ?5, delivery_error = ?6, retired_at = ?7
+             WHERE chat_session_id = ?1 AND client_turn_id = ?2 AND delivered_at IS NULL AND retired_at IS NULL"),
+            params![chat, client_turn_id, failures + 1, first, next, reason, retired],
+        )?;
+        tx.commit()?;
+        Ok(Some(failures + 1))
+    }
+
+    pub(crate) fn run_notice_error(&self, run_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT delivery_error FROM (
+                     SELECT delivery_error, retired_at, id FROM run_notices WHERE run_id = ?1
+                     UNION ALL
+                     SELECT delivery_error, retired_at, id FROM flag_wakes WHERE run_id = ?1
+                 ) WHERE retired_at IS NOT NULL AND delivery_error IS NOT NULL
+                 ORDER BY retired_at DESC, id DESC LIMIT 1",
+                [run_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn expire_run_notice_batches(&self, now: i64) -> Result<()> {
+        for outbox in [NoticeOutbox::Run, NoticeOutbox::Flag] {
+            let table = outbox.table();
+            self.conn.execute(
+                &format!(
+                    "UPDATE {table} SET retired_at = ?1, next_delivery_at = NULL,
+             delivery_error = 'Retry window expired after 24 hours: ' || delivery_error
+             WHERE delivered_at IS NULL AND retired_at IS NULL
+             AND first_failure_at <= ?1 - ?2"
+                ),
+                params![now, RUN_NOTICE_RETRY_WINDOW_MS],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn run_notice_batch(&self, chat_session_id: &str) -> Result<Vec<RunNotice>> {
+        self.run_notice_batch_at(chat_session_id, now_ms())
+    }
+
+    pub fn run_notice_batch_at(&self, chat_session_id: &str, now: i64) -> Result<Vec<RunNotice>> {
+        let tx = self.begin_immediate()?;
+        self.expire_run_notice_batches(now)?;
+        self.retire_unadmitted_flag_wakes(now)?;
+        let next: Option<(bool, Option<String>)> = tx
+            .query_row(
+                "SELECT is_flag, client_turn_id FROM (
+                     SELECT is_flag, client_turn_id, created_at, id,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY is_flag ORDER BY client_turn_id IS NULL, id
+                            ) AS oldest
+                     FROM pending_chat_run_outbox
+                     WHERE chat_session_id = ?1 AND (next_delivery_at IS NULL OR next_delivery_at <= ?2)
+                 ) WHERE oldest = 1
+                 ORDER BY client_turn_id IS NULL, created_at, id, is_flag LIMIT 1",
+                params![chat_session_id, now],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((is_flag, assigned)) = next else {
+            tx.commit()?;
+            return Ok(Vec::new());
+        };
+        let outbox = if is_flag {
+            NoticeOutbox::Flag
+        } else {
+            NoticeOutbox::Run
+        };
+        let table = outbox.table();
+        let client_turn_id = match assigned {
+            Some(id) => id,
+            None => {
+                let id = format!("{}{}", outbox.turn_prefix(), uuid::Uuid::new_v4());
+                tx.execute(
+                    &format!(
+                        "UPDATE {table} SET client_turn_id = ?2 WHERE id IN (
+                         SELECT id FROM pending_chat_run_outbox WHERE chat_session_id = ?1
+                           AND is_flag = ?3 AND client_turn_id IS NULL
+                     )"
+                    ),
+                    params![chat_session_id, id, is_flag],
+                )?;
+                id
+            }
+        };
+        let notices = {
+            let mut stmt = tx.prepare(match outbox {
+                NoticeOutbox::Run => "SELECT id, run_id, chat_session_id, kind, dedupe, body, created_at, client_turn_id
+                     FROM run_notices WHERE chat_session_id = ?1 AND client_turn_id = ?2 AND delivered_at IS NULL ORDER BY id",
+                NoticeOutbox::Flag => "SELECT id, run_id, chat_session_id, NULL, dedupe, body, created_at, client_turn_id
+                     FROM flag_wakes WHERE chat_session_id = ?1 AND client_turn_id = ?2
+                     AND delivered_at IS NULL AND retired_at IS NULL ORDER BY id",
+            })?;
+            let rows = stmt.query_map(params![chat_session_id, client_turn_id], |row| {
+                Ok(RunNotice {
+                    id: row.get(0)?,
+                    run_id: row.get(1)?,
+                    chat_session_id: row.get(2)?,
+                    kind: if is_flag {
+                        WATCH_FLAG.to_owned()
+                    } else {
+                        row.get(3)?
+                    },
+                    dedupe: row.get(4)?,
+                    body: row.get(5)?,
+                    created_at: row.get(6)?,
+                    client_turn_id: row.get(7)?,
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut uncovered = Vec::with_capacity(notices.len());
+        for notice in notices {
+            if let Some(cause) = notice.incomplete_signal_cause() {
+                if self.acknowledge_covered_signal_notice(&notice, cause)? {
+                    continue;
+                }
+            }
+            uncovered.push(notice);
+        }
+        tx.commit()?;
+        Ok(uncovered)
+    }
+
+    pub fn mark_run_notice_batch_delivered(
+        &self,
+        chat_session_id: &str,
+        client_turn_id: &str,
+        delivered_at: i64,
+    ) -> Result<()> {
+        let table = NoticeOutbox::for_turn(client_turn_id).table();
+        self.conn.execute(
+            &format!(
+                "UPDATE {table} SET delivered_at = ?3, next_delivery_at = NULL
+             WHERE chat_session_id = ?1 AND client_turn_id = ?2 AND delivered_at IS NULL"
+            ),
+            params![chat_session_id, client_turn_id, delivered_at],
+        )?;
+        Ok(())
+    }
+
+    fn acknowledge_covered_signal_notice(&self, notice: &RunNotice, cause: &str) -> Result<bool> {
+        let details = RunNotice::terminal_signal_details(&notice.run_id, cause);
+        Ok(self.conn.execute(
+            "UPDATE run_notices AS pending SET delivered_at = ?2, next_delivery_at = NULL
+             WHERE pending.id = ?1 AND pending.delivered_at IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM chat_turns t WHERE t.session_id = pending.chat_session_id
+                     AND t.client_turn_id = pending.client_turn_id
+               )
+               AND EXISTS (
+                   SELECT 1 FROM run_notices n JOIN chat_turns t
+                     ON t.session_id = n.chat_session_id AND t.client_turn_id = n.client_turn_id
+                   WHERE n.run_id = pending.run_id AND n.chat_session_id = pending.chat_session_id
+                     AND n.dedupe = 'terminal' AND t.delivery_state = 'accepted'
+                     AND instr(t.prepared_input, ?3) > 0
+               )",
+            params![
+                notice.id,
+                now_ms(),
+                format!("{SIGNAL_AVAILABILITY_PREFIX}{details}"),
+            ],
+        )? == 1)
+    }
+
+    pub fn migrate_run_wakeups(&self) -> Result<()> {
+        let needed: bool = self.conn.query_row(
+            "SELECT user_version != 2 OR EXISTS (
+                SELECT 1 FROM chat_run_wakeups WHERE engine_migrated = 0
+             ) FROM pragma_user_version",
+            [],
+            |row| row.get(0),
+        )?;
+        if !needed {
+            return Ok(());
+        }
+
+        let tx = self.begin_immediate()?;
+        let wakeups = {
+            let mut stmt = tx.prepare(
+                "SELECT run_id, chat_session_id, state, requested_at, delivered_at, monitoring_alerted
+                 FROM chat_run_wakeups WHERE engine_migrated = 0 ORDER BY run_id, chat_session_id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, bool>(5)?,
+                ))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (run_id, chat, state, requested_at, delivered_at, alerted) in wakeups {
+            let Some(run) = self.get_run(&run_id)? else {
+                continue;
+            };
+            if matches!(state.as_str(), "pending" | "claimed") {
+                if !is_terminal_status(&run.status) {
+                    self.subscribe_run(&run_id, &chat, requested_at)?;
+                } else if matches!(run.status.as_str(), "done" | "failed" | "lost") {
+                    let body = self.terminal_notice_body(&run)?;
+                    self.insert_run_notice(
+                        &run_id,
+                        &chat,
+                        TERMINAL,
+                        TERMINAL,
+                        &body,
+                        requested_at,
+                    )?;
+                }
+            } else if state == "delivered" {
+                self.insert_run_notice(&run_id, &chat, TERMINAL, TERMINAL, "", requested_at)?;
+                tx.execute(
+                    "UPDATE run_notices SET delivered_at = ?4 WHERE run_id = ?1 AND chat_session_id = ?2 AND dedupe = ?3",
+                    params![run_id, chat, TERMINAL, delivered_at.unwrap_or(requested_at)],
+                )?;
+            }
+            if alerted {
+                let dedupe = self.outage_dedupe(&run_id, &chat, ATTENTION)?;
+                self.insert_run_notice(&run_id, &chat, ATTENTION, &dedupe, "", requested_at)?;
+                tx.execute(
+                    "UPDATE run_notices SET delivered_at = ?4 WHERE run_id = ?1 AND chat_session_id = ?2 AND dedupe = ?3",
+                    params![run_id, chat, dedupe, delivered_at.unwrap_or(requested_at)],
+                )?;
+            }
+            tx.execute(
+                "UPDATE chat_run_wakeups SET engine_migrated = 1
+                 WHERE run_id = ?1 AND chat_session_id = ?2",
+                params![run_id, chat],
+            )?;
+        }
+        tx.pragma_update(None, "user_version", 2)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn outage_dedupe(&self, run_id: &str, chat: &str, kind: &str) -> Result<String> {
+        let generation: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM run_notices WHERE run_id = ?1 AND chat_session_id = ?2 AND kind = ?3",
+            params![run_id, chat, RECOVERED], |row| row.get(0),
+        )?;
+        Ok(format!("{kind}:{generation}"))
+    }
+
+    pub fn recent_log(&self, run_id: &str, bytes: u64) -> Result<String> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut read = Vec::new();
+        let ranges = crate::commands::up::api_v2::kept_ranges(&self.data_dir, run_id)?;
+        let tail = self.run_artifact_path(TAIL_LOG, run_id);
+        let current = if let Some(range) = ranges.iter().max_by_key(|range| range.offset) {
+            let file = std::fs::File::open(&range.file)?;
+            Ok((file, range.file.clone(), range.len))
+        } else if tail.exists() {
+            let file = std::fs::File::open(&tail)?;
+            let size = file.metadata()?.len();
+            Ok((file, tail, size))
+        } else {
+            crate::jobs::ssh::service::logs::open_current(
+                self.run_artifact_path(("run-logs", ".log"), run_id),
+            )
+        };
+        match current {
+            Ok((mut file, _, size)) => {
+                let start = size.saturating_sub(bytes);
+                file.seek(SeekFrom::Start(start))?;
+                read.resize(usize::try_from(size - start)?, 0);
+                file.read_exact(&mut read)?;
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let first_character = read
+            .iter()
+            .position(|byte| byte & 0xc0 != 0x80)
+            .unwrap_or(read.len());
+        Ok(String::from_utf8_lossy(&read[first_character..]).into_owned())
+    }
+
+    pub fn terminal_notice_body(&self, run: &StoredRun) -> Result<String> {
+        self.render_terminal_notice(run, self.terminal_evidence(run)?)
+    }
+
+    pub(crate) fn terminal_evidence(&self, run: &StoredRun) -> Result<TerminalEvidence> {
+        let log = self.recent_log(&run.id, TERMINAL_LOG_SCAN)?;
+        let records = log
+            .lines()
+            .filter(|line| line.trim_start().starts_with("::orx::"))
+            .count();
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("::orx::"))
+            .collect();
+        let lines = &lines[lines.len().saturating_sub(TERMINAL_LOG_LINES)..];
+        let mut tail = lines.join("\n");
+        let mut start = tail
+            .len()
+            .saturating_sub(usize::try_from(TERMINAL_LOG_BYTES)?);
+        while !tail.is_char_boundary(start) {
+            start += 1;
+        }
+        tail.drain(..start);
+        if records > 0 {
+            tail.push_str(&format!(
+                "\n({records} `::orx::` records left out. `orx logs {}` shows the log path and a tail preview.)",
+                run.id
+            ));
+        }
+        let mut signals = String::new();
+        match crate::engine::monitor::offline(self, run, now_ms()) {
+            Ok(monitor) => {
+                let view = &monitor["view"];
+                let names: std::collections::BTreeSet<_> = view["headline"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        view["blocks"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|block| {
+                                block["chart"].as_array().into_iter().flatten().chain(
+                                    block["series"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter_map(|series| series.get("y")),
+                                )
+                            }),
+                    )
+                    .filter_map(serde_json::Value::as_str)
+                    .collect();
+                if !names.is_empty() {
+                    signals.push_str("Last headline/chart values:\n");
+                }
+                for name in names {
+                    let latest = monitor["latest"].get(name);
+                    let point = monitor["series"][name]
+                        .as_array()
+                        .and_then(|points| points.last())
+                        .and_then(|point| {
+                            let value = if point[1].is_null() {
+                                latest?
+                                    .as_str()
+                                    .filter(|value| {
+                                        matches!(*value, "NaN" | "Infinity" | "-Infinity")
+                                    })?
+                                    .to_owned()
+                            } else {
+                                point[1].to_string()
+                            };
+                            Some((&point[0], value))
+                        });
+                    if let Some((at, value)) = point {
+                        let axis = monitor["x"]["name"].as_str().unwrap_or("step");
+                        signals.push_str(&format!("{name} = {value} at {axis} {at}\n"));
+                    } else if let Some(value) = latest {
+                        signals.push_str(&format!("{name} = {value} (step unavailable)\n"));
+                    } else if let Some(value) = monitor["rows"]
+                        .as_object()
+                        .into_iter()
+                        .flat_map(|tables| tables.values())
+                        .find_map(|rows| {
+                            rows.as_array()?.iter().rev().find_map(|row| row.get(name))
+                        })
+                    {
+                        signals.push_str(&format!("{name} = {value} (step unavailable)\n"));
+                    } else {
+                        signals.push_str(&format!("{name}: no value reported\n"));
+                    }
+                }
+            }
+            Err(error) => signals.push_str(&format!(
+                "Headline/chart values could not be read: {error:#}\n"
+            )),
+        }
+        Ok(TerminalEvidence {
+            tail,
+            last_error: last_error(&log).map(str::to_owned),
+            signals,
+        })
+    }
+
+    pub(crate) fn render_terminal_notice(
+        &self,
+        run: &StoredRun,
+        evidence: TerminalEvidence,
+    ) -> Result<String> {
+        let code = run
+            .exit_code
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "unavailable".into());
+        let view = crate::plane::Run::with_store_state(self, run)?;
+        let duration = match (view.never_started(), run.ended_at) {
+            (true, _) => "none, the run never started".into(),
+            (false, Some(_)) => {
+                format!("{} ms", crate::local::run_duration_ms(run, view.started_at))
+            }
+            (false, None) => "unavailable".into(),
+        };
+        let cancel_reason = run
+            .cancel_reason
+            .as_deref()
+            .filter(|text| run.status == "cancelled" && !text.trim().is_empty());
+        let result = run
+            .result_markdown
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| {
+                if run.status == "failed" {
+                    crate::plane::reason_words(text)
+                } else {
+                    text.to_owned()
+                }
+            });
+        let reason = match (cancel_reason, result) {
+            (Some(cancel), Some(result)) => Some(format!("{cancel} {result}")),
+            (None, None) if run.status == "failed" => evidence
+                .last_error
+                .map(|line| format!("Last error in the log: `{line}`")),
+            (cancel, result) => cancel.map(str::to_owned).or(result),
+        }
+        .map_or_else(String::new, |reason| format!("Reason: {reason}\n"));
+        let mut facts = String::new();
+        if run.status == "cancelled" {
+            let actor = match self.run_stop(&run.id) {
+                Ok(Some(stop)) => match stop.by {
+                    StopBy::User => "the user".into(),
+                    StopBy::Agent => "the agent".into(),
+                    StopBy::Rule => format!(
+                        "rule {}",
+                        stop.rule
+                            .as_ref()
+                            .and_then(|rule| rule["name"].as_str())
+                            .unwrap_or("(unnamed)")
+                    ),
+                },
+                Ok(None) => "unknown (no stop attribution was recorded)".into(),
+                Err(error) => format!("unknown ({error:#})"),
+            };
+            facts.push_str(&format!("Stopped by: {actor}.\n"));
+        }
+        facts.push_str(&evidence.signals);
+        let status = view.display_status();
+        Ok(format!(
+            "[orx] Run `{}` finished with status **{}**.\nExit code: {code}\nDuration: {duration}\n{reason}{facts}\nRecent log:\n{tail}",
+            run.id, status,
+            tail = evidence.tail,
+        ))
+    }
+}
+
+pub fn last_error(log: &str) -> Option<&str> {
+    let lines: Vec<&str> = log
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim_start().starts_with("::orx::"))
+        .collect();
+    let traceback = lines
+        .iter()
+        .rposition(|line| line.starts_with("Traceback (most recent call last)"));
+    if let Some(at) = traceback {
+        let exception = lines[at + 1..]
+            .iter()
+            .find(|line| !line.is_empty() && !line.starts_with(char::is_whitespace));
+        if exception.is_some() {
+            return exception.copied();
+        }
+    }
+    const NAMES: [&str; 6] = [
+        "error",
+        "exception",
+        "fatal",
+        "panicked",
+        "killed",
+        "segmentation fault",
+    ];
+    lines.iter().rev().copied().find(|line| {
+        let lower = line.to_lowercase();
+        NAMES.iter().any(|name| lower.contains(name))
     })
 }
 
@@ -4427,30 +7846,189 @@ const SELECT_RUN: &str = "SELECT id, experiment_id, project_id, status, backend_
                                  commit_sha, result_markdown, cancel_requested,
                                  chat_session_id, cancel_reason FROM runs";
 
+const UNSETTLED_RUN: &str = "(status NOT IN ('done', 'failed', 'cancelled', 'lost')
+     OR cancel_unconfirmed IS NOT NULL
+     OR CASE WHEN json_valid(contact) THEN json_extract(contact, '$.type') END = 'stopping')";
+
+const OPEN_FLAG: &str = "(f.kind = 'flag' AND r.cancel_requested = 0
+     AND NOT EXISTS (SELECT 1 FROM run_monitor_events c WHERE c.run_id = r.id AND c.kind = 'choice'
+                     AND json_extract(c.body_json, '$.flagId') = json_extract(f.body_json, '$.id')
+                     AND json_extract(c.body_json, '$.c') IN ('keep', 'stop')))";
+
+/// Finds open cards through `idx_chat_messages_prompts` first, so the branch walk runs only for a
+/// chat that has one; the `instr` must match the index's condition for the index to apply.
+const AWAITING_INPUT_SQL: &str = "WITH RECURSIVE open_cards(id) AS (
+        SELECT m.id FROM chat_messages m, json_each(m.parts_json) p
+        WHERE m.session_id = ?1 AND instr(m.parts_json, '\"prompt\"') > 0
+          AND json_extract(p.value, '$.type') = 'prompt'
+          AND COALESCE(json_extract(p.value, '$.prompt.resolved'), 0) = 0
+          AND CASE WHEN json_extract(p.value, '$.prompt.nativeId') IS NOT NULL
+            THEN ?2
+            ELSE json_extract(p.value, '$.prompt.kind') = 'question'
+          END
+     ),
+     active(id, parent_id) AS (
+        SELECT m.id, m.parent_id FROM chat_messages m
+        JOIN chat_sessions s ON s.active_leaf_id = m.id AND s.id = m.session_id
+        WHERE s.id = ?1 AND EXISTS (SELECT 1 FROM open_cards)
+        UNION ALL
+        SELECT m.id, m.parent_id FROM chat_messages m
+        JOIN active a ON a.parent_id = m.id WHERE m.session_id = ?1
+     )
+     SELECT EXISTS (SELECT 1 FROM active WHERE id IN open_cards)";
+
+fn shown_runs_sql() -> String {
+    format!(
+        "WITH notices(chat, run, delivered_at, client_turn_id) AS (
+             SELECT chat_session_id, run_id, delivered_at, client_turn_id FROM run_notices
+             WHERE kind = 'terminal' AND delivered_at IS NULL
+             UNION ALL
+             SELECT n.chat_session_id, n.run_id, n.delivered_at, n.client_turn_id FROM chat_sessions c
+             CROSS JOIN run_notices n ON n.chat_session_id = c.id AND n.kind = 'terminal'
+             WHERE n.delivered_at >= COALESCE((SELECT MAX(reply.updated_at) FROM chat_turns reply
+                                               WHERE reply.session_id = c.id AND reply.state = 'completed'), -1)
+         ), candidates(chat, run) AS (
+             SELECT chat_session_id, id FROM runs
+             WHERE chat_session_id IS NOT NULL AND {UNSETTLED_RUN}
+             UNION SELECT s.chat_session_id, s.run_id FROM run_subscriptions s
+                   WHERE s.run_id IN (SELECT id FROM runs WHERE {UNSETTLED_RUN})
+             UNION SELECT r.chat_session_id, r.id FROM run_monitor_events f
+                   JOIN runs r ON r.id = f.run_id
+                   WHERE r.chat_session_id IS NOT NULL AND {OPEN_FLAG}
+             UNION SELECT s.chat_session_id, s.run_id FROM run_monitor_events f
+                   JOIN runs r ON r.id = f.run_id
+                   JOIN run_subscriptions s ON s.run_id = r.id WHERE {OPEN_FLAG}
+             UNION SELECT chat, run FROM notices n
+                   WHERE NOT EXISTS (
+                       SELECT 1 FROM chat_turns own
+                       WHERE own.session_id = n.chat AND own.client_turn_id = n.client_turn_id
+                         AND own.state = 'completed')
+                     AND NOT EXISTS (
+                       SELECT 1 FROM chat_turns reply
+                       WHERE reply.session_id = n.chat AND reply.state = 'completed'
+                         AND reply.updated_at > CASE WHEN n.delivered_at IS NOT NULL
+                             THEN COALESCE((SELECT t.created_at FROM chat_turns t
+                                            WHERE t.session_id = n.chat AND t.client_turn_id = n.client_turn_id),
+                                           n.delivered_at)
+                             ELSE (SELECT recovery.created_at FROM chat_turns t
+                                   JOIN chat_turns recovery ON recovery.id = t.recovered_by_turn_id
+                                   WHERE t.session_id = n.chat AND t.client_turn_id = n.client_turn_id)
+                             END)
+         ), shown(chat, run) AS (
+             SELECT a.chat, r.id FROM candidates a
+             JOIN runs r ON r.id = a.run
+             WHERE {UNSETTLED_RUN} OR {kept_in_a}
+         ), together(chat, run) AS (
+             SELECT chat, run FROM shown
+             UNION
+             SELECT s.chat, r.id FROM shown s
+             JOIN runs o ON o.id = s.run AND o.chat_session_id = s.chat
+             JOIN runs r ON r.chat_session_id = s.chat AND r.id != o.id
+                         AND r.created_at >= {launched_o}
+                         AND r.created_at < COALESCE(
+                             (SELECT MIN(t.created_at) FROM chat_turns t
+                              WHERE t.session_id = s.chat AND t.created_at > o.created_at),
+                             9223372036854775807)
+             WHERE {kept_in_s}
+         )
+         SELECT a.chat, COALESCE(e.title, e.slug), COALESCE(e.slug, r.experiment_id),
+                (SELECT COUNT(*) FROM runs o WHERE o.experiment_id = r.experiment_id
+                    AND (o.created_at, o.id) <= (r.created_at, r.id)),
+                (SELECT COUNT(*) FROM runs o WHERE o.experiment_id = r.experiment_id),
+                r.id, r.experiment_id, r.project_id, r.status, r.backend_json, r.command,
+                r.created_at, r.updated_at, r.ended_at, r.exit_code, r.commit_sha,
+                CASE WHEN r.status IN ('failed', 'lost') THEN r.result_markdown END,
+                r.cancel_requested, r.chat_session_id, r.cancel_reason
+         FROM together a
+         JOIN runs r ON r.id = a.run
+         LEFT JOIN local_experiments e ON e.id = r.experiment_id
+         ORDER BY a.chat, r.id",
+        kept_in_a = kept("r", "a.chat"),
+        kept_in_s = kept("r", "s.chat"),
+        launched_o = launched_in("s.chat", "o"),
+    )
+}
+
+fn followed(run: &str, chat: &str) -> String {
+    format!(
+        "({run}.chat_session_id = {chat}
+          OR EXISTS (SELECT 1 FROM run_subscriptions sub
+                     WHERE sub.run_id = {run}.id AND sub.chat_session_id = {chat}))"
+    )
+}
+
+fn kept(run: &str, chat: &str) -> String {
+    format!(
+        "({followed}
+          AND NOT EXISTS (SELECT 1 FROM run_dismissals d
+                          WHERE d.run_id = {run}.id AND d.chat_session_id = {chat})
+          AND NOT EXISTS (SELECT 1 FROM runs newer
+                          WHERE newer.experiment_id = {run}.experiment_id
+                            AND (newer.created_at, newer.id) > ({run}.created_at, {run}.id)
+                            AND {newer_followed}))",
+        followed = followed(run, chat),
+        newer_followed = followed("newer", chat),
+    )
+}
+
+fn launched_in(chat: &str, run: &str) -> String {
+    format!(
+        "(SELECT MAX(t.created_at) FROM chat_turns t
+          WHERE t.session_id = {chat} AND t.created_at <= {run}.created_at)"
+    )
+}
+
 const PROJECT_COLS: &str = "id, name, slug, github_owner, github_repo, github_sync_enabled, \
-                            baseline_branch, repo_path, run_command, paper_id, created_at, updated_at";
+                            baseline_branch, repo_path, run_command, paper_id, created_at, updated_at, icon_json, \
+                            proposal_id";
+
+fn project_found(id: &str, changed: usize) -> Result<()> {
+    if changed == 0 {
+        return Err(anyhow!("Project {id} was not found."));
+    }
+    Ok(())
+}
+
+fn insert_local_project(conn: &rusqlite::Connection, p: &LocalProject) -> Result<()> {
+    conn.execute(
+        &format!("INSERT INTO local_projects ({PROJECT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
+        params![
+            p.id, p.name, p.slug, p.github_owner, p.github_repo,
+            p.github_sync_enabled, p.baseline_branch, p.repo_path, p.run_command, p.paper_id,
+            p.created_at, p.updated_at, p.icon.as_ref().map(std::string::ToString::to_string), p.proposal,
+        ],
+    )?;
+    Ok(())
+}
 
 const EXPERIMENT_COLS: &str = "id, project_id, parent_experiment_id, slug, branch_name, \
                                title, description, run_command, agent_status, created_at, \
                                updated_at, chat_session_id, archived";
 
 fn row_to_run(row: &rusqlite::Row<'_>) -> std::result::Result<StoredRun, rusqlite::Error> {
+    row_to_run_at(row, 0)
+}
+
+fn row_to_run_at(
+    row: &rusqlite::Row<'_>,
+    first: usize,
+) -> std::result::Result<StoredRun, rusqlite::Error> {
     Ok(StoredRun {
-        id: row.get(0)?,
-        experiment_id: row.get(1)?,
-        project_id: row.get(2)?,
-        status: row.get(3)?,
-        backend_json: row.get(4)?,
-        command: row.get(5)?,
-        created_at: row.get(6)?,
-        updated_at: row.get(7)?,
-        ended_at: row.get(8)?,
-        exit_code: row.get(9)?,
-        commit_sha: row.get(10)?,
-        result_markdown: row.get(11)?,
-        cancel_requested: row.get(12)?,
-        chat_session_id: row.get(13)?,
-        cancel_reason: row.get(14)?,
+        id: row.get(first)?,
+        experiment_id: row.get(first + 1)?,
+        project_id: row.get(first + 2)?,
+        status: row.get(first + 3)?,
+        backend_json: row.get(first + 4)?,
+        command: row.get(first + 5)?,
+        created_at: row.get(first + 6)?,
+        updated_at: row.get(first + 7)?,
+        ended_at: row.get(first + 8)?,
+        exit_code: row.get(first + 9)?,
+        commit_sha: row.get(first + 10)?,
+        result_markdown: row.get(first + 11)?,
+        cancel_requested: row.get(first + 12)?,
+        chat_session_id: row.get(first + 13)?,
+        cancel_reason: row.get(first + 14)?,
     })
 }
 
@@ -4459,6 +8037,16 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn signal_generation_run_id(name: &str) -> Option<&str> {
+    let (run, suffix) = name.split_once('.')?;
+    let generation = suffix
+        .strip_prefix("tmp-")
+        .or_else(|| suffix.strip_prefix("config.tmp-"))
+        .or_else(|| suffix.strip_prefix("corrupt-")?.strip_suffix(".json"))?;
+    uuid::Uuid::parse_str(generation).ok()?;
+    Some(run)
 }
 
 fn log_generation_run_id(name: &str) -> Option<&str> {
@@ -4491,7 +8079,6 @@ fn remove_run_artifact(path: &Path) -> Result<()> {
     }
 }
 
-/// Resolves `parts` under `root` through real directories only, so symlinks cannot redirect removal.
 fn real_path_under<'a>(
     root: &Path,
     parts: impl IntoIterator<Item = &'a str>,
@@ -4507,3699 +8094,4 @@ fn real_path_under<'a>(
         }
     }
     Ok(Some(path))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn store_protects_existing_data_and_sqlite_sidecars() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("orx-private-store-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let store = Store::open_at(dir.clone()).unwrap();
-        assert_eq!(
-            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    fn project_with_run_artifacts(store: &Store, project: &str, run: &str, digest: &str) {
-        let repo = store.data_dir.join(format!("repo-{project}"));
-        std::fs::create_dir_all(&repo).unwrap();
-        std::fs::write(repo.join("keep"), "repository").unwrap();
-        store.conn.execute(
-            "INSERT INTO local_projects (id, name, slug, github_owner, github_repo, repo_path, created_at, updated_at)
-             VALUES (?1, ?1, ?1, '', '', ?2, 1, 1)",
-            params![project, repo.to_string_lossy()],
-        ).unwrap();
-        let descriptor = serde_json::json!({
-            "kind": "local_job", "sourceDigest": digest,
-            "jobId": repo, "sourcePath": repo.join("keep"),
-        });
-        store.conn.execute(
-            "INSERT INTO runs (id, experiment_id, project_id, status, backend_json, created_at, updated_at)
-             VALUES (?1, 'experiment', ?2, 'done', ?3, 1, 1)",
-            params![run, project, descriptor.to_string()],
-        ).unwrap();
-        for path in [
-            store
-                .data_dir
-                .join("local-runs")
-                .join(run)
-                .join("repo/output"),
-            store.data_dir.join("run-logs").join(format!("{run}.log")),
-            store
-                .data_dir
-                .join("submission-handles")
-                .join(format!("{run}.json")),
-            store
-                .data_dir
-                .join("source-snapshots")
-                .join(format!("{digest}.tar")),
-            store
-                .data_dir
-                .join("source-snapshots")
-                .join(format!("{digest}.hf/payload")),
-        ] {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, "artifact").unwrap();
-        }
-        std::fs::write(
-            store
-                .data_dir
-                .join("submission-handles")
-                .join(format!("{run}.json")),
-            descriptor.to_string(),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn orphan_cleanup_reclaims_rowless_local_artifacts_and_preserves_other_runs() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-orphan-artifacts-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let orphan = uuid::Uuid::new_v4().to_string();
-        let shared_orphan = uuid::Uuid::new_v4().to_string();
-        let surviving = uuid::Uuid::new_v4().to_string();
-        let abandoned = uuid::Uuid::new_v4().to_string();
-        let tinker = uuid::Uuid::new_v4().to_string();
-        let unreferenced = "a".repeat(64);
-        let shared = "b".repeat(64);
-        project_with_run_artifacts(&store, "old", &orphan, &unreferenced);
-        project_with_run_artifacts(&store, "old-shared", &shared_orphan, &shared);
-        project_with_run_artifacts(&store, "surviving", &surviving, &shared);
-        project_with_run_artifacts(&store, "abandoned", &abandoned, &unreferenced);
-        project_with_run_artifacts(&store, "tinker", &tinker, &unreferenced);
-        let tinker_handle = dir
-            .join("submission-handles")
-            .join(format!("{tinker}.json"));
-        let mut descriptor: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&tinker_handle).unwrap()).unwrap();
-        descriptor["kind"] = serde_json::json!("tinker_job");
-        std::fs::write(tinker_handle, descriptor.to_string()).unwrap();
-        let abandoned_dir = dir.join("local-runs").join(&abandoned);
-        std::fs::write(abandoned_dir.join("run.sh"), "echo never started").unwrap();
-        store
-            .conn
-            .execute("DELETE FROM runs WHERE project_id != 'surviving'", [])
-            .unwrap();
-        for id in [&orphan, &shared_orphan, &tinker] {
-            std::fs::write(dir.join("local-runs").join(id).join("exit_code"), "0").unwrap();
-        }
-        let zip = dir
-            .join("source-snapshots")
-            .join(format!("{}.zip", "c".repeat(64)));
-        std::fs::write(&zip, "upload-only").unwrap();
-        std::fs::write(dir.join("source-snapshots/keep.txt"), "not an archive").unwrap();
-        let sidecar_only = uuid::Uuid::new_v4().to_string();
-        for name in [
-            format!("{orphan}.supervisor.log"),
-            format!("{orphan}.cancel.lock"),
-            format!("{orphan}.supervisor.lock"),
-            format!("{sidecar_only}.supervisor.log"),
-        ] {
-            std::fs::write(dir.join("run-logs").join(name), "").unwrap();
-        }
-        let staging_lock = store.run_artifacts_lock().unwrap();
-        let staging = staging_lock.read().unwrap();
-        store.cleanup_orphaned_run_artifacts().unwrap();
-        assert!(dir.join("local-runs").join(&orphan).is_dir());
-        drop(staging);
-        drop(staging_lock);
-        store.cleanup_orphaned_run_artifacts().unwrap();
-        store.cleanup_orphaned_run_artifacts().unwrap();
-        assert_eq!(
-            std::fs::read_dir(dir.join("run-logs"))
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name())
-                .collect::<Vec<_>>(),
-            [std::ffi::OsString::from(format!("{surviving}.log"))]
-        );
-        for id in [&orphan, &shared_orphan, &abandoned, &tinker] {
-            assert!(!dir.join("local-runs").join(id).exists());
-            assert!(!dir.join("run-logs").join(format!("{id}.log")).exists());
-            assert!(!dir
-                .join("submission-handles")
-                .join(format!("{id}.json"))
-                .exists());
-        }
-        for extension in ["tar", "hf"] {
-            assert!(!dir
-                .join("source-snapshots")
-                .join(format!("{unreferenced}.{extension}"))
-                .exists());
-            assert!(dir
-                .join("source-snapshots")
-                .join(format!("{shared}.{extension}"))
-                .exists());
-        }
-        assert!(!zip.exists());
-        assert!(dir.join("source-snapshots/keep.txt").is_file());
-        assert!(dir
-            .join("local-runs")
-            .join(&surviving)
-            .join("repo/output")
-            .is_file());
-        assert!(dir.join("repo-old/keep").is_file());
-        assert!(dir.join("repo-surviving/keep").is_file());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn orphan_cleanup_slims_only_finished_runs_beyond_each_projects_newest() {
-        let dir = std::env::temp_dir().join(format!("orx-slim-runs-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let run_dir = |id: &str| dir.join("local-runs").join(id);
-        let outside = dir.join("outside");
-        std::fs::create_dir_all(outside.join("uv")).unwrap();
-        let mut runs = Vec::new();
-        for (created_at, project, status, kind) in [
-            (1, "busy", "done", "local_job"),
-            (2, "busy", "running", "local_job"),
-            (3, "busy", "failed", "local_job"),
-            (4, "busy", "cancelled", "local_job"),
-            (5, "busy", "done", "local_job"),
-            (6, "busy", "done", "local_job"),
-            (7, "busy", "done", "local_job"),
-            (8, "busy", "done", "ssh_job"),
-            (1, "quiet", "done", "local_job"),
-        ] {
-            let id = uuid::Uuid::new_v4().to_string();
-            store.conn.execute(
-                "INSERT INTO runs (id, experiment_id, project_id, status, backend_json, created_at, updated_at)
-                 VALUES (?1, 'experiment', ?2, ?3, json_object('kind', ?4), ?5, ?5)",
-                params![id, project, status, kind, created_at],
-            ).unwrap();
-            for path in ["repo/.venv/bin", "repo/.cache/nanochat", "tensorboard"] {
-                std::fs::create_dir_all(run_dir(&id).join(path)).unwrap();
-            }
-            std::fs::write(run_dir(&id).join("exit_code"), "0").unwrap();
-            runs.push(id);
-        }
-        let (oldest, running, symlinked, supervised) = (&runs[0], &runs[1], &runs[2], &runs[3]);
-        std::fs::create_dir_all(run_dir(oldest).join("repo/.cache/uv")).unwrap();
-        let symlinked_repo = run_dir(symlinked).join("repo");
-        std::fs::remove_dir_all(symlinked_repo.join(".cache")).unwrap();
-        std::os::unix::fs::symlink(&outside, symlinked_repo.join(".cache")).unwrap();
-        let mut supervisor =
-            open_lifecycle_lock_at(&store.run_artifact_path(SUPERVISOR_LOCK, supervised)).unwrap();
-        let held = supervisor.write().unwrap();
-        store.cleanup_orphaned_run_artifacts().unwrap();
-        drop(held);
-        assert!(!run_dir(oldest).join("repo/.venv").exists());
-        assert!(!run_dir(oldest).join("repo/.cache/uv").exists());
-        for kept in ["repo/.cache/nanochat", "tensorboard", "exit_code"] {
-            assert!(run_dir(oldest).join(kept).exists(), "{kept}");
-        }
-        assert!(!symlinked_repo.join(".venv").exists());
-        assert!(outside.join("uv").is_dir());
-        let newest_and_quiet = &runs[4..];
-        for kept in [running, supervised].into_iter().chain(newest_and_quiet) {
-            assert!(run_dir(kept).join("repo/.venv").is_dir(), "{kept}");
-        }
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn shared_ssh_log_cleanup_preserves_retained_runs_and_removes_deleted_generations() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-ssh-log-cleanup-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let deleted = uuid::Uuid::new_v4().to_string();
-        let retained = uuid::Uuid::new_v4().to_string();
-        project_with_run_artifacts(&store, "deleted", &deleted, &"a".repeat(64));
-        project_with_run_artifacts(&store, "retained", &retained, &"b".repeat(64));
-        let suffixes = [
-            "cursor.json".to_string(),
-            "pending.json".to_string(),
-            "cursor.lock".to_string(),
-            "supervisor.shared-ssh.lock".to_string(),
-            format!("{}.log", uuid::Uuid::new_v4()),
-            format!("{}.log", uuid::Uuid::new_v4()),
-        ];
-        for run in [&deleted, &retained] {
-            for suffix in &suffixes {
-                std::fs::write(dir.join("run-logs").join(format!("{run}.{suffix}")), "log")
-                    .unwrap();
-            }
-        }
-        let orphan = dir.join("run-logs").join(format!(
-            "{}.{}.log",
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::write(&orphan, "interrupted generation").unwrap();
-        let unrelated = dir.join("run-logs").join(format!("{deleted}.notes.log"));
-        std::fs::write(&unrelated, "unrecognized file").unwrap();
-        store.cleanup_orphaned_run_artifacts().unwrap();
-        assert!(!orphan.exists());
-        for run in [&deleted, &retained] {
-            for suffix in &suffixes {
-                assert!(dir
-                    .join("run-logs")
-                    .join(format!("{run}.{suffix}"))
-                    .is_file());
-            }
-        }
-        store.delete_local_project("deleted").unwrap();
-        for suffix in &suffixes {
-            assert!(!dir
-                .join("run-logs")
-                .join(format!("{deleted}.{suffix}"))
-                .exists());
-            assert!(dir
-                .join("run-logs")
-                .join(format!("{retained}.{suffix}"))
-                .is_file());
-        }
-        assert!(unrelated.is_file());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn orphan_cleanup_skips_malformed_rows_and_keeps_every_snapshot() {
-        let dir = std::env::temp_dir().join(format!("orx-malformed-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let orphan = uuid::Uuid::new_v4().to_string();
-        let unreferenced = "f".repeat(64);
-        project_with_run_artifacts(&store, "old", &orphan, &unreferenced);
-        project_with_run_artifacts(&store, "malformed", "malformed-run", &"0".repeat(64));
-        store
-            .conn
-            .execute("DELETE FROM runs WHERE project_id = 'old'", [])
-            .unwrap();
-        store
-            .conn
-            .execute("UPDATE runs SET backend_json = 'not json'", [])
-            .unwrap();
-        std::fs::write(dir.join("local-runs").join(&orphan).join("exit_code"), "0").unwrap();
-        let unreadable = uuid::Uuid::new_v4().to_string();
-        let unreadable_handle = dir
-            .join("submission-handles")
-            .join(format!("{unreadable}.json"));
-        std::fs::create_dir_all(&unreadable_handle).unwrap();
-        let pass = store.cleanup_orphaned_run_artifacts().unwrap();
-        assert!(!pass.more);
-        assert_eq!(pass.kept.len(), 1);
-        assert_eq!(pass.kept[0].0, unreadable);
-        assert!(!dir.join("local-runs").join(&orphan).exists());
-        assert!(unreadable_handle.is_dir());
-        assert!(dir
-            .join("source-snapshots")
-            .join(format!("{unreferenced}.tar"))
-            .is_file());
-        store.delete_local_project("malformed").unwrap();
-        assert!(!dir.join("local-runs/malformed-run").exists());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn experiment_delete_reclaims_its_run_artifacts_only_after_checks_pass() {
-        let dir = std::env::temp_dir().join(format!("orx-exp-artifacts-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let run = uuid::Uuid::new_v4().to_string();
-        let sibling = uuid::Uuid::new_v4().to_string();
-        let (digest, shared) = ("d".repeat(64), "e".repeat(64));
-        project_with_run_artifacts(&store, "p", &run, &digest);
-        project_with_run_artifacts(&store, "q", &sibling, &shared);
-        store
-            .conn
-            .execute(
-                "INSERT INTO local_experiments (id, project_id, slug, branch_name, title, description,
-                   run_command, agent_status, created_at, updated_at)
-                 VALUES ('experiment', 'p', 'e', 'orx/e', NULL, NULL, '', 'idle', 1, 1)",
-                [],
-            )
-            .unwrap();
-        store
-            .conn
-            .execute(
-                "UPDATE runs SET experiment_id = 'other' WHERE id = ?1",
-                params![sibling],
-            )
-            .unwrap();
-        let refused = |store: &Store| {
-            let mut called = false;
-            assert!(store
-                .delete_local_experiment("experiment", || {
-                    called = true;
-                    Ok(())
-                })
-                .is_err());
-            assert!(!called);
-        };
-        store
-            .conn
-            .execute(
-                "UPDATE runs SET status = 'running' WHERE id = ?1",
-                params![run],
-            )
-            .unwrap();
-        refused(&store);
-        store
-            .conn
-            .execute(
-                "UPDATE runs SET status = 'done' WHERE id = ?1",
-                params![run],
-            )
-            .unwrap();
-        // A terminal run whose supervisor is still finishing is refused before anything is undone.
-        let mut supervisor =
-            open_lifecycle_lock_at(&dir.join("run-logs").join(format!("{run}.supervisor.lock")))
-                .unwrap();
-        let held = supervisor.write().unwrap();
-        refused(&store);
-        drop(held);
-        drop(supervisor);
-        store
-            .delete_local_experiment("experiment", || Ok(()))
-            .unwrap();
-        // A repeat delete is refused before touching anything.
-        refused(&store);
-        assert!(!dir.join("local-runs").join(&run).exists());
-        assert!(!dir.join("run-logs").join(format!("{run}.log")).exists());
-        assert!(!dir
-            .join("source-snapshots")
-            .join(format!("{digest}.tar"))
-            .exists());
-        assert!(store.get_run(&run).unwrap().is_none());
-        assert!(dir
-            .join("local-runs")
-            .join(&sibling)
-            .join("repo/output")
-            .is_file());
-        assert!(dir
-            .join("source-snapshots")
-            .join(format!("{shared}.tar"))
-            .is_file());
-        assert!(store.get_run(&sibling).unwrap().is_some());
-        assert!(store.get_local_project("p").unwrap().is_some());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn remote_cleanups_keep_each_projects_newest_runs_until_project_delete() {
-        let dir = std::env::temp_dir().join(format!("orx-remote-cleanup-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        project_with_run_artifacts(&store, "p", "local", &"d".repeat(64));
-        store
-            .conn
-            .execute("UPDATE runs SET created_at = 10 WHERE id = 'local'", [])
-            .unwrap();
-        let insert = |id: &str, status: &str, kind: &str, created_at: i64| {
-            let descriptor =
-                serde_json::json!({"kind": kind, "namespace": "lab", "sourceDigest": id});
-            store.conn.execute(
-                "INSERT INTO runs (id, experiment_id, project_id, status, backend_json, created_at, updated_at)
-                 VALUES (?1, 'experiment', 'p', ?2, ?3, ?4, ?4)",
-                params![id, status, descriptor.to_string(), created_at],
-            ).unwrap();
-        };
-        let due = |store: &Store| {
-            let mut entries = store
-                .due_remote_cleanups(10)
-                .unwrap()
-                .into_iter()
-                .map(|entry| (entry.run_id, entry.deleted))
-                .collect::<Vec<_>>();
-            entries.sort();
-            entries
-        };
-        let finished = |ids: &[&str]| {
-            ids.iter()
-                .map(|id| (id.to_string(), false))
-                .collect::<Vec<_>>()
-        };
-        insert("r1", "done", "ssh_job", 1);
-        insert("r2", "failed", "slurm_job", 2);
-        insert("r3", "done", "ssh_job", 3);
-        insert("box", "done", "openresearch_job", 4);
-        for id in ["r1", "r2", "r3", "box", "local"] {
-            store.queue_finished_remote_cleanup(id).unwrap();
-        }
-        // The newest three remote runs stay whole; local and other kinds don't count.
-        assert!(due(&store).is_empty());
-        insert("r4", "done", "ssh_job", 5);
-        store.queue_finished_remote_cleanup("r4").unwrap();
-        assert_eq!(due(&store), finished(&["r1"]));
-        // As locally, an unfinished newer run takes one of the slots.
-        insert("r5", "running", "slurm_job", 6);
-        assert_eq!(due(&store), finished(&["r1", "r2"]));
-        store
-            .defer_remote_cleanup("r1", false, "unreachable")
-            .unwrap();
-        assert_eq!(due(&store), finished(&["r2"]));
-        store
-            .conn
-            .execute("UPDATE runs SET status = 'done'", [])
-            .unwrap();
-        store.delete_local_project("p").unwrap();
-        // Deletion marks every SSH/Slurm run, including the newest and one waiting to retry.
-        assert_eq!(
-            due(&store),
-            ["r1", "r2", "r3", "r4", "r5"]
-                .iter()
-                .map(|id| (id.to_string(), true))
-                .collect::<Vec<_>>()
-        );
-        // A pass that started before the deletion queued only finishes what it acted on.
-        store.finish_remote_cleanup("r2", false).unwrap();
-        store.defer_remote_cleanup("r2", false, "stale").unwrap();
-        store.finish_remote_cleanup("r1", true).unwrap();
-        assert_eq!(due(&store).len(), 4);
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn source_sweeps_come_due_after_the_idle_window() {
-        let dir = std::env::temp_dir().join(format!("orx-source-sweep-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store.schedule_source_sweep("lab", None).unwrap();
-        store
-            .schedule_source_sweep("lab", Some("/scratch/orx"))
-            .unwrap();
-        assert!(store.due_source_sweeps().unwrap().is_empty());
-        store
-            .conn
-            .execute("UPDATE remote_source_sweeps SET due_at = 0", [])
-            .unwrap();
-        let mut sweeps = store.due_source_sweeps().unwrap();
-        sweeps.sort();
-        assert_eq!(
-            sweeps,
-            [
-                ("lab".to_string(), None),
-                ("lab".to_string(), Some("/scratch/orx".to_string()))
-            ]
-        );
-        store.finish_source_sweep("lab", None).unwrap();
-        assert_eq!(store.due_source_sweeps().unwrap().len(), 1);
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn orphan_cleanup_preserves_live_local_runs_and_remote_recovery_handles() {
-        let dir = std::env::temp_dir().join(format!("orx-live-orphan-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let live = uuid::Uuid::new_v4().to_string();
-        let remote = uuid::Uuid::new_v4().to_string();
-        let digest = "d".repeat(64);
-        project_with_run_artifacts(&store, "live", &live, &digest);
-        let run_dir = dir.join("local-runs").join(&live);
-        std::fs::write(run_dir.join("pid"), std::process::id().to_string()).unwrap();
-        let remote_handle = dir
-            .join("submission-handles")
-            .join(format!("{remote}.json"));
-        std::fs::write(
-            &remote_handle,
-            serde_json::json!({"kind": "ssh_job", "sourceDigest": "e".repeat(64)}).to_string(),
-        )
-        .unwrap();
-        let remote_snapshot = dir
-            .join("source-snapshots")
-            .join(format!("{}.tar", "e".repeat(64)));
-        std::fs::write(&remote_snapshot, "provider recovery source").unwrap();
-        store.conn.execute("DELETE FROM runs", []).unwrap();
-        store.cleanup_orphaned_run_artifacts().unwrap();
-        assert!(run_dir.join("repo/output").is_file());
-        assert!(dir.join("run-logs").join(format!("{live}.log")).is_file());
-        assert!(dir
-            .join("source-snapshots")
-            .join(format!("{digest}.tar"))
-            .is_file());
-        project_with_run_artifacts(&store, "deleting", "deleted-run", &digest);
-        store.delete_local_project("deleting").unwrap();
-        assert!(dir
-            .join("source-snapshots")
-            .join(format!("{digest}.tar"))
-            .is_file());
-        project_with_run_artifacts(&store, "deleting-remote", "deleted-remote", &"e".repeat(64));
-        store.delete_local_project("deleting-remote").unwrap();
-        assert!(remote_snapshot.is_file());
-        std::fs::write(run_dir.join("exit_code"), "0").unwrap();
-        // The pid is this test process, whose own group the probe would read as live.
-        std::fs::remove_file(run_dir.join("pid")).unwrap();
-        let path = dir.join("run-logs").join(format!("{live}.supervisor.lock"));
-        let mut supervisor = open_lifecycle_lock_at(&path).unwrap();
-        let guard = supervisor.write().unwrap();
-        store.cleanup_orphaned_run_artifacts().unwrap();
-        assert!(run_dir.is_dir());
-        drop(guard);
-        drop(supervisor);
-        store.cleanup_orphaned_run_artifacts().unwrap();
-        assert!(!run_dir.exists());
-        assert!(!dir
-            .join("source-snapshots")
-            .join(format!("{digest}.tar"))
-            .exists());
-        assert!(!path.exists());
-        assert!(remote_handle.is_file());
-        assert!(remote_snapshot.is_file());
-        assert!(!dir
-            .join("run-logs")
-            .join(format!("{remote}.supervisor.lock"))
-            .exists());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn orphan_cleanup_keeps_a_finished_run_while_its_process_group_lives() {
-        let dir = std::env::temp_dir().join(format!("orx-group-orphan-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let run = uuid::Uuid::new_v4().to_string();
-        project_with_run_artifacts(&store, "cancelled", &run, &"f".repeat(64));
-        let run_dir = dir.join("local-runs").join(&run);
-        let mut survivor = crate::jobs::localbox::spawn_lingering_group(&run_dir);
-        std::fs::write(run_dir.join("exit_code"), "143").unwrap();
-        let refused = store.delete_local_project("cancelled").unwrap_err();
-        assert!(
-            refused.to_string().contains("still has running processes"),
-            "{refused}"
-        );
-        store.conn.execute("DELETE FROM runs", []).unwrap();
-        store.cleanup_orphaned_run_artifacts().unwrap();
-        assert!(run_dir.join("repo/output").is_file());
-        survivor.kill().unwrap();
-        survivor.wait().unwrap();
-        store.cleanup_orphaned_run_artifacts().unwrap();
-        assert!(!run_dir.exists());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn project_deletion_cleans_run_artifacts_and_only_unreferenced_snapshots() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-delete-artifacts-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let shared = "a".repeat(64);
-        project_with_run_artifacts(&store, "first", "run-first", &shared);
-        project_with_run_artifacts(&store, "second", "run-second", &shared);
-        let zip = dir
-            .join("source-snapshots")
-            .join(format!("{}.zip", "f".repeat(64)));
-        std::fs::write(
-            &zip,
-            "Ray upload package with a different digest from the TAR",
-        )
-        .unwrap();
-        store.delete_local_project("first").unwrap();
-        assert!(!zip.exists());
-        for name in [
-            "local-runs/run-first",
-            "run-logs/run-first.log",
-            "submission-handles/run-first.json",
-        ] {
-            assert!(!dir.join(name).exists(), "{name}");
-        }
-        assert!(store.get_run("run-first").unwrap().is_none());
-        assert!(store.get_local_project("first").unwrap().is_none());
-        for name in [
-            "local-runs/run-second/repo/output",
-            "run-logs/run-second.log",
-            "submission-handles/run-second.json",
-            "repo-first/keep",
-            "repo-second/keep",
-        ] {
-            assert!(dir.join(name).is_file(), "{name}");
-        }
-        let snapshot = dir.join("source-snapshots").join(format!("{shared}.tar"));
-        let staging = dir.join("source-snapshots").join(format!("{shared}.hf"));
-        assert!(snapshot.is_file());
-        assert!(staging.is_dir());
-        // Partial previous cleanup and retries are harmless.
-        std::fs::remove_file(dir.join("run-logs/run-second.log")).unwrap();
-        store.delete_local_project("second").unwrap();
-        store.delete_local_project("second").unwrap();
-        assert!(!snapshot.exists());
-        assert!(!staging.exists());
-        assert!(!dir.join("local-runs/run-second").exists());
-        assert!(!dir.join("submission-handles/run-second.json").exists());
-        assert!(dir.join("repo-second/keep").is_file());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn project_deletion_preserves_active_runs_and_retries_after_staging() {
-        let dir = std::env::temp_dir().join(format!("orx-delete-busy-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        project_with_run_artifacts(&store, "project", "run", &"b".repeat(64));
-        store
-            .conn
-            .execute("UPDATE runs SET status = 'running'", [])
-            .unwrap();
-        assert!(store.delete_local_project("project").is_err());
-        assert!(store.get_run("run").unwrap().is_some());
-        assert!(dir.join("local-runs/run/repo/output").exists());
-        store
-            .conn
-            .execute("UPDATE runs SET status = 'done'", [])
-            .unwrap();
-        let staging_lock = store.run_artifacts_lock().unwrap();
-        let staging = staging_lock.read().unwrap();
-        assert!(store
-            .delete_local_project("project")
-            .unwrap_err()
-            .to_string()
-            .contains("busy"));
-        assert!(store.get_local_project("project").unwrap().is_some());
-        assert!(dir.join("local-runs/run/repo/output").exists());
-        drop(staging);
-        drop(staging_lock);
-        let lock_path = dir.join("run-artifacts.lock");
-        let (held_tx, held_rx) = std::sync::mpsc::channel();
-        let holder = std::thread::spawn(move || {
-            let lock = open_lifecycle_lock_at(&lock_path).unwrap();
-            let _staging = lock.read().unwrap();
-            held_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(300));
-        });
-        held_rx.recv().unwrap();
-        let started = std::time::Instant::now();
-        // Deletion waits out a submission that finishes within RUN_ARTIFACTS_WAIT.
-        store.delete_local_project("project").unwrap();
-        assert!(started.elapsed() >= Duration::from_millis(200));
-        holder.join().unwrap();
-        assert!(!dir.join("local-runs/run").exists());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn refused_project_deletion_never_reaches_the_native_purge() {
-        let dir = std::env::temp_dir().join(format!("orx-delete-order-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        project_with_run_artifacts(&store, "project", "run", &"e".repeat(64));
-        let mut session = chat_session_fixture("chat");
-        session.project_id = "project".into();
-        session.harness = "opencode".into();
-        session.native_session_id = Some("native".into());
-        store.create_chat_session(&session).unwrap();
-        let purged = std::cell::Cell::new(false);
-        let purge = || {
-            purged.set(true);
-            Ok(())
-        };
-        let refuse = |reason: &str| {
-            let error = store
-                .delete_local_project_with("project", Some(purge))
-                .unwrap_err();
-            assert!(error.to_string().contains(reason), "{error}");
-            assert!(!purged.get());
-            assert!(store.get_chat_session("chat").unwrap().is_some());
-        };
-
-        store
-            .conn
-            .execute("UPDATE runs SET status = 'running'", [])
-            .unwrap();
-        refuse("in flight");
-        store
-            .conn
-            .execute("UPDATE runs SET status = 'done'", [])
-            .unwrap();
-
-        let staging_lock = store.run_artifacts_lock().unwrap();
-        let staging = staging_lock.read().unwrap();
-        refuse("busy");
-        drop(staging);
-
-        let moving = store.acquire_data_dir_move_lock().unwrap();
-        assert!(store.claim_data_dir_move("move").unwrap());
-        refuse("being moved");
-        store.release_data_dir_move("move").unwrap();
-        drop(moving);
-
-        let native_deletion = store.lock_native_deletion().unwrap();
-        refuse("native chat deletion");
-        drop(native_deletion);
-        assert!(dir.join("local-runs/run/repo/output").is_file());
-
-        #[cfg(unix)]
-        {
-            std::fs::rename(dir.join("local-runs"), dir.join("outside")).unwrap();
-            std::os::unix::fs::symlink(dir.join("outside"), dir.join("local-runs")).unwrap();
-            refuse("Refusing artifact cleanup");
-            std::fs::remove_file(dir.join("local-runs")).unwrap();
-            std::fs::rename(dir.join("outside"), dir.join("local-runs")).unwrap();
-        }
-
-        assert!(store
-            .delete_local_project_with("project", Some(|| Err(anyhow!("purge failed"))))
-            .is_err());
-        assert!(store.get_chat_session("chat").unwrap().is_some());
-
-        store
-            .delete_local_project_with(
-                "project",
-                Some(|| {
-                    assert!(store.run_artifacts_lock()?.try_read().is_err());
-                    assert!(store.lock_native_deletion().is_err());
-                    purge()
-                }),
-            )
-            .unwrap();
-        assert!(purged.get());
-        assert!(store.get_chat_session("chat").unwrap().is_none());
-        assert!(store.get_local_project("project").unwrap().is_none());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn deleting_chats_removes_only_attachments_no_other_message_shows() {
-        let dir = std::env::temp_dir().join(format!("orx-attachments-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        project_with_run_artifacts(&store, "project", "run", &"a".repeat(64));
-        let attachments = dir.join(crate::local::chat::ATTACHMENTS_DIR);
-        std::fs::create_dir_all(&attachments).unwrap();
-        let chats: [(&str, &str, &[&str]); 3] = [
-            (
-                "first",
-                "project",
-                &["att-1__own.png", "att-2__shared.pdf", "keep.txt"],
-            ),
-            ("second", "project", &["att-3__own.png"]),
-            ("other", "elsewhere", &["att-2__shared.pdf"]),
-        ];
-        for (chat, project, files) in chats {
-            let mut session = chat_session_fixture(chat);
-            session.project_id = project.into();
-            store.create_chat_session(&session).unwrap();
-            let parts = files
-                .iter()
-                .enumerate()
-                .map(|(i, file)| serde_json::json!({ "id": format!("img{i}"), "type": "image", "text": file }))
-                .collect::<Vec<_>>();
-            store
-                .upsert_chat_message(&StoredChatMessage {
-                    id: format!("msg_{chat}"),
-                    session_id: chat.into(),
-                    role: "user".into(),
-                    parts_json: serde_json::Value::from(parts).to_string(),
-                    created_at: 1,
-                    completed_at: None,
-                    parent_id: None,
-                    base_native_session_id: None,
-                    result_native_session_id: None,
-                })
-                .unwrap();
-        }
-        for file in [
-            "att-1__own.png",
-            "att-2__shared.pdf",
-            "att-3__own.png",
-            "keep.txt",
-        ] {
-            std::fs::write(attachments.join(file), "bytes").unwrap();
-        }
-
-        store.delete_chat_session("first").unwrap();
-        assert!(!attachments.join("att-1__own.png").exists());
-        assert!(attachments.join("att-2__shared.pdf").exists());
-        store.delete_local_project("project").unwrap();
-        assert!(!attachments.join("att-3__own.png").exists());
-        assert!(attachments.join("att-2__shared.pdf").exists());
-        store.delete_chat_session("other").unwrap();
-        assert!(!attachments.join("att-2__shared.pdf").exists());
-        assert!(attachments.join("keep.txt").exists());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn attachment_sweep_spares_shown_recent_and_foreign_files() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-attachment-sweep-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        assert!(!store.cleanup_orphaned_chat_attachments().unwrap());
-        store
-            .create_chat_session(&chat_session_fixture("chat"))
-            .unwrap();
-        store
-            .upsert_chat_message(&StoredChatMessage {
-                id: "msg".into(),
-                session_id: "chat".into(),
-                role: "user".into(),
-                parts_json: r#"[{"id":"img0","type":"image","text":"att-1__shown.png"}]"#.into(),
-                created_at: 1,
-                completed_at: None,
-                parent_id: None,
-                base_native_session_id: None,
-                result_native_session_id: None,
-            })
-            .unwrap();
-        let attachments = dir.join(crate::local::chat::ATTACHMENTS_DIR);
-        std::fs::create_dir_all(&attachments).unwrap();
-        let old = std::time::SystemTime::now() - 2 * CHAT_ATTACHMENT_SETTLE;
-        for file in ["att-1__shown.png", "att-2__orphan.png", "notes.txt"] {
-            let file = std::fs::File::create(attachments.join(file)).unwrap();
-            file.set_modified(old).unwrap();
-        }
-        std::fs::write(attachments.join("att-3__unsent.png"), "bytes").unwrap();
-
-        let moving = store.acquire_data_dir_move_lock().unwrap();
-        assert!(store.claim_data_dir_move("move").unwrap());
-        store.cleanup_orphaned_chat_attachments().unwrap();
-        assert!(attachments.join("att-2__orphan.png").exists());
-        store.release_data_dir_move("move").unwrap();
-        drop(moving);
-
-        let hold = store.hold_off_data_dir_move().unwrap().unwrap();
-        assert!(store.acquire_data_dir_move_lock().is_err());
-        drop(hold);
-
-        assert!(!store.cleanup_orphaned_chat_attachments().unwrap());
-        assert!(!attachments.join("att-2__orphan.png").exists());
-        for kept in ["att-1__shown.png", "att-3__unsent.png", "notes.txt"] {
-            assert!(attachments.join(kept).exists(), "{kept}");
-        }
-
-        let orphans = ["att-4__a.png", "att-5__b.png", "att-6__c.png"];
-        for file in orphans {
-            let file = std::fs::File::create(attachments.join(file)).unwrap();
-            file.set_modified(old).unwrap();
-        }
-        let passes = (0..=orphans.len())
-            .take_while(|_| {
-                store
-                    .cleanup_orphaned_chat_attachments_within(Duration::ZERO)
-                    .unwrap()
-            })
-            .count();
-        assert_eq!(
-            passes,
-            orphans.len(),
-            "each exhausted pass still removes one"
-        );
-        assert!(orphans.iter().all(|file| !attachments.join(file).exists()));
-        assert!(attachments.join("att-1__shown.png").exists());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn project_deletion_rejects_unsafe_artifact_identifiers() {
-        let dir = std::env::temp_dir().join(format!("orx-delete-unsafe-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        project_with_run_artifacts(&store, "project", "run", &"c".repeat(64));
-        store
-            .conn
-            .execute("UPDATE runs SET id = '../repo-project'", [])
-            .unwrap();
-        assert!(store.delete_local_project("project").is_err());
-        store
-            .conn
-            .execute(
-                "UPDATE runs SET id = 'run', backend_json = ?1",
-                [r#"{"kind":"local_job","sourceDigest":"../repo-project"}"#],
-            )
-            .unwrap();
-        // Snapshot removal works from directory names, so a bad digest cannot steer it.
-        store.delete_local_project("project").unwrap();
-        assert!(dir.join("repo-project/keep").is_file());
-        assert!(!dir.join("local-runs/run").exists());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn project_deletion_does_not_follow_symlinked_artifact_roots() {
-        let dir = std::env::temp_dir().join(format!("orx-delete-symlink-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        project_with_run_artifacts(&store, "project", "run", &"d".repeat(64));
-        std::fs::rename(dir.join("local-runs"), dir.join("outside")).unwrap();
-        std::os::unix::fs::symlink(dir.join("outside"), dir.join("local-runs")).unwrap();
-        assert!(store.delete_local_project("project").is_err());
-        assert!(store.get_run("run").unwrap().is_some());
-        assert!(dir.join("outside/run/repo/output").is_file());
-        assert!(dir.join("run-logs/run.log").is_file());
-        assert!(store.cleanup_orphaned_run_artifacts().is_err());
-        std::fs::remove_file(dir.join("local-runs")).unwrap();
-        std::fs::rename(dir.join("outside"), dir.join("local-runs")).unwrap();
-        store.delete_local_project("project").unwrap();
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn lifecycle_lock_keeps_legacy_inode() {
-        let config_dir = std::env::temp_dir().join(format!("orx-lock-{}", uuid::Uuid::new_v4()));
-        let lock = open_lifecycle_lock_in(&config_dir).unwrap();
-        let legacy = config_dir.join("orx.lifecycle.lock");
-        let path = lifecycle_lock_path_in(&config_dir);
-        assert!(same_file::is_same_file(legacy, &path).unwrap());
-        assert!(path.parent().unwrap().is_dir());
-        assert!(!config_dir
-            .join("credentials.json")
-            .starts_with(path.parent().unwrap()));
-        drop(lock);
-        std::fs::remove_dir_all(config_dir).unwrap();
-    }
-
-    #[test]
-    fn lifecycle_lock_rejects_replaced_entry() {
-        let config_dir = std::env::temp_dir().join(format!("orx-lock-{}", uuid::Uuid::new_v4()));
-        let lock = open_lifecycle_lock_in(&config_dir).unwrap();
-        let path = lifecycle_lock_path_in(&config_dir);
-        drop(lock);
-        std::fs::remove_file(&path).unwrap();
-        std::fs::write(&path, "replacement").unwrap();
-        assert!(open_lifecycle_lock_in(&config_dir).is_err());
-        std::fs::remove_dir_all(config_dir).unwrap();
-    }
-
-    #[test]
-    fn lifecycle_lock_uses_legacy_when_dedicated_dir_cannot_be_created() {
-        let config_dir = std::env::temp_dir().join(format!("orx-lock-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(config_dir.join("locks"), "not a directory").unwrap();
-        assert!(open_lifecycle_lock_in(&config_dir).is_ok());
-        std::fs::remove_dir_all(config_dir).unwrap();
-    }
-
-    #[test]
-    fn human_bytes_scales() {
-        assert_eq!(human_bytes(512), "512 B");
-        assert_eq!(human_bytes(2048), "2.0 KB");
-        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MB");
-    }
-
-    #[test]
-    fn legacy_ssh_tool_failures_require_a_fresh_check() {
-        let dir = std::env::temp_dir().join(format!(
-            "orx-store-legacy-ssh-tests-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let conn = Connection::open(dir.join("orx.db")).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE ssh_host_tests (
-                 host TEXT PRIMARY KEY,
-                 reachable INTEGER NOT NULL,
-                 git_found INTEGER NOT NULL,
-                 tools_found INTEGER NOT NULL DEFAULT 0,
-                 error TEXT,
-                 tested_at INTEGER NOT NULL
-             );
-             INSERT INTO ssh_host_tests VALUES ('legacy-tools', 1, 0, 0, NULL, 1);
-             INSERT INTO ssh_host_tests VALUES ('legacy-connect', 0, 0, 0, 'timed out', 2);",
-        )
-        .unwrap();
-        drop(conn);
-
-        let store = Store::open_at(dir.clone()).unwrap();
-        let tests = store.list_ssh_host_tests().unwrap();
-        assert_eq!(tests.len(), 1);
-        assert_eq!(tests[0].host, "legacy-connect");
-
-        drop(store);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn workspace_state_roundtrips_without_touching_project_activity_or_preferences() {
-        let dir = std::env::temp_dir().join(format!("orx-workspace-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        for id in ["first", "second"] {
-            store
-                .create_local_project(&LocalProject {
-                    id: id.into(),
-                    name: id.into(),
-                    slug: id.into(),
-                    github_owner: String::new(),
-                    github_repo: String::new(),
-                    github_sync_enabled: false,
-                    baseline_branch: "main".into(),
-                    repo_path: dir.join(id).to_string_lossy().into_owned(),
-                    run_command: None,
-                    paper_id: None,
-                    created_at: 1,
-                    updated_at: 2,
-                })
-                .unwrap();
-        }
-        let value = serde_json::json!({
-            "version": 1,
-            "lastLocation": "/projects/first/tasks/new",
-            "lastTaskId": null,
-            "tasks": {"new": {
-                "tabs": [
-                    {"kind":"home", "view":"files"},
-                    {"kind":"experiment", "experimentId":"experiment", "view":"terminal", "runId":"run"},
-                    {"kind":"file", "path":"paper.tex", "source":"repo", "sessionId":"session", "ref":"main", "line":12},
-                    {"kind":"code", "experimentId":"experiment", "branch":"main", "view":"changes"},
-                    {"kind":"plan", "sessionId":"session", "promptId":"prompt"},
-                    {"kind":"subagent", "sessionId":"session", "spawnPartId":"part"}
-                ],
-                "active":{"kind":"home", "view":"files"}, "previewKey":"file:paper.tex",
-                "history":["home", "file:paper.tex"], "expanded":{"files":["src"]},
-                "scroll":{"file:paper.tex":{"top":23.5,"left":2.0}}, "sourceModes":{"file:paper.tex":true},
-                "filesView":"changes", "scope":"agent", "panelMax":true,
-                "treeViewport":{"x":-24.0,"y":18.0,"zoom":1.4}
-            }}
-        });
-        let workspace: WorkspaceState = serde_json::from_value(value.clone()).unwrap();
-        assert!(store.project_workspace_state("first").unwrap().is_none());
-        assert!(store
-            .set_project_workspace_state("first", &workspace)
-            .unwrap());
-        assert!(!store
-            .set_project_workspace_state("missing", &workspace)
-            .unwrap());
-        assert!(store.project_workspace_state("second").unwrap().is_none());
-        assert_eq!(
-            store
-                .get_local_project("first")
-                .unwrap()
-                .unwrap()
-                .updated_at,
-            2
-        );
-        let preferences = store.ui_state().unwrap();
-        let global: GlobalWorkspaceState = serde_json::from_value(serde_json::json!({
-            "lastLocation":"/projects/first/settings/storage", "railOpen":false,
-            "panelWidth":620, "railWidth":280, "experimentsView":"table"
-        }))
-        .unwrap();
-        store.set_global_workspace_state(&global).unwrap();
-        assert_eq!(
-            store.ui_state().unwrap().preferred_agent,
-            preferences.preferred_agent
-        );
-        assert_eq!(
-            store.ui_state().unwrap().onboarding_completed,
-            preferences.onboarding_completed
-        );
-        store.set_tour_completed(true).unwrap();
-        store.set_onboarding_completed(true).unwrap();
-        store
-            .set_preferred_agent(&StoredAgentSelection {
-                harness: "codex".into(),
-                model: None,
-                service_tier: None,
-                permission_mode: None,
-                reasoning_level: None,
-            })
-            .unwrap();
-        assert_eq!(store.ui_state().unwrap().workspace, Some(global.clone()));
-        drop(store);
-        let store = Store::open_at(dir.clone()).unwrap();
-        assert_eq!(
-            serde_json::to_value(store.project_workspace_state("first").unwrap()).unwrap(),
-            value
-        );
-        assert_eq!(store.ui_state().unwrap().workspace, Some(global));
-        for corrupt in [
-            "not json",
-            "{\"version\":2,\"lastLocation\":null,\"tasks\":{}}",
-        ] {
-            store
-                .conn
-                .execute(
-                    "UPDATE local_projects SET workspace_state_json = ?1 WHERE id = 'first'",
-                    params![corrupt],
-                )
-                .unwrap();
-            assert!(store.project_workspace_state("first").unwrap().is_none());
-        }
-        drop(store);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn ui_state_roundtrips_functional_preferences() {
-        let dir = std::env::temp_dir().join(format!("orx-store-ui-state-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        assert_eq!(
-            store.ui_state().unwrap(),
-            StoredUiState {
-                onboarding_completed: false,
-                tour_completed: false,
-                preferred_agent: None,
-                workspace: None,
-                preferred_autonomy: None,
-            }
-        );
-
-        let selection = StoredAgentSelection {
-            harness: "codex".into(),
-            model: Some("gpt-5.6".into()),
-            service_tier: Some("priority".into()),
-            permission_mode: Some("plan".into()),
-            reasoning_level: Some("high".into()),
-        };
-        store.set_onboarding_completed(true).unwrap();
-        store.set_tour_completed(true).unwrap();
-        store.set_preferred_agent(&selection).unwrap();
-        store.set_preferred_autonomy(Autonomy::Copilot).unwrap();
-
-        assert_eq!(
-            store.ui_state().unwrap(),
-            StoredUiState {
-                onboarding_completed: true,
-                tour_completed: true,
-                preferred_agent: Some(selection),
-                workspace: None,
-                preferred_autonomy: Some(Autonomy::Copilot),
-            }
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn ui_state_singleton_seeds_existing_projects_and_latest_session() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-store-ui-migrate-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_local_project(&LocalProject {
-                id: "project".into(),
-                name: "Project".into(),
-                slug: "project".into(),
-                github_owner: String::new(),
-                github_repo: String::new(),
-                github_sync_enabled: false,
-                baseline_branch: "main".into(),
-                repo_path: dir.join("project").to_string_lossy().into_owned(),
-                run_command: None,
-                paper_id: None,
-                created_at: 1,
-                updated_at: 1,
-            })
-            .unwrap();
-        let mut older = chat_session_fixture("older");
-        older.harness = "codex".into();
-        store.create_chat_session(&older).unwrap();
-        let mut session = chat_session_fixture("latest");
-        session.harness = "claude-code".into();
-        session.model = Some("model".into());
-        session.permission_mode = Some("plan".into());
-        session.updated_at = 2;
-        store.create_chat_session(&session).unwrap();
-        store.conn.execute("DELETE FROM ui_state", []).unwrap();
-        drop(store);
-
-        let migrated = Store::open_at(dir.clone()).unwrap().ui_state().unwrap();
-        assert!(migrated.onboarding_completed);
-        assert!(migrated.tour_completed);
-        let preferred = migrated.preferred_agent.unwrap();
-        assert_eq!(preferred.harness, "claude-code");
-        assert_eq!(preferred.permission_mode.as_deref(), Some("auto"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn chat_session_context_usage_roundtrips() {
-        let dir = std::env::temp_dir().join(format!("orx-store-ctxusage-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        // Fresh session: no usage yet.
-        assert!(store
-            .get_chat_session("chat_1")
-            .unwrap()
-            .unwrap()
-            .context_usage_json
-            .is_none());
-        // Set, then read it back verbatim.
-        let json = r#"{"usedTokens":27564,"contextWindow":200000}"#;
-        store
-            .set_chat_session_context_usage("chat_1", json)
-            .unwrap();
-        assert_eq!(
-            store
-                .get_chat_session("chat_1")
-                .unwrap()
-                .unwrap()
-                .context_usage_json
-                .as_deref(),
-            Some(json)
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn permission_and_plan_migration_preserves_each_harness_native_contract() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-store-plan-migrate-{}", uuid::Uuid::new_v4()));
-        {
-            let store = Store::open_at(dir.clone()).unwrap();
-            for (id, harness, mode) in [
-                ("claude_manual", "claude-code", "ask"),
-                ("claude_edits", "claude-code", "accept-edits"),
-                ("claude_plan", "claude-code", "plan"),
-                ("codex_plan", "codex", "plan"),
-                ("codex_auto", "codex", "auto"),
-                ("codex_bypass", "codex", "bypass"),
-                ("codex_invalid", "codex", "retired-mode"),
-                ("open_plan", "opencode", "plan"),
-                ("open_auto", "opencode", "auto"),
-                ("open_bypass", "opencode", "bypass"),
-            ] {
-                let mut session = chat_session_fixture(id);
-                session.harness = harness.into();
-                session.permission_mode = Some(mode.into());
-                store.create_chat_session(&session).unwrap();
-            }
-        }
-        let store = Store::open_at(dir.clone()).unwrap();
-        let state = |id: &str| {
-            let session = store.get_chat_session(id).unwrap().unwrap();
-            (session.permission_mode.unwrap(), session.plan_mode)
-        };
-        assert_eq!(state("claude_manual"), ("manual".into(), false));
-        assert_eq!(state("claude_edits"), ("acceptEdits".into(), false));
-        assert_eq!(state("claude_plan"), ("plan".into(), false));
-        assert_eq!(state("codex_plan"), ("ask".into(), true));
-        assert_eq!(state("codex_auto"), ("approve-for-me".into(), false));
-        assert_eq!(state("codex_bypass"), ("full-access".into(), false));
-        assert_eq!(state("codex_invalid"), ("approve-for-me".into(), false));
-        assert_eq!(state("open_plan"), ("default".into(), true));
-        assert_eq!(state("open_auto"), ("default".into(), false));
-        assert_eq!(state("open_bypass"), ("auto-approve".into(), false));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn codex_plan_reset_marker_roundtrips_and_clears() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-store-plan-reset-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let mut session = chat_session_fixture("codex");
-        session.harness = "codex".into();
-        session.permission_mode = Some("approve-for-me".into());
-        store.create_chat_session(&session).unwrap();
-        store
-            .set_chat_session_plan_state("codex", false, true)
-            .unwrap();
-        assert!(
-            store
-                .get_chat_session("codex")
-                .unwrap()
-                .unwrap()
-                .plan_reset_pending
-        );
-        store.clear_chat_session_plan_reset("codex").unwrap();
-        assert!(
-            !store
-                .get_chat_session("codex")
-                .unwrap()
-                .unwrap()
-                .plan_reset_pending
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn chat_message_existence_tracks_persisted_messages() {
-        let dir = std::env::temp_dir().join(format!("orx-store-messages-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        assert!(!store.has_chat_messages("chat_1").unwrap());
-
-        store
-            .upsert_chat_message(&StoredChatMessage {
-                id: "msg_1".into(),
-                session_id: "chat_1".into(),
-                role: "user".into(),
-                parts_json: "[]".into(),
-                created_at: 1,
-                completed_at: None,
-                parent_id: None,
-                base_native_session_id: None,
-                result_native_session_id: None,
-            })
-            .unwrap();
-        assert!(store.has_chat_messages("chat_1").unwrap());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn chat_turn_fixture(id: &str, client_turn_id: &str) -> StoredChatTurn {
-        StoredChatTurn {
-            id: id.into(),
-            session_id: "chat_1".into(),
-            user_message_id: Some(format!("msg_{id}")),
-            assistant_message_id: format!("assistant_{id}"),
-            client_turn_id: client_turn_id.into(),
-            request_hash: "hash-a".into(),
-            prepared_input: "prepared".into(),
-            settings_json: "{}".into(),
-            state: "preparing".into(),
-            delivery_state: "not_sent".into(),
-            attempt_count: 0,
-            next_retry_at: None,
-            error_kind: None,
-            error_message: None,
-            recovery_action: None,
-            recovered_by_turn_id: None,
-            created_at: 2,
-            updated_at: 2,
-        }
-    }
-
-    #[test]
-    fn named_model_history_is_scoped_to_the_native_thread() {
-        let dir = std::env::temp_dir().join(format!("orx-store-model-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        let mut turn = chat_turn_fixture("one", "client-1");
-        turn.settings_json = r#"{"model":"gpt-6-astra-canary-invalid"}"#.into();
-        store.admit_chat_turn(None, &turn).unwrap();
-        store
-            .upsert_chat_message(&StoredChatMessage {
-                id: turn.assistant_message_id,
-                session_id: "chat_1".into(),
-                role: "assistant".into(),
-                parts_json: "[]".into(),
-                created_at: 2,
-                completed_at: None,
-                parent_id: None,
-                base_native_session_id: None,
-                result_native_session_id: Some("old-thread".into()),
-            })
-            .unwrap();
-        assert!(store
-            .chat_native_thread_has_named_model("chat_1", "old-thread")
-            .unwrap());
-        assert!(!store
-            .chat_native_thread_has_named_model("chat_1", "fresh-thread")
-            .unwrap());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn chat_turn_admission_is_atomic_and_idempotent() {
-        let dir = std::env::temp_dir().join(format!("orx-store-turns-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        let turn = chat_turn_fixture("one", "client-1");
-        let user = StoredChatMessage {
-            id: turn.user_message_id.clone().unwrap(),
-            session_id: "chat_1".into(),
-            role: "user".into(),
-            parts_json: "[]".into(),
-            created_at: 2,
-            completed_at: None,
-            parent_id: None,
-            base_native_session_id: None,
-            result_native_session_id: None,
-        };
-        assert_eq!(
-            store.admit_chat_turn(Some(&user), &turn).unwrap(),
-            ChatTurnAdmission::Inserted
-        );
-        assert!(matches!(
-            store.admit_chat_turn(Some(&user), &turn).unwrap(),
-            ChatTurnAdmission::Existing(existing) if existing.id == turn.id
-        ));
-        assert_eq!(store.list_chat_messages("chat_1").unwrap().len(), 1);
-        assert_eq!(
-            store
-                .get_chat_session("chat_1")
-                .unwrap()
-                .unwrap()
-                .active_leaf_id
-                .as_deref(),
-            Some(user.id.as_str())
-        );
-
-        let mut conflict = turn.clone();
-        conflict.id = "two".into();
-        conflict.request_hash = "hash-b".into();
-        assert_eq!(
-            store.admit_chat_turn(None, &conflict).unwrap(),
-            ChatTurnAdmission::Conflict
-        );
-        assert_eq!(
-            store
-                .get_chat_turn_by_client_id("chat_1", "client-1")
-                .unwrap()
-                .unwrap()
-                .id,
-            "one"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn submission_lookup_uses_client_ids_for_queued_and_completed_turns() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-store-submissions-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        store
-            .insert_queued_chat_message(&StoredQueuedChatMessage {
-                id: "q_queue-id".into(),
-                session_id: "chat_1".into(),
-                client_turn_id: "ct_queue-id".into(),
-                request_hash: "hash".into(),
-                payload_json: "{}".into(),
-                created_at: 1,
-            })
-            .unwrap();
-        assert!(store.has_chat_submission("chat_1", "ct_queue-id").unwrap());
-        assert!(!store.has_chat_submission("chat_1", "q_queue-id").unwrap());
-        assert!(!store.has_chat_submission("another", "ct_queue-id").unwrap());
-        let mut turn = chat_turn_fixture("finished", "ct_finished");
-        turn.state = "completed".into();
-        store.admit_chat_turn(None, &turn).unwrap();
-        assert!(store.has_chat_submission("chat_1", "ct_finished").unwrap());
-        assert!(store.claim_steer("chat_1", "ct_steer", "hash").unwrap());
-        assert!(!store.has_chat_submission("chat_1", "ct_steer").unwrap());
-        store.finish_steer("chat_1", "ct_steer").unwrap();
-        assert!(store.has_chat_submission("chat_1", "ct_steer").unwrap());
-        assert!(!store.has_chat_submission("another", "ct_steer").unwrap());
-        store.delete_queued_chat_message("q_queue-id").unwrap();
-        assert!(!store.has_chat_submission("chat_1", "ct_queue-id").unwrap());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn unfinished_turns_reconcile_by_delivery_certainty() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-store-reconcile-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        let retry = chat_turn_fixture("retry", "client-retry");
-        store.admit_chat_turn(None, &retry).unwrap();
-        let mut keep_going = chat_turn_fixture("continue", "client-continue");
-        keep_going.delivery_state = "unknown".into();
-        keep_going.state = "running".into();
-        store.admit_chat_turn(None, &keep_going).unwrap();
-
-        let reconciled = store.reconcile_unfinished_chat_turns().unwrap();
-        assert_eq!(reconciled.len(), 2);
-        assert_eq!(
-            store
-                .get_chat_turn("chat_1", "retry")
-                .unwrap()
-                .unwrap()
-                .recovery_action
-                .as_deref(),
-            Some("retry")
-        );
-        assert_eq!(
-            store
-                .get_chat_turn("chat_1", "continue")
-                .unwrap()
-                .unwrap()
-                .recovery_action
-                .as_deref(),
-            Some("continue")
-        );
-        assert!(store
-            .mark_chat_turn_recovered("continue", "recovery-turn")
-            .unwrap());
-        let reconciled_again = store.reconcile_unfinished_chat_turns().unwrap();
-        assert!(reconciled_again.iter().all(|turn| turn.id != "continue"));
-        store.delete_chat_session("chat_1").unwrap();
-        assert!(store.get_chat_turn("chat_1", "retry").unwrap().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn unfinished_turn_reconciliation_respects_live_leases() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-store-live-turn-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        let mut turn = chat_turn_fixture("running", "client-running");
-        turn.state = "running".into();
-        store.admit_chat_turn(None, &turn).unwrap();
-        assert!(store.claim_chat_turn("chat_1", "owner").unwrap());
-
-        assert!(store.reconcile_unfinished_chat_turns().unwrap().is_empty());
-        assert_eq!(
-            store
-                .get_chat_turn("chat_1", "running")
-                .unwrap()
-                .unwrap()
-                .state,
-            "running"
-        );
-
-        store
-            .conn
-            .execute(
-                "UPDATE chat_turn_leases SET heartbeat_at = ?1 WHERE chat_session_id = 'chat_1'",
-                params![now_ms() - CHAT_TURN_LEASE_TTL_MS - 1],
-            )
-            .unwrap();
-        assert_eq!(
-            store
-                .reconcile_expired_unfinished_chat_turns()
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(store
-            .reconcile_expired_unfinished_chat_turns()
-            .unwrap()
-            .is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn chat_completion_time_survives_reload_and_partial_updates() {
-        let dir = std::env::temp_dir().join(format!("orx-chat-time-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        let mut message = StoredChatMessage {
-            id: "answer".into(),
-            session_id: "chat_1".into(),
-            role: "assistant".into(),
-            parts_json: "[]".into(),
-            created_at: 1000,
-            completed_at: Some(165000),
-            parent_id: None,
-            base_native_session_id: None,
-            result_native_session_id: None,
-        };
-        store.upsert_chat_message(&message).unwrap();
-        message.completed_at = None;
-        store.upsert_chat_message(&message).unwrap();
-        drop(store);
-        let store = Store::open_at(dir.clone()).unwrap();
-        assert_eq!(
-            store
-                .get_chat_message("answer")
-                .unwrap()
-                .unwrap()
-                .completed_at,
-            Some(165000)
-        );
-        assert_eq!(
-            store.list_chat_messages("chat_1").unwrap()[0].completed_at,
-            Some(165000)
-        );
-        drop(store);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn migration_chains_a_legacy_transcript_into_one_branch() {
-        let dir = std::env::temp_dir().join(format!("orx-store-tree-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        for (i, (id, role)) in [("m1", "user"), ("m2", "assistant"), ("m3", "user")]
-            .into_iter()
-            .enumerate()
-        {
-            store
-                .upsert_chat_message(&StoredChatMessage {
-                    id: id.into(),
-                    session_id: "chat_1".into(),
-                    role: role.into(),
-                    parts_json: "[]".into(),
-                    created_at: i as i64,
-                    completed_at: None,
-                    parent_id: None,
-                    base_native_session_id: None,
-                    result_native_session_id: None,
-                })
-                .unwrap();
-        }
-        // Rewind the marker so reopening replays the backfill against rows that
-        // look exactly like a pre-fork database: every parent NULL.
-        store.conn.pragma_update(None, "user_version", 0).unwrap();
-        store
-            .conn
-            .execute(
-                "UPDATE chat_sessions SET active_leaf_id = NULL, native_session_id = 'sess-abc'",
-                [],
-            )
-            .unwrap();
-        drop(store);
-
-        let store = Store::open_at(dir.clone()).unwrap();
-        let parents = store
-            .list_chat_messages("chat_1")
-            .unwrap()
-            .into_iter()
-            .map(|m| (m.id, m.parent_id))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            parents,
-            vec![
-                ("m1".to_string(), None),
-                ("m2".to_string(), Some("m1".into())),
-                ("m3".to_string(), Some("m2".into())),
-            ]
-        );
-        // The session resumes where it left off, not at the start.
-        let session = store.get_chat_session("chat_1").unwrap().unwrap();
-        assert_eq!(session.active_leaf_id.as_deref(), Some("m3"));
-        // The newest message inherits the live harness id, so paging back to a
-        // pre-upgrade branch resumes that conversation instead of starting over.
-        let tip = store.get_chat_message("m3").unwrap().unwrap();
-        assert_eq!(tip.result_native_session_id.as_deref(), Some("sess-abc"));
-        assert_eq!(
-            store
-                .get_chat_message("m1")
-                .unwrap()
-                .unwrap()
-                .result_native_session_id,
-            None
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn retry_reuses_the_turn_without_duplicating_the_user_message() {
-        let dir = std::env::temp_dir().join(format!("orx-store-retry-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        let turn = chat_turn_fixture("turn_1", "client_1");
-        let user = StoredChatMessage {
-            id: turn.user_message_id.clone().unwrap(),
-            session_id: "chat_1".into(),
-            role: "user".into(),
-            parts_json: "[]".into(),
-            created_at: 1,
-            completed_at: None,
-            parent_id: None,
-            base_native_session_id: None,
-            result_native_session_id: None,
-        };
-        store.admit_chat_turn(Some(&user), &turn).unwrap();
-        assert!(store
-            .fail_chat_turn("turn_1", "not_sent", "setup", "failed", Some("retry"))
-            .unwrap());
-        store
-            .upsert_chat_message(&StoredChatMessage {
-                id: turn.assistant_message_id.clone(),
-                role: "assistant".into(),
-                completed_at: Some(2000),
-                ..user.clone()
-            })
-            .unwrap();
-        assert!(store.reset_chat_turn_for_retry("turn_1", 3000).unwrap());
-        assert_eq!(
-            store
-                .get_chat_message(&turn.assistant_message_id)
-                .unwrap()
-                .unwrap()
-                .completed_at,
-            None
-        );
-        assert_eq!(
-            store
-                .get_chat_message(&turn.assistant_message_id)
-                .unwrap()
-                .unwrap()
-                .created_at,
-            3000
-        );
-        assert_eq!(store.list_chat_messages("chat_1").unwrap().len(), 2);
-        assert_eq!(
-            store
-                .get_chat_turn("chat_1", "turn_1")
-                .unwrap()
-                .unwrap()
-                .state,
-            "preparing"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn explicit_interrupt_clears_a_racing_terminal_recovery() {
-        let dir = std::env::temp_dir().join(format!(
-            "orx-store-interrupt-recovery-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        let turn = chat_turn_fixture("turn_1", "client_1");
-        store.admit_chat_turn(None, &turn).unwrap();
-        assert!(store
-            .fail_chat_turn("turn_1", "not_sent", "setup", "failed", Some("retry"))
-            .unwrap());
-
-        store.interrupt_chat_turn("turn_1").unwrap();
-
-        let interrupted = store.get_chat_turn("chat_1", "turn_1").unwrap().unwrap();
-        assert_eq!(interrupted.state, "interrupted");
-        assert!(interrupted.recovery_action.is_none());
-        assert!(!store.reset_chat_turn_for_retry("turn_1", 3000).unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn continue_recovery_claim_and_message_cleanup_are_idempotent() {
-        let dir = std::env::temp_dir().join(format!("orx-store-continue-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        let mut turn = chat_turn_fixture("turn_1", "client_1");
-        turn.state = "failed".into();
-        turn.delivery_state = "unknown".into();
-        turn.recovery_action = Some("continue".into());
-        store.admit_chat_turn(None, &turn).unwrap();
-        let assistant = StoredChatMessage {
-            id: turn.assistant_message_id.clone(),
-            session_id: "chat_1".into(),
-            role: "assistant".into(),
-            parts_json: "[]".into(),
-            created_at: 1,
-            completed_at: None,
-            parent_id: None,
-            base_native_session_id: None,
-            result_native_session_id: None,
-        };
-        assert!(store
-            .mark_chat_turn_recovered_with_message("turn_1", "recovery_1", &assistant)
-            .unwrap());
-        assert!(!store
-            .mark_chat_turn_recovered_with_message("turn_1", "recovery_2", &assistant)
-            .unwrap());
-        let recovered = store.get_chat_turn("chat_1", "turn_1").unwrap().unwrap();
-        assert_eq!(
-            recovered.recovered_by_turn_id.as_deref(),
-            Some("recovery_1")
-        );
-        assert!(recovered.recovery_action.is_none());
-        assert_eq!(
-            store
-                .get_chat_message(&assistant.id)
-                .unwrap()
-                .unwrap()
-                .parts_json,
-            "[]"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn synthetic_recovery_message_stays_on_the_failed_turn_branch() {
-        let dir = std::env::temp_dir().join(format!(
-            "orx-store-recovery-branch-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        let mut turn = chat_turn_fixture("turn_1", "client_1");
-        turn.state = "failed".into();
-        turn.recovery_action = Some("retry".into());
-        let user = StoredChatMessage {
-            id: turn.user_message_id.clone().unwrap(),
-            session_id: "chat_1".into(),
-            role: "user".into(),
-            parts_json: "[]".into(),
-            created_at: 1,
-            completed_at: None,
-            parent_id: None,
-            base_native_session_id: Some("native_1".into()),
-            result_native_session_id: None,
-        };
-        store.admit_chat_turn(Some(&user), &turn).unwrap();
-        let recovery = StoredChatMessage {
-            id: turn.assistant_message_id.clone(),
-            session_id: "chat_1".into(),
-            role: "assistant".into(),
-            parts_json: "[]".into(),
-            created_at: 2,
-            completed_at: None,
-            parent_id: Some(user.id.clone()),
-            base_native_session_id: Some("native_1".into()),
-            result_native_session_id: None,
-        };
-        assert!(store
-            .upsert_chat_recovery_message_if_actionable(&turn.id, &recovery)
-            .unwrap());
-        assert_eq!(
-            store
-                .get_chat_message(&recovery.id)
-                .unwrap()
-                .unwrap()
-                .parent_id
-                .as_deref(),
-            Some(user.id.as_str())
-        );
-        assert_eq!(
-            store
-                .get_chat_session("chat_1")
-                .unwrap()
-                .unwrap()
-                .active_leaf_id
-                .as_deref(),
-            Some(recovery.id.as_str())
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn recovery_settings_replace_nullable_axes_atomically() {
-        let dir = std::env::temp_dir().join(format!("orx-store-settings-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let mut session = chat_session_fixture("chat_1");
-        session.model = Some("old-model".into());
-        session.service_tier = Some("priority".into());
-        session.permission_mode = Some("ask".into());
-        session.reasoning_level = Some("high".into());
-        store.create_chat_session(&session).unwrap();
-
-        store
-            .set_chat_session_recovery_settings(
-                "chat_1",
-                None,
-                Some("default"),
-                None,
-                Some((true, false)),
-                Some("low"),
-            )
-            .unwrap();
-        let recovered = store.get_chat_session("chat_1").unwrap().unwrap();
-        assert!(recovered.model.is_none());
-        assert_eq!(recovered.service_tier.as_deref(), Some("default"));
-        assert!(recovered.permission_mode.is_none());
-        assert!(recovered.plan_mode);
-        assert_eq!(recovered.reasoning_level.as_deref(), Some("low"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn steer_and_turn_admission_cannot_claim_the_same_client_id() {
-        let dir = std::env::temp_dir().join(format!("orx-steer-claim-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        assert!(store.claim_steer("chat_1", "ct1", "hash").unwrap());
-        let turn = chat_turn_fixture("turn1", "ct1");
-        assert!(matches!(
-            store.admit_chat_turn(None, &turn).unwrap(),
-            ChatTurnAdmission::Conflict
-        ));
-        let queued = StoredQueuedChatMessage {
-            id: "q1".into(),
-            session_id: "chat_1".into(),
-            client_turn_id: "ct1".into(),
-            request_hash: "hash".into(),
-            payload_json: "{}".into(),
-            created_at: 1,
-        };
-        assert!(store.insert_queued_chat_message(&queued).is_err());
-        let other = chat_turn_fixture("turn2", "ct2");
-        assert!(matches!(
-            store.admit_chat_turn(None, &other).unwrap(),
-            ChatTurnAdmission::Inserted
-        ));
-        assert!(!store.claim_steer("chat_1", "ct2", "hash").unwrap());
-        let queued_first = StoredQueuedChatMessage {
-            id: "q3".into(),
-            session_id: "chat_1".into(),
-            client_turn_id: "ct3".into(),
-            request_hash: "hash".into(),
-            payload_json: "{}".into(),
-            created_at: 1,
-        };
-        store.insert_queued_chat_message(&queued_first).unwrap();
-        assert!(!store.claim_steer("chat_1", "ct3", "hash").unwrap());
-        drop(store);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn concurrent_steer_and_turn_admission_have_one_winner() {
-        let dir = std::env::temp_dir().join(format!("orx-steer-race-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        for i in 0..10 {
-            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-            let steer_dir = dir.clone();
-            let turn_dir = dir.clone();
-            let steer_barrier = barrier.clone();
-            let id = format!("client-{i}");
-            let steer_id = id.clone();
-            let turn_id = id.clone();
-            let steer = std::thread::spawn(move || {
-                let store = Store::open_at(steer_dir).unwrap();
-                steer_barrier.wait();
-                store.claim_steer("chat_1", &steer_id, "hash").unwrap()
-            });
-            let turn = std::thread::spawn(move || {
-                let store = Store::open_at(turn_dir).unwrap();
-                let turn = chat_turn_fixture(&format!("turn-{i}"), &turn_id);
-                barrier.wait();
-                matches!(
-                    store.admit_chat_turn(None, &turn).unwrap(),
-                    ChatTurnAdmission::Inserted
-                )
-            });
-            assert_ne!(steer.join().unwrap(), turn.join().unwrap());
-        }
-        drop(store);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn queued_chat_messages_survive_reopen_and_delete_with_session() {
-        let dir = std::env::temp_dir().join(format!("orx-store-queue-{}", uuid::Uuid::new_v4()));
-        {
-            let store = Store::open_at(dir.clone()).unwrap();
-            store
-                .create_chat_session(&chat_session_fixture("chat_1"))
-                .unwrap();
-            store
-                .insert_queued_chat_message(&StoredQueuedChatMessage {
-                    id: "queue-1".into(),
-                    session_id: "chat_1".into(),
-                    client_turn_id: "client-1".into(),
-                    request_hash: "hash-1".into(),
-                    payload_json: "{\"text\":\"hello\"}".into(),
-                    created_at: 1,
-                })
-                .unwrap();
-            store
-                .insert_queued_chat_message(&StoredQueuedChatMessage {
-                    id: "queue-2".into(),
-                    session_id: "chat_1".into(),
-                    client_turn_id: "client-2".into(),
-                    request_hash: "hash-2".into(),
-                    payload_json: "{\"text\":\"world\"}".into(),
-                    created_at: 1,
-                })
-                .unwrap();
-        }
-        let store = Store::open_at(dir.clone()).unwrap();
-        let queued = store.list_queued_chat_messages().unwrap();
-        assert_eq!(
-            queued
-                .iter()
-                .map(|message| message.client_turn_id.as_str())
-                .collect::<Vec<_>>(),
-            ["client-1", "client-2"]
-        );
-        store.delete_chat_session("chat_1").unwrap();
-        assert!(store.list_queued_chat_messages().unwrap().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_branched_message_keeps_its_parent_across_streaming_rewrites() {
-        let dir = std::env::temp_dir().join(format!("orx-store-branch-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        let message = |id: &str, role: &str, parts: &str| StoredChatMessage {
-            id: id.into(),
-            session_id: "chat_1".into(),
-            role: role.into(),
-            parts_json: parts.into(),
-            created_at: 0,
-            completed_at: None,
-            parent_id: None,
-            base_native_session_id: None,
-            result_native_session_id: None,
-        };
-        assert_eq!(
-            store
-                .upsert_chat_message_on_branch(&message("m1", "user", "[]"))
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            store
-                .upsert_chat_message_on_branch(&message("m2", "assistant", "[1]"))
-                .unwrap(),
-            Some("m1".to_string())
-        );
-        // A later flush of the same message refreshes its parts without
-        // re-parenting it or advancing the branch past itself.
-        assert_eq!(
-            store
-                .upsert_chat_message_on_branch(&message("m2", "assistant", "[1,2]"))
-                .unwrap(),
-            Some("m1".to_string())
-        );
-        let stored = store.get_chat_message("m2").unwrap().unwrap();
-        assert_eq!(stored.parts_json, "[1,2]");
-        assert_eq!(stored.parent_id.as_deref(), Some("m1"));
-        assert_eq!(
-            store
-                .get_chat_session("chat_1")
-                .unwrap()
-                .unwrap()
-                .active_leaf_id
-                .as_deref(),
-            Some("m2")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn native_deletion_includes_inactive_branches_and_preserves_shared_sessions() {
-        let dir = crate::local::git::TemporaryDirectory::new("orx-native-delete-refs").unwrap();
-        let store = Store::open_at(dir.path().to_path_buf()).unwrap();
-        for (id, harness, native_id) in [
-            ("delete", "opencode", "current"),
-            ("keep", "claude-code", "shared"),
-            ("cursor", "cursor", "current"),
-        ] {
-            let mut session = chat_session_fixture(id);
-            session.harness = harness.into();
-            session.native_session_id = Some(native_id.into());
-            store.create_chat_session(&session).unwrap();
-        }
-        store
-            .conn
-            .execute_batch(
-                "INSERT INTO chat_messages (id, session_id, role, parts_json, created_at,
-                 base_native_session_id, result_native_session_id)
-             VALUES ('branch', 'delete', 'assistant', '[]', 1, 'old', 'shared'),
-                    ('other-branch', 'keep', 'assistant', '[]', 1, NULL, 'kept-branch');",
-            )
-            .unwrap();
-        let (deleting, retained) = store
-            .native_sessions_for_deletion(&["delete".into()], &["opencode", "claude-code"])
-            .unwrap();
-        assert_eq!(deleting, ["current".into(), "old".into()].into());
-        assert_eq!(retained, ["kept-branch".into(), "shared".into()].into());
-        let (deleting, retained) = store
-            .native_sessions_for_deletion(
-                &["delete".into(), "keep".into()],
-                &["opencode", "claude-code"],
-            )
-            .unwrap();
-        assert_eq!(
-            deleting,
-            [
-                "current".into(),
-                "old".into(),
-                "kept-branch".into(),
-                "shared".into()
-            ]
-            .into()
-        );
-        assert!(retained.is_empty());
-    }
-
-    #[test]
-    fn native_ids_outside_skips_only_the_given_chats() {
-        let dir = crate::local::git::TemporaryDirectory::new("orx-native-outside").unwrap();
-        let store = Store::open_at(dir.path().to_path_buf()).unwrap();
-        for (id, native_id) in [("gone", "own"), ("kept", "other")] {
-            let mut session = chat_session_fixture(id);
-            session.native_session_id = Some(native_id.into());
-            store.create_chat_session(&session).unwrap();
-        }
-        store
-            .conn
-            .execute_batch(
-                "INSERT INTO chat_messages (id, session_id, role, parts_json, created_at,
-                 base_native_session_id, result_native_session_id)
-             VALUES ('a', 'gone', 'assistant', '[]', 1, 'own-base', 'own-result'),
-                    ('b', 'kept', 'assistant', '[]', 1, 'other-base', 'other-result');",
-            )
-            .unwrap();
-        let outside = store.native_ids_outside(&["gone".into()]).unwrap();
-        assert_eq!(
-            outside,
-            ["other", "other-base", "other-result"]
-                .map(String::from)
-                .into()
-        );
-        assert_eq!(store.native_ids_outside(&[]).unwrap().len(), 6);
-    }
-
-    #[test]
-    fn native_deletion_lock_serializes_shared_owners_across_processes() {
-        const CHILD_DIR: &str = "ORX_TEST_NATIVE_DELETE_DIR";
-        const CHILD_PHASE: &str = "ORX_TEST_NATIVE_DELETE_PHASE";
-        if let Some(dir) = std::env::var_os(CHILD_DIR) {
-            let store = Store::open_at(dir.into()).unwrap();
-            if std::env::var(CHILD_PHASE).unwrap() == "blocked" {
-                assert!(store.lock_native_deletion().is_err());
-            } else {
-                let _lock = store.lock_native_deletion().unwrap();
-                let (deleting, retained) = store
-                    .native_sessions_for_deletion(&["second".into()], &["opencode", "claude-code"])
-                    .unwrap();
-                assert_eq!(deleting, ["shared".into()].into());
-                assert!(retained.is_empty());
-                store.delete_chat_session("second").unwrap();
-            }
-            return;
-        }
-        let dir = crate::local::git::TemporaryDirectory::new("orx-native-delete-lock").unwrap();
-        let store = Store::open_at(dir.path().to_path_buf()).unwrap();
-        for id in ["first", "second"] {
-            let mut session = chat_session_fixture(id);
-            session.harness = "opencode".into();
-            session.native_session_id = Some("shared".into());
-            store.create_chat_session(&session).unwrap();
-        }
-        let run_child = |phase| {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "store::tests::native_deletion_lock_serializes_shared_owners_across_processes",
-                    "--nocapture",
-                ])
-                .env(CHILD_DIR, dir.path())
-                .env(CHILD_PHASE, phase)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-        };
-        let lock = store.lock_native_deletion().unwrap();
-        let (deleting, retained) = store
-            .native_sessions_for_deletion(&["first".into()], &["opencode", "claude-code"])
-            .unwrap();
-        assert!(deleting.is_empty());
-        assert_eq!(retained, ["shared".into()].into());
-        run_child("blocked");
-        store.delete_chat_session("first").unwrap();
-        drop(lock);
-        run_child("retry");
-        let _lock = store.lock_native_deletion().unwrap();
-        assert!(store.get_chat_session("second").unwrap().is_none());
-    }
-
-    fn chat_session_fixture(id: &str) -> StoredChatSession {
-        StoredChatSession {
-            id: id.into(),
-            project_id: "proj_1".into(),
-            harness: "claude-code".into(),
-            native_session_id: None,
-            title: None,
-            title_source: None,
-            model: None,
-            service_tier: None,
-            permission_mode: None,
-            plan_mode: false,
-            plan_reset_pending: false,
-            reasoning_level: None,
-            archived: false,
-            context_usage_json: None,
-            bootstrap_context: None,
-            goal: None,
-            autonomy: None,
-            active_leaf_id: None,
-            side_parent_session_id: None,
-            side_parent_leaf_id: None,
-            created_at: 1,
-            updated_at: 1,
-        }
-    }
-
-    #[test]
-    fn acp_first_turn_repairs_missing_state_without_redirecting_native_sessions() {
-        let dir = std::env::temp_dir().join(format!("orx-acp-repair-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let mut session = chat_session_fixture("legacy-demo");
-        session.harness = crate::local::acp::presets()[0].launch.id.clone();
-        store.create_chat_session(&session).unwrap();
-        store
-            .conn
-            .execute(
-                "DELETE FROM acp_sessions WHERE session_id = ?1",
-                [&session.id],
-            )
-            .unwrap();
-        let repaired = store
-            .ensure_acp_session_state(&session.id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(repaired.launch.id, session.harness);
-        store
-            .conn
-            .execute(
-                "UPDATE chat_sessions SET native_session_id = 'native' WHERE id = ?1",
-                [&session.id],
-            )
-            .unwrap();
-        store
-            .conn
-            .execute(
-                "DELETE FROM acp_sessions WHERE session_id = ?1",
-                [&session.id],
-            )
-            .unwrap();
-        assert!(store.ensure_acp_session_state(&session.id).is_err());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn acp_side_chat_keeps_launch_snapshot_and_deletes_its_state() {
-        let dir = std::env::temp_dir().join(format!("orx-acp-store-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let parent = chat_session_fixture("parent");
-        store.create_chat_session(&parent).unwrap();
-        let launch = crate::local::acp::Definition {
-            id: format!("acp:{}", uuid::Uuid::new_v4()),
-            name: "Saved agent".into(),
-            executable: "original-agent".into(),
-            arguments: vec!["original argument".into()],
-        };
-        store.conn.execute(
-            "INSERT INTO acp_sessions(session_id, launch_json, configuration_json) VALUES (?1, ?2, ?3)",
-            params![parent.id, serde_json::to_string(&launch).unwrap(), "[]"],
-        ).unwrap();
-        let mut side = chat_session_fixture("side");
-        side.harness = launch.id.clone();
-        side.side_parent_session_id = Some(parent.id.clone());
-        store.create_chat_session(&side).unwrap();
-        assert_eq!(
-            store.acp_session_state("side").unwrap().unwrap().launch,
-            launch
-        );
-        assert!(store
-            .get_chat_session("side")
-            .unwrap()
-            .unwrap()
-            .native_session_id
-            .is_none());
-        let configuration = serde_json::json!([{"id":"model", "currentValue":"native/model"}]);
-        store.set_acp_configuration("side", &configuration).unwrap();
-        drop(store);
-        let store = Store::open_at(dir.clone()).unwrap();
-        assert_eq!(
-            store
-                .acp_session_state("side")
-                .unwrap()
-                .unwrap()
-                .configuration,
-            configuration
-        );
-        store.delete_chat_session("side").unwrap();
-        assert!(store.acp_session_state("side").unwrap().is_none());
-        assert!(store.acp_session_state("parent").unwrap().is_some());
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn pending_input_summary_survives_reopen_and_follows_the_active_branch() {
-        let dir = std::env::temp_dir().join(format!("orx-store-pending-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_pending"))
-            .unwrap();
-        for (id, parent_id, parts) in [
-            ("user", None, serde_json::json!([])),
-            (
-                "question",
-                Some("user"),
-                serde_json::json!([{"type":"prompt","prompt":{"kind":"question","resolved":false}}]),
-            ),
-            (
-                "retry",
-                Some("user"),
-                serde_json::json!([{"type":"text","text":"Done"}]),
-            ),
-        ] {
-            store
-                .upsert_chat_message(&StoredChatMessage {
-                    id: id.into(),
-                    session_id: "chat_pending".into(),
-                    role: "assistant".into(),
-                    parts_json: parts.to_string(),
-                    parent_id: parent_id.map(str::to_string),
-                    created_at: 1,
-                    completed_at: None,
-                    base_native_session_id: None,
-                    result_native_session_id: None,
-                })
-                .unwrap();
-        }
-        store
-            .set_chat_session_active_leaf("chat_pending", Some("question"))
-            .unwrap();
-        assert!(store
-            .chat_session_awaiting_input("chat_pending", false)
-            .unwrap());
-        drop(store);
-        let store = Store::open_at(dir.clone()).unwrap();
-        assert!(store
-            .chat_session_awaiting_input("chat_pending", false)
-            .unwrap());
-        store
-            .set_chat_session_active_leaf("chat_pending", Some("retry"))
-            .unwrap();
-        assert!(!store
-            .chat_session_awaiting_input("chat_pending", false)
-            .unwrap());
-        store
-            .set_chat_session_active_leaf("chat_pending", Some("question"))
-            .unwrap();
-        store.conn.execute("UPDATE chat_messages SET parts_json = ?1 WHERE id = 'question'", params![r#"[{"type":"prompt","prompt":{"kind":"question","resolved":false,"nativeId":"rpc-1"}}]"#]).unwrap();
-        assert!(!store
-            .chat_session_awaiting_input("chat_pending", false)
-            .unwrap());
-        assert!(store
-            .chat_session_awaiting_input("chat_pending", true)
-            .unwrap());
-        store
-            .conn
-            .execute(
-                "UPDATE chat_messages SET parts_json = ?1 WHERE id = 'question'",
-                params![r#"[{"type":"prompt","prompt":{"kind":"question","resolved":true}}]"#],
-            )
-            .unwrap();
-        assert!(!store
-            .chat_session_awaiting_input("chat_pending", true)
-            .unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn chat_session_autonomy_roundtrips() {
-        let dir = std::env::temp_dir().join(format!("orx-store-autonomy-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        let mut session = chat_session_fixture("chat_a");
-        session.autonomy = Some("copilot".into());
-        store.create_chat_session(&session).unwrap();
-        let autonomy = |store: &Store| store.get_chat_session("chat_a").unwrap().unwrap().autonomy;
-        assert_eq!(autonomy(&store).as_deref(), Some("copilot"));
-        store
-            .set_chat_session_autonomy("chat_a", Autonomy::Agentic)
-            .unwrap();
-        assert_eq!(autonomy(&store).as_deref(), Some("agentic"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn side_chats_stay_out_of_history_and_share_their_parents_worktree() {
-        let dir = std::env::temp_dir().join(format!("orx-store-sidechat-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_parent"))
-            .unwrap();
-        let mut side = chat_session_fixture("chat_side");
-        side.side_parent_session_id = Some("chat_parent".into());
-        store.create_chat_session(&side).unwrap();
-
-        let all: Vec<String> = store
-            .list_all_chat_sessions()
-            .unwrap()
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
-        assert_eq!(all, ["chat_parent"]);
-        assert_eq!(store.side_chats_of("chat_parent").unwrap(), ["chat_side"]);
-        assert_eq!(
-            store.chat_worktree_owner("chat_side").unwrap(),
-            "chat_parent"
-        );
-        assert_eq!(store.chat_worktree_owner("chat_gone").unwrap(), "chat_gone");
-        assert!(store.delete_chat_session("chat_parent").is_err());
-        assert!(store.get_chat_session("chat_parent").unwrap().is_some());
-        store.delete_chat_session("chat_side").unwrap();
-        store.delete_chat_session("chat_parent").unwrap();
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_resume_picker_sees_every_project_newest_first() {
-        let dir = std::env::temp_dir().join(format!("orx-store-allchats-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-
-        for (id, project, updated_at) in [
-            ("chat_old", "proj_1", 10),
-            ("chat_other_project", "proj_2", 30),
-            ("chat_middle", "proj_1", 20),
-        ] {
-            let mut session = chat_session_fixture(id);
-            session.project_id = project.into();
-            session.updated_at = updated_at;
-            store.create_chat_session(&session).unwrap();
-        }
-
-        let all = store.list_all_chat_sessions().unwrap();
-        assert_eq!(
-            all.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
-            vec!["chat_other_project", "chat_middle", "chat_old"]
-        );
-        assert_eq!(
-            store.list_chat_sessions_by_project("proj_1").unwrap().len(),
-            2
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sidebar_pages_across_projects_with_ties_and_archive_filter() {
-        let dir = std::env::temp_dir().join(format!("orx-store-sidebar-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        for n in 0..65 {
-            let mut session = chat_session_fixture(&format!("chat_{n:03}"));
-            session.project_id = format!("proj_{}", n % 3);
-            session.updated_at = 10;
-            session.archived = n >= 60;
-            store.create_chat_session(&session).unwrap();
-        }
-        let mut side = chat_session_fixture("side");
-        side.side_parent_session_id = Some("chat_000".into());
-        side.updated_at = 20;
-        store.create_chat_session(&side).unwrap();
-        let first = store.list_sidebar_chat_sessions(Some(false), None).unwrap();
-        assert_eq!(first.len(), 51);
-        assert_eq!(first[0].id, "chat_059");
-        let cursor = &first[49];
-        let second = store
-            .list_sidebar_chat_sessions(Some(false), Some((cursor.updated_at, &cursor.id)))
-            .unwrap();
-        assert_eq!(second.len(), 10);
-        assert_eq!(second[0].id, "chat_009");
-        assert_eq!(second.last().unwrap().id, "chat_000");
-        assert_eq!(
-            store
-                .list_sidebar_chat_sessions(Some(true), None)
-                .unwrap()
-                .len(),
-            5
-        );
-        assert_eq!(
-            store.list_sidebar_chat_sessions(None, None).unwrap()[0].id,
-            "chat_064"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn legacy_spawns_migrate_only_unadmitted_opening_messages() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-spawn-migration-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store.conn.execute_batch("CREATE TABLE chat_spawns (session_id TEXT PRIMARY KEY, prompt TEXT NOT NULL, requested_at INTEGER NOT NULL, state TEXT NOT NULL)").unwrap();
-        for (id, state) in [
-            ("pending", "pending"),
-            ("brief", "starting"),
-            ("admitted", "starting"),
-            ("running", "running"),
-            ("waking", "waking"),
-            ("done", "done"),
-        ] {
-            store
-                .create_chat_session(&chat_session_fixture(id))
-                .unwrap();
-            store
-                .conn
-                .execute(
-                    "INSERT INTO chat_spawns VALUES (?1, 'Opening task', 1, ?2)",
-                    params![id, state],
-                )
-                .unwrap();
-        }
-        let parts =
-            serde_json::to_string(&[crate::local::chat::WirePart::text("part", "Opening task")])
-                .unwrap();
-        store.conn.execute("INSERT INTO chat_messages (id, session_id, role, parts_json, created_at) VALUES ('brief-user', 'brief', 'user', ?1, 1)", params![parts]).unwrap();
-        store.conn.execute("INSERT INTO chat_turns (id, session_id, assistant_message_id, client_turn_id, request_hash, prepared_input, settings_json, state, delivery_state, created_at, updated_at) VALUES ('turn', 'admitted', 'assistant', 'ct', 'hash', 'task', '{}', 'interrupted', 'accepted', 1, 1)", []).unwrap();
-        drop(store);
-        let store = Store::open_at(dir.clone()).unwrap();
-        let queued = store.list_queued_chat_messages().unwrap();
-        assert_eq!(queued.len(), 2);
-        let brief = queued.iter().find(|m| m.session_id == "brief").unwrap();
-        assert_eq!(brief.client_turn_id, "legacy_spawn_brief");
-        let payload: serde_json::Value = serde_json::from_str(&brief.payload_json).unwrap();
-        assert_eq!(payload["transcriptText"], "");
-        assert_eq!(store.list_chat_messages("brief").unwrap().len(), 1);
-        assert_eq!(store.list_all_chat_sessions().unwrap().len(), 6);
-        let exists: bool = store
-            .conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'chat_spawns')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(!exists);
-        drop(store);
-        assert_eq!(
-            Store::open_at(dir.clone())
-                .unwrap()
-                .list_queued_chat_messages()
-                .unwrap()
-                .len(),
-            2
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn title_source_roundtrips_and_defaults_to_none() {
-        let dir = std::env::temp_dir().join(format!("orx-store-titlesrc-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-
-        store
-            .create_chat_session(&chat_session_fixture("chat_1"))
-            .unwrap();
-        let fresh = store.get_chat_session("chat_1").unwrap().unwrap();
-        assert!(fresh.title.is_none());
-        assert!(fresh.title_source.is_none());
-
-        store
-            .set_chat_session_title("chat_1", "First line…", "fallback")
-            .unwrap();
-        let after = store.get_chat_session("chat_1").unwrap().unwrap();
-        assert_eq!(after.title.as_deref(), Some("First line…"));
-        assert_eq!(after.title_source.as_deref(), Some("fallback"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn title_if_placeholder_respects_provenance() {
-        let dir = std::env::temp_dir().join(format!("orx-store-titleph-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        for id in ["untitled", "fallback", "renamed", "legacy"] {
-            store
-                .create_chat_session(&chat_session_fixture(id))
-                .unwrap();
-        }
-
-        // No title at all (a harness-native title arriving before any user
-        // message) → filled.
-        assert!(store
-            .set_chat_session_title_if_placeholder("untitled", "Generated one")
-            .unwrap());
-        assert_eq!(
-            store
-                .get_chat_session("untitled")
-                .unwrap()
-                .unwrap()
-                .title_source
-                .as_deref(),
-            Some("generated")
-        );
-        // Already generated → never re-titled.
-        assert!(!store
-            .set_chat_session_title_if_placeholder("untitled", "Generated two")
-            .unwrap());
-        assert_eq!(
-            store
-                .get_chat_session("untitled")
-                .unwrap()
-                .unwrap()
-                .title
-                .as_deref(),
-            Some("Generated one")
-        );
-        // ...but an explicit Rename still overrides it.
-        store
-            .set_chat_session_title("untitled", "My name", "user")
-            .unwrap();
-        let renamed = store.get_chat_session("untitled").unwrap().unwrap();
-        assert_eq!(renamed.title.as_deref(), Some("My name"));
-        assert_eq!(renamed.title_source.as_deref(), Some("user"));
-
-        // The first-line placeholder → replaced.
-        store
-            .set_chat_session_title("fallback", "Hey can you look at…", "fallback")
-            .unwrap();
-        assert!(store
-            .set_chat_session_title_if_placeholder("fallback", "Review the parser")
-            .unwrap());
-        assert_eq!(
-            store
-                .get_chat_session("fallback")
-                .unwrap()
-                .unwrap()
-                .title
-                .as_deref(),
-            Some("Review the parser")
-        );
-
-        // A user Rename → never clobbered, whichever order the race resolves in.
-        store
-            .set_chat_session_title("renamed", "Mine", "user")
-            .unwrap();
-        assert!(!store
-            .set_chat_session_title_if_placeholder("renamed", "Generated")
-            .unwrap());
-        assert_eq!(
-            store
-                .get_chat_session("renamed")
-                .unwrap()
-                .unwrap()
-                .title
-                .as_deref(),
-            Some("Mine")
-        );
-
-        // Legacy row: a title with no recorded source is "unknown, don't touch".
-        store
-            .conn
-            .execute(
-                "UPDATE chat_sessions SET title = 'Old title' WHERE id = 'legacy'",
-                [],
-            )
-            .unwrap();
-        assert!(!store
-            .set_chat_session_title_if_placeholder("legacy", "Generated")
-            .unwrap());
-        assert_eq!(
-            store
-                .get_chat_session("legacy")
-                .unwrap()
-                .unwrap()
-                .title
-                .as_deref(),
-            Some("Old title")
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn run_fixture(id: &str, status: &str, chat_session_id: Option<&str>) -> StoredRun {
-        StoredRun {
-            id: id.into(),
-            experiment_id: "exp_1".into(),
-            project_id: "proj_1".into(),
-            status: status.into(),
-            backend_json: "{}".into(),
-            command: "echo hi".into(),
-            created_at: 1,
-            updated_at: 1,
-            ended_at: None,
-            exit_code: None,
-            commit_sha: None,
-            result_markdown: None,
-            cancel_requested: false,
-            cancel_reason: None,
-            chat_session_id: chat_session_id.map(str::to_string),
-        }
-    }
-
-    /// Every (from, to) pair, checked against the lifecycle diagram on
-    /// [`RunStatus`] rather than the implementation, so this fails if
-    /// `can_transition_to` and the documented state machine ever drift apart.
-    #[test]
-    fn run_status_transition_table_matches_the_documented_lifecycle() {
-        use RunStatus::*;
-        let legal: &[(RunStatus, RunStatus)] = &[
-            (Starting, Starting),
-            (Starting, Running),
-            (Starting, Done),
-            (Starting, Failed),
-            (Starting, Cancelled),
-            (Starting, Lost),
-            (Running, Running),
-            (Running, Done),
-            (Running, Failed),
-            (Running, Cancelled),
-            (Running, Lost),
-        ];
-        for from in RunStatus::ALL {
-            for to in RunStatus::ALL {
-                let expected = legal.contains(&(from, to));
-                assert_eq!(
-                    from.can_transition_to(to),
-                    expected,
-                    "{from} -> {to} should be {}",
-                    if expected { "legal" } else { "illegal" }
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn status_writers_enforce_every_transition_and_preserve_terminal_outcomes() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-store-transitions-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        for from in RunStatus::ALL {
-            for to in RunStatus::ALL {
-                for upsert in [false, true] {
-                    let id = format!("{from}-{to}-{upsert}");
-                    let mut original = run_fixture(&id, from.as_str(), Some("owner"));
-                    original.result_markdown = Some("original result".into());
-                    original.ended_at = from.is_terminal().then_some(10);
-                    original.exit_code = from.is_terminal().then_some(0);
-                    original.cancel_requested = true;
-                    store.upsert_run(&original).unwrap();
-                    let before = store.get_run(&id).unwrap().unwrap();
-                    let expected = from == RunStatus::Starting
-                        || (from == RunStatus::Running && to != RunStatus::Starting);
-                    if upsert {
-                        let mut incoming = run_fixture(&id, to.as_str(), None);
-                        incoming.backend_json = "{\"job_id\":\"late-handle\"}".into();
-                        incoming.ended_at = Some(20);
-                        incoming.exit_code = Some(1);
-                        incoming.result_markdown = Some("new result".into());
-                        store.upsert_run(&incoming).unwrap();
-                    } else {
-                        assert_eq!(
-                            store.update_status(&id, to, Some(20), Some(1)).unwrap(),
-                            expected,
-                        );
-                    }
-                    let after = store.get_run(&id).unwrap().unwrap();
-                    assert_eq!(
-                        after.status,
-                        if expected { to } else { from }.as_str(),
-                        "{id}"
-                    );
-                    assert_eq!(after.chat_session_id, before.chat_session_id);
-                    assert!(after.cancel_requested);
-                    if expected {
-                        assert_eq!(after.ended_at, Some(20));
-                        assert_eq!(after.exit_code, Some(1));
-                    } else {
-                        assert_eq!(after.ended_at, before.ended_at);
-                        assert_eq!(after.exit_code, before.exit_code);
-                        assert_eq!(after.updated_at, before.updated_at);
-                        assert_eq!(after.result_markdown, before.result_markdown);
-                    }
-                    if upsert {
-                        assert!(after.backend_json.contains("late-handle"));
-                        if expected {
-                            assert_eq!(after.result_markdown.as_deref(), Some("new result"));
-                        }
-                    }
-                }
-            }
-        }
-        assert!(store
-            .upsert_run(&run_fixture("invalid", "unknown", None))
-            .is_err());
-        assert!(store.get_run("invalid").unwrap().is_none());
-        drop(store);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn run_status_is_terminal_matches_the_three_absorbing_states() {
-        for status in RunStatus::ALL {
-            assert_eq!(
-                status.is_terminal(),
-                matches!(
-                    status,
-                    RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled | RunStatus::Lost
-                )
-            );
-        }
-    }
-
-    #[test]
-    fn run_status_as_str_round_trips_through_parse() {
-        for status in RunStatus::ALL {
-            assert_eq!(RunStatus::parse(status.as_str()), Some(status));
-        }
-        assert_eq!(RunStatus::parse("not-a-real-status"), None);
-        assert!(!is_terminal_status("not-a-real-status"));
-    }
-
-    /// Test scenario from the state-machine design doc: "duplicate completion
-    /// callbacks". The second write must be silently rejected rather than
-    /// erroring or re-stamping `ended_at`/`exit_code`.
-    #[test]
-    fn duplicate_terminal_writes_are_idempotent_no_ops() {
-        let dir = std::env::temp_dir().join(format!("orx-store-dup-term-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .upsert_run(&run_fixture("run_1", "running", None))
-            .unwrap();
-
-        assert!(store
-            .update_status("run_1", RunStatus::Done, Some(100), Some(0))
-            .unwrap());
-        let first = store.get_run("run_1").unwrap().unwrap();
-        assert_eq!(first.status, "done");
-        assert_eq!(first.ended_at, Some(100));
-        assert_eq!(first.exit_code, Some(0));
-
-        // A second, later completion callback for the same run (e.g. a
-        // retried webhook, or a stale poll landing after a fresher one) must
-        // not be applied, and must not disturb the first write's timestamp
-        // or exit code.
-        assert!(!store
-            .update_status("run_1", RunStatus::Done, Some(200), Some(1))
-            .unwrap());
-        let second = store.get_run("run_1").unwrap().unwrap();
-        assert_eq!(second.status, "done");
-        assert_eq!(
-            second.ended_at,
-            Some(100),
-            "ended_at must not be re-stamped"
-        );
-        assert_eq!(
-            second.exit_code,
-            Some(0),
-            "exit_code must not be overwritten"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Test scenario: "completion arriving after cancellation" — once a run
-    /// has been recorded as cancelled, a late success/failure report from the
-    /// backend must not resurrect it.
-    #[test]
-    fn completion_after_cancellation_is_rejected() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-store-cancel-race-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .upsert_run(&run_fixture("run_1", "running", None))
-            .unwrap();
-
-        assert!(store
-            .update_status("run_1", RunStatus::Cancelled, Some(100), None)
-            .unwrap());
-        assert!(!store
-            .update_status("run_1", RunStatus::Done, Some(200), Some(0))
-            .unwrap());
-
-        let run = store.get_run("run_1").unwrap().unwrap();
-        assert_eq!(run.status, "cancelled");
-        assert_eq!(run.ended_at, Some(100));
-        assert_eq!(run.exit_code, None);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Test scenario: "invalid backward transitions" — a backend cannot
-    /// regress an already-`running` job back to `starting`.
-    #[test]
-    fn running_cannot_regress_to_starting() {
-        let dir = std::env::temp_dir().join(format!("orx-store-backward-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .upsert_run(&run_fixture("run_1", "running", None))
-            .unwrap();
-
-        assert!(!store
-            .update_status("run_1", RunStatus::Starting, None, None)
-            .unwrap());
-        assert_eq!(store.get_run("run_1").unwrap().unwrap().status, "running");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Test scenarios: "cancel while preparing" and "cancel while running" —
-    /// both non-terminal states can move directly to `cancelled`.
-    #[test]
-    fn cancel_is_legal_from_either_non_terminal_state() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-store-cancel-both-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .upsert_run(&run_fixture("run_starting", "starting", None))
-            .unwrap();
-        store
-            .upsert_run(&run_fixture("run_running", "running", None))
-            .unwrap();
-
-        assert!(store
-            .update_status("run_starting", RunStatus::Cancelled, Some(1), None)
-            .unwrap());
-        assert!(store
-            .update_status("run_running", RunStatus::Cancelled, Some(1), None)
-            .unwrap());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Test scenario: "retry after a partially completed run" — a run that
-    /// failed can be re-launched under a fresh run id (retries are new rows,
-    /// never a resurrection of the old one), and the old terminal row is left
-    /// untouched by anything trying to touch it afterward.
-    #[test]
-    fn retry_after_failure_is_a_new_row_not_a_resurrection() {
-        let dir = std::env::temp_dir().join(format!("orx-store-retry-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .upsert_run(&run_fixture("run_1", "running", None))
-            .unwrap();
-        assert!(store
-            .update_status("run_1", RunStatus::Failed, Some(1), Some(1))
-            .unwrap());
-
-        // The retry is a distinct run id; the failed row is untouched.
-        store
-            .upsert_run(&run_fixture("run_1_retry", "starting", None))
-            .unwrap();
-        assert!(store
-            .update_status("run_1_retry", RunStatus::Running, None, None)
-            .unwrap());
-
-        assert_eq!(store.get_run("run_1").unwrap().unwrap().status, "failed");
-        assert_eq!(
-            store.get_run("run_1_retry").unwrap().unwrap().status,
-            "running"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Test scenario: "concurrent status updates" / "agent wake while a run
-    /// is finishing" — many independent connections (as separate supervisor
-    /// processes would be) race to finalize the same run with different
-    /// terminal outcomes. Exactly one write must win, and the row must land
-    /// on a real terminal state rather than a torn/partial one.
-    #[test]
-    fn concurrent_terminal_writes_from_separate_connections_settle_on_exactly_one_outcome() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-store-concurrent-{}", uuid::Uuid::new_v4()));
-        // Open once first so schema creation isn't itself racing below.
-        let setup = Store::open_at(dir.clone()).unwrap();
-        setup
-            .upsert_run(&run_fixture("run_1", "running", None))
-            .unwrap();
-        drop(setup);
-
-        let outcomes = [RunStatus::Done, RunStatus::Failed, RunStatus::Cancelled];
-        let handles: Vec<_> = outcomes
-            .into_iter()
-            .map(|outcome| {
-                let dir = dir.clone();
-                std::thread::spawn(move || {
-                    // Each thread is its own connection, like independent
-                    // supervisor processes sharing one SQLite file (WAL +
-                    // busy_timeout, set in `open_at_with_move_lock`).
-                    let store = Store::open_at(dir).unwrap();
-                    store
-                        .update_status("run_1", outcome, Some(1), None)
-                        .unwrap()
-                })
-            })
-            .collect();
-        let applied: Vec<bool> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-
-        assert_eq!(
-            applied.iter().filter(|ok| **ok).count(),
-            1,
-            "exactly one racing writer should win: {applied:?}"
-        );
-        let final_status = Store::open_at(dir.clone())
-            .unwrap()
-            .get_run("run_1")
-            .unwrap()
-            .unwrap()
-            .status;
-        assert!(
-            RunStatus::parse(&final_status).is_some_and(RunStatus::is_terminal),
-            "run must settle on a real terminal state, got {final_status:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn run_chat_session_id_roundtrips() {
-        let dir = std::env::temp_dir().join(format!("orx-store-runsess-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-
-        store
-            .upsert_run(&run_fixture("run_owned", "starting", Some("chat_A")))
-            .unwrap();
-        store
-            .upsert_run(&run_fixture("run_orphan", "starting", None))
-            .unwrap();
-
-        assert_eq!(
-            store.get_run("run_owned").unwrap().unwrap().chat_session_id,
-            Some("chat_A".to_string())
-        );
-        assert_eq!(
-            store
-                .get_run("run_orphan")
-                .unwrap()
-                .unwrap()
-                .chat_session_id,
-            None
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn lost_run_wakes_its_waiting_chat() {
-        let dir = std::env::temp_dir().join(format!("orx-lost-wake-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_A"))
-            .unwrap();
-        store
-            .upsert_run(&run_fixture("run_lost", "lost", Some("chat_A")))
-            .unwrap();
-        store.register_run_wakeup("run_lost", "chat_A").unwrap();
-        store.prune_run_wakeups().unwrap();
-        let ready = store.list_ready_run_wakeups().unwrap();
-        assert_eq!(ready.len(), 1);
-        assert_eq!(ready[0].run.id, "run_lost");
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn run_wakeups_are_idempotent_ready_only_at_success_or_failure_and_pruned() {
-        let dir = std::env::temp_dir().join(format!("orx-store-wake-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_A"))
-            .unwrap();
-        for (id, status) in [
-            ("run_active", "running"),
-            ("run_done", "done"),
-            ("run_failed", "failed"),
-            ("run_cancelled", "cancelled"),
-        ] {
-            store
-                .upsert_run(&run_fixture(id, status, Some("chat_A")))
-                .unwrap();
-            assert_eq!(
-                store.register_run_wakeup(id, "chat_A").unwrap(),
-                RunWakeupRegistration::Scheduled
-            );
-            assert_eq!(
-                store.register_run_wakeup(id, "chat_A").unwrap(),
-                RunWakeupRegistration::AlreadyPending
-            );
-        }
-        store.register_run_wakeup("missing_run", "chat_A").unwrap();
-        store
-            .register_run_wakeup("run_done", "missing_chat")
-            .unwrap();
-
-        store.prune_run_wakeups().unwrap();
-        let ready = store.list_ready_run_wakeups().unwrap();
-        assert_eq!(
-            ready
-                .iter()
-                .map(|wakeup| wakeup.run.id.as_str())
-                .collect::<Vec<_>>(),
-            ["run_done", "run_failed"]
-        );
-
-        assert!(store
-            .update_status("run_active", RunStatus::Done, Some(2), Some(0))
-            .unwrap());
-        assert_eq!(store.list_ready_run_wakeups().unwrap().len(), 3);
-        let token = store
-            .claim_run_wakeup("run_done", "chat_A")
-            .unwrap()
-            .unwrap();
-        assert!(store
-            .claim_run_wakeup("run_done", "chat_A")
-            .unwrap()
-            .is_none());
-        assert!(store
-            .list_ready_run_wakeups()
-            .unwrap()
-            .iter()
-            .any(|wakeup| wakeup.run.id == "run_done" && wakeup.state == "claimed"));
-        store
-            .release_run_wakeup("run_done", "chat_A", &token)
-            .unwrap();
-        assert!(store
-            .list_ready_run_wakeups()
-            .unwrap()
-            .iter()
-            .any(|wakeup| wakeup.run.id == "run_done"));
-        let token = store
-            .claim_run_wakeup("run_done", "chat_A")
-            .unwrap()
-            .unwrap();
-        assert!(store
-            .mark_run_wakeup_delivered("run_done", "chat_A", &token)
-            .unwrap());
-        assert_eq!(
-            store.register_run_wakeup("run_done", "chat_A").unwrap(),
-            RunWakeupRegistration::AlreadyDelivered
-        );
-        assert!(store
-            .list_ready_run_wakeups()
-            .unwrap()
-            .iter()
-            .all(|wakeup| wakeup.run.id != "run_done"));
-
-        drop(store);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn monitoring_alert_claims_once_and_keeps_the_terminal_wakeup() {
-        let dir = std::env::temp_dir().join(format!("orx-store-alert-{}", uuid::Uuid::new_v4()));
-        let first = Store::open_at(dir.clone()).unwrap();
-        first
-            .create_chat_session(&chat_session_fixture("chat_A"))
-            .unwrap();
-        for (id, status) in [("run_live", "starting"), ("run_done", "done")] {
-            first
-                .upsert_run(&run_fixture(id, status, Some("chat_A")))
-                .unwrap();
-            first.register_run_wakeup(id, "chat_A").unwrap();
-        }
-        let second = Store::open_at(dir.clone()).unwrap();
-
-        let active = first.list_active_run_wakeups().unwrap();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].run.id, "run_live");
-        assert!(!active[0].monitoring_alerted);
-        assert!(first
-            .set_run_wakeup_monitoring_alerted("run_live", "chat_A", true)
-            .unwrap());
-        assert!(!second
-            .set_run_wakeup_monitoring_alerted("run_live", "chat_A", true)
-            .unwrap());
-        assert!(second.list_active_run_wakeups().unwrap()[0].monitoring_alerted);
-
-        assert!(second
-            .set_run_wakeup_monitoring_alerted("run_live", "chat_A", false)
-            .unwrap());
-        assert!(!first
-            .set_run_wakeup_monitoring_alerted("run_live", "chat_A", false)
-            .unwrap());
-
-        first
-            .set_run_wakeup_monitoring_alerted("run_live", "chat_A", true)
-            .unwrap();
-        assert!(first
-            .update_status("run_live", RunStatus::Done, Some(2), Some(0))
-            .unwrap());
-        assert!(first.list_active_run_wakeups().unwrap().is_empty());
-        assert!(first
-            .list_ready_run_wakeups()
-            .unwrap()
-            .iter()
-            .any(|wakeup| wakeup.run.id == "run_live" && wakeup.state == "pending"));
-        first
-            .claim_run_wakeup("run_live", "chat_A")
-            .unwrap()
-            .unwrap();
-        assert!(!first
-            .set_run_wakeup_monitoring_alerted("run_live", "chat_A", false)
-            .unwrap());
-
-        drop(second);
-        drop(first);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn run_wakeup_claim_is_atomic_across_store_connections_and_recoverable() {
-        let dir = std::env::temp_dir().join(format!("orx-store-claim-{}", uuid::Uuid::new_v4()));
-        let first = Store::open_at(dir.clone()).unwrap();
-        first
-            .create_chat_session(&chat_session_fixture("chat_A"))
-            .unwrap();
-        first
-            .upsert_run(&run_fixture("run_done", "done", Some("chat_A")))
-            .unwrap();
-        first.register_run_wakeup("run_done", "chat_A").unwrap();
-        let second = Store::open_at(dir.clone()).unwrap();
-
-        let stale_token = first
-            .claim_run_wakeup("run_done", "chat_A")
-            .unwrap()
-            .unwrap();
-        assert!(second
-            .claim_run_wakeup("run_done", "chat_A")
-            .unwrap()
-            .is_none());
-        first
-            .conn
-            .execute(
-                "UPDATE chat_run_wakeups SET claimed_at = 0 WHERE run_id = 'run_done'",
-                [],
-            )
-            .unwrap();
-        second.prune_run_wakeups().unwrap();
-        let current_token = second
-            .claim_run_wakeup("run_done", "chat_A")
-            .unwrap()
-            .unwrap();
-        first
-            .release_run_wakeup("run_done", "chat_A", &stale_token)
-            .unwrap();
-        assert!(!first
-            .mark_run_wakeup_delivered("run_done", "chat_A", &stale_token)
-            .unwrap());
-        assert!(second
-            .renew_run_wakeup_claim("run_done", "chat_A", &current_token)
-            .unwrap());
-        second
-            .release_run_wakeup("run_done", "chat_A", &current_token)
-            .unwrap();
-        assert!(first
-            .claim_run_wakeup("run_done", "chat_A")
-            .unwrap()
-            .is_some());
-
-        drop(second);
-        drop(first);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn ready_run_wakeups_are_ordered_by_terminal_time() {
-        let dir = std::env::temp_dir().join(format!("orx-store-order-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("chat_A"))
-            .unwrap();
-        for (id, ended_at) in [("run_late", 20), ("run_early", 10)] {
-            let mut run = run_fixture(id, "done", Some("chat_A"));
-            run.ended_at = Some(ended_at);
-            store.upsert_run(&run).unwrap();
-            store.register_run_wakeup(id, "chat_A").unwrap();
-        }
-
-        assert_eq!(
-            store
-                .list_ready_run_wakeups()
-                .unwrap()
-                .iter()
-                .map(|wakeup| wakeup.run.id.as_str())
-                .collect::<Vec<_>>(),
-            ["run_early", "run_late"]
-        );
-
-        drop(store);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn chat_turn_lease_is_cross_process_and_token_scoped() {
-        let dir = std::env::temp_dir().join(format!("orx-store-turn-{}", uuid::Uuid::new_v4()));
-        let first = Store::open_at(dir.clone()).unwrap();
-        first
-            .create_chat_session(&chat_session_fixture("chat_A"))
-            .unwrap();
-        let second = Store::open_at(dir.clone()).unwrap();
-
-        assert!(first.claim_chat_turn("chat_A", "token_A").unwrap());
-        assert!(!second.claim_chat_turn("chat_A", "token_B").unwrap());
-        assert!(!second.renew_chat_turn("chat_A", "token_B").unwrap());
-        assert!(!second.claim_data_dir_move("move_A").unwrap());
-        second.release_chat_turn("chat_A", "token_B").unwrap();
-        assert!(!second.claim_chat_turn("chat_A", "token_B").unwrap());
-        first.release_chat_turn("chat_A", "token_A").unwrap();
-        let move_lock = first.acquire_data_dir_move_lock().unwrap();
-        assert!(first.claim_data_dir_move("move_A").unwrap());
-        assert!(!second.claim_chat_turn("chat_A", "token_B").unwrap());
-        second.release_data_dir_move("move_B").unwrap();
-        assert!(!second.claim_chat_turn("chat_A", "token_B").unwrap());
-        drop(move_lock);
-        let service_lock =
-            acquire_data_dir_lock(first.data_dir_move_lock_path.clone(), false).unwrap();
-        assert!(first.acquire_data_dir_move_lock().is_err());
-        assert!(second.claim_chat_turn("chat_A", "token_B").unwrap());
-
-        drop(service_lock);
-        drop(second);
-        drop(first);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn active_run_listing_excludes_terminal_history() {
-        let dir = std::env::temp_dir().join(format!("orx-store-active-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .upsert_run(&run_fixture("run_starting", "starting", None))
-            .unwrap();
-        store
-            .upsert_run(&run_fixture("run_running", "running", None))
-            .unwrap();
-        store
-            .upsert_run(&run_fixture("run_done", "done", None))
-            .unwrap();
-
-        let mut ids: Vec<_> = store
-            .list_active_runs()
-            .unwrap()
-            .into_iter()
-            .map(|run| run.id)
-            .collect();
-        ids.sort();
-        assert_eq!(ids, ["run_running", "run_starting"]);
-
-        drop(store);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn run_ownership_is_immutable_across_upserts() {
-        let dir = std::env::temp_dir().join(format!("orx-store-runimmut-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-
-        // Created by chat_A.
-        store
-            .upsert_run(&run_fixture("run_1", "starting", Some("chat_A")))
-            .unwrap();
-        // A later status upsert that carries a *different* (or absent) session
-        // must NOT rewrite the owner — ownership is immutable.
-        store
-            .upsert_run(&run_fixture("run_1", "failed", Some("chat_B")))
-            .unwrap();
-        store
-            .upsert_run(&run_fixture("run_1", "done", None))
-            .unwrap();
-
-        let run = store.get_run("run_1").unwrap().unwrap();
-        assert_eq!(
-            run.status, "failed",
-            "terminal outcome survives later upserts"
-        );
-        assert_eq!(
-            run.chat_session_id,
-            Some("chat_A".to_string()),
-            "the launching session is never overwritten by a later upsert"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn experiment_fixture(id: &str, chat_session_id: Option<&str>) -> LocalExperiment {
-        LocalExperiment {
-            id: id.into(),
-            project_id: "proj_1".into(),
-            parent_experiment_id: None,
-            slug: format!("exp-{id}"),
-            branch_name: format!("orx/exp-{id}"),
-            title: None,
-            description: None,
-            run_command: "echo hi".into(),
-            agent_status: "idle".into(),
-            created_at: 1,
-            updated_at: 1,
-            chat_session_id: chat_session_id.map(str::to_string),
-            archived: false,
-        }
-    }
-
-    #[test]
-    fn session_experiments_include_creation_runs_and_wakeups_across_projects() {
-        let dir =
-            std::env::temp_dir().join(format!("orx-session-experiments-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-        for id in ["proj_1", "proj_2"] {
-            store
-                .create_local_project(&LocalProject {
-                    id: id.into(),
-                    name: format!("name of {id}"),
-                    slug: id.into(),
-                    github_owner: String::new(),
-                    github_repo: String::new(),
-                    github_sync_enabled: false,
-                    baseline_branch: "main".into(),
-                    repo_path: dir.join(id).to_string_lossy().into_owned(),
-                    run_command: None,
-                    paper_id: None,
-                    created_at: 1,
-                    updated_at: 1,
-                })
-                .unwrap();
-        }
-        for (id, owner, project) in [
-            ("created", Some("chat_a"), "proj_1"),
-            ("created_no_runs", Some("chat_a"), "proj_1"),
-            ("run", Some("chat_b"), "proj_2"),
-            ("both", Some("chat_a"), "proj_1"),
-            ("watched", Some("chat_b"), "proj_1"),
-            ("concurrent", Some("chat_a"), "proj_1"),
-            ("archived", Some("chat_a"), "proj_1"),
-            ("unrelated", Some("chat_b"), "proj_1"),
-            ("missing_project", Some("chat_a"), "missing"),
-            ("deleted", Some("chat_a"), "proj_1"),
-        ] {
-            let mut experiment = experiment_fixture(id, owner);
-            experiment.project_id = project.into();
-            experiment.archived = id == "archived";
-            store.create_local_experiment(&experiment).unwrap();
-        }
-        for (id, experiment, session, status, created_at, ended_at) in [
-            ("run_1", "run", "chat_a", "failed", 5, Some(6)),
-            ("run_2", "run", "chat_a", "done", 7, Some(9)),
-            ("run_3", "both", "chat_a", "done", 1, Some(2)),
-            ("run_4", "created", "chat_b", "done", 10, Some(20)),
-            ("run_5", "created", "chat_b", "running", 30, None),
-            ("run_6", "watched", "chat_b", "starting", 3, None),
-            ("run_7", "unrelated", "chat_b", "done", 4, Some(5)),
-            ("run_8", "missing_experiment", "chat_a", "done", 1, Some(2)),
-            ("run_9", "deleted", "chat_a", "done", 1, Some(2)),
-            ("run_10", "archived", "chat_a", "done", 50, Some(100)),
-            ("run_11", "concurrent", "chat_a", "running", 5, None),
-            ("run_12", "concurrent", "chat_a", "failed", 9, Some(10)),
-        ] {
-            let mut run = run_fixture(id, status, Some(session));
-            run.experiment_id = experiment.into();
-            run.created_at = created_at;
-            run.ended_at = ended_at;
-            store.upsert_run(&run).unwrap();
-        }
-        store.register_run_wakeup("run_6", "chat_a").unwrap();
-        store
-            .conn
-            .execute("DELETE FROM local_experiments WHERE id = 'deleted'", [])
-            .unwrap();
-        let rows = store.list_experiments_by_chat_session("chat_a").unwrap();
-        let summary: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                (
-                    row.experiment.id.as_str(),
-                    row.current_run.as_ref().map(|run| run.status.as_str()),
-                )
-            })
-            .collect();
-        assert_eq!(
-            summary,
-            [
-                ("created", Some("running")),
-                ("concurrent", Some("running")),
-                ("watched", Some("starting")),
-                ("run", Some("done")),
-                ("both", Some("done")),
-                ("created_no_runs", None),
-                ("archived", Some("done")),
-            ]
-        );
-        assert_eq!(rows[3].experiment.project_id, "proj_2");
-        assert_eq!(rows[3].project_name, "name of proj_2");
-        // An older run still in flight outranks the newer run that already failed.
-        assert_eq!(rows[1].current_run.as_ref().unwrap().created_at, 5);
-        let response = serde_json::json!({ "experiments": rows });
-        assert_eq!(
-            response["experiments"][0]["currentRun"]["status"],
-            "running"
-        );
-        assert_eq!(response["experiments"][0]["currentRun"]["createdAt"], 30);
-        assert_eq!(
-            response["experiments"][0]["currentRun"]["endedAt"],
-            serde_json::Value::Null
-        );
-        assert_eq!(
-            response["experiments"][0]["experiment"]["chatSessionId"],
-            "chat_a"
-        );
-        assert_eq!(
-            response["experiments"][5]["currentRun"],
-            serde_json::Value::Null
-        );
-        assert!(store
-            .list_experiments_by_chat_session("unrelated")
-            .unwrap()
-            .is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn project_activity_summaries_aggregate_lifetime_work() {
-        let dir = std::env::temp_dir().join(format!(
-            "orx-store-project-activity-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let store = Store::open_at(dir.clone()).unwrap();
-        store
-            .create_local_project(&LocalProject {
-                id: "proj_1".into(),
-                name: "Project".into(),
-                slug: "project".into(),
-                github_owner: String::new(),
-                github_repo: String::new(),
-                github_sync_enabled: false,
-                baseline_branch: "main".into(),
-                repo_path: dir.join("project").to_string_lossy().into_owned(),
-                run_command: None,
-                paper_id: None,
-                created_at: 1,
-                updated_at: 1,
-            })
-            .unwrap();
-
-        let mut archived = chat_session_fixture("archived");
-        archived.archived = true;
-        store.create_chat_session(&archived).unwrap();
-        store
-            .create_chat_session(&chat_session_fixture("current"))
-            .unwrap();
-        for (id, role, created_at) in [
-            ("user", "user", 10),
-            ("assistant", "assistant", 20),
-            ("system", "system", 30),
-        ] {
-            store
-                .upsert_chat_message(&StoredChatMessage {
-                    id: id.into(),
-                    session_id: "current".into(),
-                    role: role.into(),
-                    parts_json: "[]".into(),
-                    created_at,
-                    completed_at: None,
-                    parent_id: None,
-                    base_native_session_id: None,
-                    result_native_session_id: None,
-                })
-                .unwrap();
-        }
-
-        store
-            .create_local_experiment(&experiment_fixture("exp_1", None))
-            .unwrap();
-        store
-            .create_local_experiment(&experiment_fixture("exp_2", None))
-            .unwrap();
-        for (id, experiment_id, status) in [
-            ("run_1", "exp_1", "starting"),
-            ("run_2", "exp_2", "running"),
-            ("run_done", "exp_1", "done"),
-            ("run_orphan", "missing", "running"),
-        ] {
-            let mut run = run_fixture(id, status, None);
-            run.experiment_id = experiment_id.into();
-            store.upsert_run(&run).unwrap();
-        }
-
-        let summaries = store.list_project_activity_summaries().unwrap();
-        assert_eq!(summaries.len(), 1);
-        let summary = &summaries[0];
-        assert_eq!(summary.project_id, "proj_1");
-        assert_eq!(summary.total_agents, 2);
-        assert_eq!(summary.running_experiments, 2);
-        assert_eq!(summary.total_experiments, 2);
-        assert_eq!(summary.last_message_at, Some(20));
-        assert_eq!(summary.last_activity_at, 30);
-        assert_eq!(store.list_chat_session_project_ids().unwrap().len(), 2);
-
-        for (table, timestamp) in [
-            ("local_projects", 40),
-            ("chat_sessions", 50),
-            ("local_experiments", 60),
-            ("runs", 70),
-        ] {
-            store
-                .conn
-                .execute(&format!("UPDATE {table} SET updated_at = ?1"), [timestamp])
-                .unwrap();
-            assert_eq!(
-                store.list_project_activity_summaries().unwrap()[0].last_activity_at,
-                timestamp
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn experiment_chat_session_id_roundtrips() {
-        let dir = std::env::temp_dir().join(format!("orx-store-expsess-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-
-        store
-            .create_local_experiment(&experiment_fixture("exp_owned", Some("chat_x")))
-            .unwrap();
-        store
-            .create_local_experiment(&experiment_fixture("exp_orphan", None))
-            .unwrap();
-
-        assert_eq!(
-            store
-                .get_local_experiment("exp_owned")
-                .unwrap()
-                .unwrap()
-                .chat_session_id,
-            Some("chat_x".to_string())
-        );
-        assert_eq!(
-            store
-                .get_local_experiment("exp_orphan")
-                .unwrap()
-                .unwrap()
-                .chat_session_id,
-            None
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn experiment_ownership_is_immutable_across_updates() {
-        let dir = std::env::temp_dir().join(format!("orx-store-expimm-{}", uuid::Uuid::new_v4()));
-        let store = Store::open_at(dir.clone()).unwrap();
-
-        store
-            .create_local_experiment(&experiment_fixture("exp_owned", Some("chat_x")))
-            .unwrap();
-
-        // A later full-row update must not rewrite the owning session.
-        let mut updated = experiment_fixture("exp_owned", None);
-        updated.title = Some("renamed".into());
-        updated.parent_experiment_id = Some("stale-parent".into());
-        store.update_local_experiment(&updated).unwrap();
-
-        let stored = store.get_local_experiment("exp_owned").unwrap().unwrap();
-        assert_eq!(stored.title.as_deref(), Some("renamed"), "title updates");
-        assert_eq!(
-            stored.chat_session_id,
-            Some("chat_x".to_string()),
-            "the creating session is never overwritten by a later update"
-        );
-        assert_eq!(stored.parent_experiment_id, None, "only a move re-parents");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

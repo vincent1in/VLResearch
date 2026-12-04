@@ -1,3 +1,4 @@
+import { WorkspaceDomContext } from "../../WorkspaceDom";
 import { Dialog as BaseDialog } from "@base-ui/react/dialog";
 import { createContext, useContext, useEffect, useState, type ComponentProps } from "react";
 import { EscapeScope } from "../EscapeScope";
@@ -7,7 +8,6 @@ type StringClass<T> = Omit<T, "className"> & { className?: string };
 
 const DialogErrorContext = createContext(false);
 
-/** `error` replays a shake on the popup; toggle it false then true to retrigger. */
 export function Dialog({ error = false, open, children, ...props }: BaseDialog.Root.Props & { error?: boolean }) {
   // Base UI only plays the enter transition on a closed-to-open change, so a dialog mounted with `open` opens a frame later.
   const [mounted, setMounted] = useState(false);
@@ -26,10 +26,12 @@ export function Dialog({ error = false, open, children, ...props }: BaseDialog.R
 }
 
 export function DialogContent({ className, children, ...props }: StringClass<BaseDialog.Popup.Props>) {
+  const { portalContainer } = useContext(WorkspaceDomContext);
+
   const error = useContext(DialogErrorContext);
   return (
-    <BaseDialog.Portal>
-      <BaseDialog.Backdrop className="fixed inset-0 z-200 bg-modal-backdrop transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0" />
+    <BaseDialog.Portal container={portalContainer}>
+      <BaseDialog.Backdrop forceRender className="fixed inset-0 z-200 bg-modal-backdrop transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0" />
       <BaseDialog.Viewport className="fixed inset-0 z-200 flex items-center justify-center p-5">
         <BaseDialog.Popup
           className={cn(

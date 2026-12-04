@@ -1,40 +1,16 @@
-import { showConfirmDialog } from "../dialog";
+import { useWorkspace } from "../workspace";
+
 import { FolderOpen } from "lucide-react";
 import { WorkspaceEmptyState } from "./WorkspaceEmptyState";
 import { isImmutableQuery } from "../queries/invalidation";
+import { mutManageProjectFile } from "../queries/files";
 import { useQuery } from "@tanstack/react-query";
-import { listChatSessionsQuery } from "../queries/chat";
-import {
-  workspaceKey,
-  queryClient,
-} from "../queries/client";
 
-import { getCodeTreeQuery, getSessionWorktreeQuery } from "../queries/files";
 import { m } from "../paraglide/messages.js";
 import { ltr } from "../i18n";
-// The pinned Files home for the active chat session's private worktree — what
-// the agent is changing right now, before any run/commit exists. The Code tab
-// remains committed-state only.
-//
-//   Files (default): the full live worktree tree.
-//   Changes: the unified diff vs the baseline merge-base, untracked
-//     files included as new-file chunks — the same per-file-card rendering as
-//     the experiment Changes view (the header's file count comes from a
-//     separate git pass, so it stays truthful even when the diff truncates).
-//
-// Freshness without idle churn: poll every 5 s only while the session is busy
-// (chat.busy SSE), refresh once on the busy→idle edge, and a manual refresh
-// button always works. Transient errors (an index.lock race while the agent
-// commits) keep the last-good data with a small "refresh failed" note, mirroring
-// CodeTab's staleness handling.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  githubBranchUrl,
-  manageProjectFile,
-  revealFileInManager,
-  type Project,
-} from "../api";
+import { githubBranchUrl, type FileAction, type Project } from "../api";
 
 import { CodeBrowserHeader, type CodeBrowserView } from "./CodeBrowserHeader";
 import { buildTree, TreeLevel } from "./codeTree";
@@ -64,16 +40,11 @@ export function WorktreeTab({
 }: {
   sessionId?: string;
   project: Project;
-  /** The dashboard is connected to a remote instance; OS actions would run there. */
   remote?: boolean;
-  /** Which segmented view is showing (lives on the tab def, so it survives the
-   * unmount/remount when another end-pane tab fronts this one). */
   view: WorktreeView;
-  /** Files-view dirs flipped away from their depth default (on the tab def). */
   toggled: ReadonlySet<string>;
   onViewChange: (view: WorktreeView) => void;
   onToggledChange: (toggled: ReadonlySet<string>) => void;
-  /** Open a file in the right pane's FileViewer, keyed to this worktree. */
   onOpenFile: (
     path: string,
     sessionId: string | undefined,
@@ -82,6 +53,13 @@ export function WorktreeTab({
   ) => void;
   canRenameFile: (path: string) => boolean;
 }) {
+  const { showConfirmDialog } = useWorkspace().dialogs;
+
+  const { listChatSessionsQuery, getSessionWorktreeQuery, getCodeTreeQuery } = useWorkspace().queries;
+  const workspace = useWorkspace();
+  const { queryClient, workspaceKey } = workspace;
+  const { revealFileInManager } = workspace.api;
+
   const projectId = project.id;
   const sessions = useQuery(listChatSessionsQuery(projectId));
   const busy = sessions.data?.some((session) => session.id === sessionId && session.busy) ?? false;
@@ -97,7 +75,7 @@ export function WorktreeTab({
   const load = useCallback(() => {
     if (sessionId) void queryClient.invalidateQueries(getSessionWorktreeQuery(sessionId));
     void queryClient.invalidateQueries({ queryKey: workspaceKey("getCodeTree", projectId), predicate: (query) => !isImmutableQuery(query) });
-  }, [sessionId, projectId]);
+  }, [sessionId, projectId, queryClient, workspaceKey, getSessionWorktreeQuery]);
   const wasBusy = useRef(busy);
   useEffect(() => {
     if (wasBusy.current && !busy) load();
@@ -130,16 +108,7 @@ export function WorktreeTab({
       ? onOpenFile(path, sessionId, undefined, intent)
       : onOpenFile(path, undefined, project.baselineBranch, intent);
   const canManageFiles = tree?.root === "worktree";
-  const manage = async (path: string, action: Parameters<typeof manageProjectFile>[2]) => {
-    try {
-      await manageProjectFile(projectId, path, action, {
-        sessionId,
-      });
-      load();
-    } catch (error) {
-      showAlert(error instanceof Error ? error.message : String(error), "error");
-    }
-  };
+  const manage = (path: string, action: FileAction) => mutManageProjectFile.run(workspace, projectId, sessionId, path, action);
   const copyPath = (path: string) => {
     const root = tree?.path ?? project.repoPath;
     copyFilePath(root, path);
@@ -221,7 +190,7 @@ export function WorktreeTab({
                 }}
                 onRename={(path, name) => {
                   setRenamingPath(null);
-                  void manage(path, { action: "rename", newName: name });
+                  manage(path, { action: "rename", newName: name });
                 }}
                 onCancelRename={() => setRenamingPath(null)}
               />
@@ -240,7 +209,7 @@ export function WorktreeTab({
             ? () => setRenamingPath(contextMenu.path)
             : undefined}
           onDuplicate={canManageFiles
-            ? () => void manage(contextMenu.path, { action: "duplicate" })
+            ? () => manage(contextMenu.path, { action: "duplicate" })
             : undefined}
           onCopyPath={() => copyPath(contextMenu.path)}
           onDelete={canManageFiles
@@ -251,8 +220,7 @@ export function WorktreeTab({
                 destructive: true,
                 confirmLabel: m.chat_panel_delete(),
                 onConfirm: async () => {
-                  await manageProjectFile(projectId, contextMenu.path, { action: "delete" }, { sessionId });
-                  load();
+                  await mutManageProjectFile.runAsHeadlessPromise(workspace, projectId, sessionId, contextMenu.path, { action: "delete" }, {});
                 },
                 onCancel: "close",
               });

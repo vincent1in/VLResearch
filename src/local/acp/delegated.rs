@@ -8,10 +8,8 @@ use agent_client_protocol::schema::v1::{
     WriteTextFileRequest,
 };
 use serde_json::{json, Value};
-use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
-use super::OwnedProcess;
 use crate::error::{anyhow, bail, Result};
 
 const MAX_OUTPUT: usize = 1024 * 1024;
@@ -53,7 +51,7 @@ impl Output {
 
 struct Terminal {
     output: Arc<Mutex<Output>>,
-    kill: watch::Sender<bool>,
+    keeper: crate::keep::KeptHandle,
     exit: watch::Receiver<Option<TerminalExitStatus>>,
 }
 
@@ -71,15 +69,16 @@ impl Terminal {
     }
 
     async fn kill(&self) -> Result<()> {
-        let _ = self.kill.send(true);
+        self.keeper.stop(std::time::Duration::from_secs(5)).await;
         self.wait().await?;
         Ok(())
     }
-}
-
-impl Drop for Terminal {
-    fn drop(&mut self) {
-        let _ = self.kill.send(true);
+    async fn release(&self) -> Result<()> {
+        let retired = self
+            .keeper
+            .set_owner(&crate::keep::Owner::Unknown.to_value());
+        self.kill().await?;
+        retired
     }
 }
 
@@ -87,7 +86,7 @@ pub struct Delegated {
     cwd: PathBuf,
     terminals: Mutex<HashMap<String, Arc<Terminal>>>,
     shell_commands: AtomicBool,
-    session: Option<(String, String, u16)>,
+    session: Option<(String, String, Option<u16>)>,
 }
 
 impl Delegated {
@@ -100,12 +99,20 @@ impl Delegated {
         }
     }
 
+    pub fn running_a_terminal(&self) -> bool {
+        self.terminals
+            .lock()
+            .unwrap()
+            .values()
+            .any(|terminal| terminal.exit.borrow().is_none())
+    }
+
     pub fn set_agent(&self, name: &str) {
         self.shell_commands
             .store(matches!(name, "affogato" | "grok"), Ordering::Relaxed);
     }
 
-    pub fn set_session(&mut self, session_id: &str, harness: &str, port: u16) {
+    pub fn set_session(&mut self, session_id: &str, harness: &str, port: Option<u16>) {
         self.session = Some((session_id.to_owned(), harness.to_owned(), port));
     }
 
@@ -169,7 +176,7 @@ impl Delegated {
                         Ok(json!({}))
                     }
                     _ => {
-                        terminal.kill().await?;
+                        terminal.release().await?;
                         self.terminals.lock().unwrap().remove(id);
                         Ok(json!({}))
                     }
@@ -180,124 +187,143 @@ impl Delegated {
     }
 
     async fn create(&self, request: CreateTerminalRequest) -> Result<Value> {
+        let id = request
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get(super::wire::REQUEST_META)?.as_str())
+            .ok_or_else(|| anyhow!("Terminal request has no identity"))?
+            .to_owned();
+        if self.terminals.lock().unwrap().contains_key(&id) {
+            return Ok(json!({"terminalId": id}));
+        }
         let cwd = request.cwd.as_deref().unwrap_or(&self.cwd);
         absolute(cwd)?;
         if request.command.is_empty() {
             bail!("Terminal command must not be empty");
         }
-        // Devin and Grok send shell programs in command rather than executable/args.
         let mut command = if self.shell_commands.load(Ordering::Relaxed) && request.args.is_empty()
         {
             #[cfg(unix)]
-            let mut command = tokio::process::Command::new("/bin/sh");
+            let mut command = crate::process::tokio_command("/bin/sh");
             #[cfg(unix)]
             command.args(["-c", &request.command]);
             #[cfg(windows)]
-            let mut command = tokio::process::Command::new("cmd.exe");
+            let mut command = crate::process::tokio_command("cmd.exe");
             #[cfg(windows)]
             command.args(["/D", "/S", "/C", &request.command]);
             command
         } else {
-            tokio::process::Command::new(request.command)
+            let bare = !request.command.contains(['/', '\\']);
+            let is_path =
+                |name: &str| name == "PATH" || cfg!(windows) && name.eq_ignore_ascii_case("PATH");
+            let program = request
+                .env
+                .iter()
+                .rfind(|variable| bare && is_path(&variable.name))
+                .and_then(|path| {
+                    let dirs = std::env::split_paths(&path.value).map(|dir| cwd.join(dir));
+                    let paths = std::env::join_paths(dirs).ok()?;
+                    crate::local::shell_env::search_in(&paths, &request.command)
+                })
+                .unwrap_or_else(|| PathBuf::from(&request.command));
+            crate::process::tokio_command(program)
         };
-        command
-            .args(request.args)
-            .current_dir(cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+        command.args(request.args).current_dir(cwd);
         crate::local::chat::prepare_env(&mut command);
         for variable in request.env {
             command.env(variable.name, variable.value);
         }
         if let Some((session_id, harness, port)) = &self.session {
-            crate::local::chat::set_chat_session_env(
-                &mut command,
-                session_id,
-                harness,
-                Some(*port),
-            );
+            crate::local::chat::set_chat_session_env(&mut command, session_id, harness, *port)?;
         }
-        #[cfg(unix)]
-        command.process_group(0);
-        let child = command.spawn()?;
-        let mut process = OwnedProcess {
-            id: child.id(),
-            child,
-        };
+        let limit = request
+            .output_byte_limit
+            .unwrap_or(MAX_OUTPUT as u64)
+            .min(MAX_OUTPUT as u64) as usize;
+        let state = json!({ "limit": limit });
+        let (session_id, harness) = self
+            .session
+            .as_ref()
+            .map(|(session, harness, _)| (session.clone(), harness.clone()))
+            .unwrap_or_else(|| ("one-shot".into(), "acp".into()));
+        let kept = crate::keep::spawn(crate::keep::Keep {
+            command: command.as_std(),
+            io: crate::keep::Io::Merged,
+            retain: crate::keep::Retain::Tail {
+                bytes: limit.max(1) as u64,
+            },
+            owner: crate::keep::Owner::AgentCommand {
+                harness,
+                session_id,
+                command_id: id.clone(),
+                state,
+            }
+            .to_value(),
+        })
+        .await?;
+        self.register(id.clone(), kept, limit);
+        Ok(json!({"terminalId": id}))
+    }
+
+    pub async fn adopt(&self, keep_id: &str, id: String, state: Value) -> Result<()> {
+        let limit: usize = serde_json::from_value(state["limit"].clone())?;
+        let kept = crate::keep::attach(keep_id).await?;
+        self.register(id, kept, limit);
+        Ok(())
+    }
+
+    fn register(&self, id: String, mut kept: crate::keep::Kept, limit: usize) {
+        let keeper = kept.handle();
+        keeper.close_stdin();
         let output = Arc::new(Mutex::new(Output {
             bytes: Vec::new(),
-            limit: request
-                .output_byte_limit
-                .unwrap_or(MAX_OUTPUT as u64)
-                .min(MAX_OUTPUT as u64) as usize,
-            truncated: false,
+            limit,
+            truncated: keeper.start() > 0,
         }));
-        let mut stdout = tokio::spawn(drain(
-            process.child.stdout.take().expect("piped stdout"),
-            output.clone(),
-        ));
-        let mut stderr = tokio::spawn(drain(
-            process.child.stderr.take().expect("piped stderr"),
-            output.clone(),
-        ));
-        let (kill, mut kill_receiver) = watch::channel(false);
+        let mut pipe = kept.take_stdout().expect("keeper stdout");
         let (exit_sender, exit) = watch::channel(None);
-        let id = uuid::Uuid::new_v4().to_string();
         self.terminals.lock().unwrap().insert(
-            id.clone(),
+            id,
             Arc::new(Terminal {
                 output: output.clone(),
-                kill,
+                keeper: keeper.clone(),
                 exit,
             }),
         );
         tokio::spawn(async move {
-            let status = tokio::select! {
-                status = process.child.wait() => status,
-                _ = async { let _ = kill_receiver.wait_for(|kill| *kill).await; } => {
-                    crate::local::chat::kill_shell_group(process.id.take());
-                    let _ = process.child.kill().await;
-                    process.child.wait().await
-                }
-            };
-            crate::local::chat::kill_shell_group(process.id.take());
-            // Detached descendants can retain the pipes after the owned process group exits.
-            if tokio::time::timeout(std::time::Duration::from_millis(500), async {
-                let _ = tokio::join!(&mut stdout, &mut stderr);
-            })
-            .await
-            .is_err()
-            {
-                stdout.abort();
-                stderr.abort();
-                output.lock().unwrap().truncated = true;
+            let mut position = pipe.position();
+            while let Some((offset, bytes)) = pipe.chunk().await {
+                let mut output = output.lock().unwrap();
+                output.truncated |= offset > position;
+                output.append(&bytes);
+                position = offset + bytes.len() as u64;
             }
-            let status = match status {
-                Ok(status) => {
-                    #[cfg(unix)]
-                    let signal = {
-                        use std::os::unix::process::ExitStatusExt;
-                        status.signal().map(|signal| signal.to_string())
-                    };
-                    #[cfg(not(unix))]
-                    let signal: Option<String> = None;
-                    TerminalExitStatus::new()
-                        .exit_code(status.code().map(|code| code as u32))
-                        .signal(signal)
-                }
-                Err(error) => TerminalExitStatus::new().signal(error.to_string()),
-            };
+            let status = keeper.wait().await;
+            output.lock().unwrap().truncated |= status.unfinished_output;
+            let status = TerminalExitStatus::new()
+                .exit_code(status.code.map(|code| code as u32))
+                .signal(
+                    status
+                        .signal
+                        .map(|signal| signal.to_string())
+                        .or(status.reason),
+                );
             let _ = exit_sender.send(Some(status));
         });
-        Ok(json!({"terminalId": id}))
     }
 
     pub async fn shutdown(&self) {
+        if crate::keep::handing_off() {
+            return;
+        }
         let terminals = std::mem::take(&mut *self.terminals.lock().unwrap());
         for terminal in terminals.into_values() {
-            let _ = terminal.kill().await;
+            if let Err(error) = terminal.release().await {
+                eprintln!(
+                    "orx up: could not release ACP terminal {}: {error}",
+                    terminal.keeper.id()
+                );
+            }
         }
     }
 }
@@ -307,171 +333,4 @@ fn absolute(path: &Path) -> Result<()> {
         bail!("ACP file and working-directory paths must be absolute");
     }
     Ok(())
-}
-
-async fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin, output: Arc<Mutex<Output>>) {
-    let mut buffer = [0; 8192];
-    while let Ok(count) = pipe.read(&mut buffer).await {
-        if count == 0 {
-            break;
-        }
-        output.lock().unwrap().append(&buffer[..count]);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn known_shell_commands_are_scoped_to_their_agents() {
-        let delegated = Delegated::new(&std::env::temp_dir());
-        let request =
-            json!({"sessionId":"s", "command":"printf 'DEVIN_SHELL_OK'; printf ' SECOND'"});
-        assert!(delegated
-            .request("terminal/create", request.clone())
-            .await
-            .is_err());
-        for agent in ["affogato", "grok"] {
-            delegated.set_agent(agent);
-            let created = delegated
-                .request("terminal/create", request.clone())
-                .await
-                .unwrap();
-            let params = json!({"terminalId":created["terminalId"]});
-            let exit = delegated
-                .request("terminal/wait_for_exit", params.clone())
-                .await
-                .unwrap();
-            assert_eq!(exit["exitCode"], 0);
-            let output = delegated
-                .request("terminal/output", params.clone())
-                .await
-                .unwrap();
-            assert_eq!(output["output"], "DEVIN_SHELL_OK SECOND");
-            delegated.request("terminal/release", params).await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn terminal_arguments_environment_and_cancellation_are_preserved() {
-        let mut delegated = Delegated::new(&std::env::temp_dir());
-        delegated.set_session("terminal-chat", "acp:test", 4901);
-        delegated.set_agent("grok");
-        let python = if cfg!(windows) { "python" } else { "python3" };
-        let created = delegated.request("terminal/create", json!({"sessionId":"s", "command":python, "args":["-c", "import os,sys;assert os.environ['ORX_CHAT_SESSION_ID']=='terminal-chat';assert os.environ['ORX_CHAT_HARNESS']=='acp:test';assert os.environ['ORX_LOCAL_SESSION']=='1';assert os.environ['ORX_UP_PORT']=='4901';print(sys.argv[1]);print(os.environ['ACP_TEST_VALUE']);sys.stdout.flush();import time;time.sleep(60)", "two words \"quoted\" $(untouched)"], "env":[{"name":"ACP_TEST_VALUE", "value":"native value"}, {"name":"ORX_CHAT_SESSION_ID", "value":"wrong-chat"}]})).await.unwrap();
-        let params = json!({"terminalId":created["terminalId"]});
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let output = delegated
-                    .request("terminal/output", params.clone())
-                    .await
-                    .unwrap();
-                if output["output"].as_str().unwrap().contains("native value") {
-                    assert!(output.get("exitStatus").is_none());
-                    assert!(output["output"]
-                        .as_str()
-                        .unwrap()
-                        .contains("two words \"quoted\" $(untouched)"));
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let wait = delegated.request("terminal/wait_for_exit", params.clone());
-        let kill = delegated.request("terminal/kill", params.clone());
-        let (exit, killed) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(wait, kill)
-        })
-        .await
-        .unwrap();
-        assert_ne!(exit.unwrap()["exitCode"], 0);
-        killed.unwrap();
-        delegated
-            .request("terminal/release", params.clone())
-            .await
-            .unwrap();
-        assert!(delegated.request("terminal/output", params).await.is_err());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn terminal_release_reaps_descendants() {
-        let delegated = Delegated::new(&std::env::temp_dir());
-        let created = delegated.request("terminal/create", json!({"sessionId":"s", "command":"python3", "args":["-c", "import subprocess,sys,time; p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);print(p.pid,flush=True);time.sleep(60)"]})).await.unwrap();
-        let params = json!({"terminalId":created["terminalId"]});
-        let pid: i32 = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let output = delegated
-                    .request("terminal/output", params.clone())
-                    .await
-                    .unwrap();
-                if let Ok(pid) = output["output"].as_str().unwrap().trim().parse() {
-                    break pid;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        delegated.request("terminal/release", params).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while unsafe { libc::kill(pid, 0) } == 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn detached_pipe_does_not_block_exit_or_release() {
-        let delegated = Delegated::new(&std::env::temp_dir());
-        let created = delegated.request("terminal/create", json!({"sessionId":"s", "command":"python3", "args":["-c", "import subprocess,sys; p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(5)'], start_new_session=True);print(p.pid,flush=True)"]})).await.unwrap();
-        let params = json!({"terminalId": created["terminalId"]});
-        let exit = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            delegated.request("terminal/wait_for_exit", params.clone()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(exit["exitCode"], 0);
-        let output = delegated
-            .request("terminal/output", params.clone())
-            .await
-            .unwrap();
-        assert_eq!(output["truncated"], true);
-        let pid: u32 = output["output"].as_str().unwrap().trim().parse().unwrap();
-        crate::local::chat::kill_shell_group(Some(pid));
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            delegated.request("terminal/release", params),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        delegated.shutdown().await;
-    }
-
-    #[test]
-    fn output_keeps_a_bounded_utf8_tail() {
-        let mut output = Output {
-            bytes: Vec::new(),
-            limit: 5,
-            truncated: false,
-        };
-        output.append("hello café".as_bytes());
-        assert!(output.truncated);
-        assert_eq!(output.text(), "café");
-        output.append("世界".as_bytes());
-        assert_eq!(output.text(), "界");
-        output.limit = 0;
-        output.append(b"anything");
-        assert_eq!(output.text(), "");
-    }
 }

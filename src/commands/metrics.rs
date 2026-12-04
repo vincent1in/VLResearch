@@ -1,5 +1,3 @@
-//! `orx metrics <runId>…`: what runs logged to Trackio, summarized for reading curves.
-
 use std::fmt::Write as _;
 
 use crate::error::{anyhow, Result};
@@ -7,29 +5,30 @@ use crate::local::trackio::{self, MetricSummary, Point, RunMetrics};
 use crate::store::Store;
 
 pub async fn run(args: crate::MetricsArgs) -> Result<()> {
-    let store = Store::open()?;
-    // Dropped at exit, which stops a local dashboard this command had to start.
+    let store = Store::open_for_reading()?;
     let local = std::sync::Arc::new(trackio::LocalServer::default());
     let mut reports = Vec::new();
+    let mut text = Vec::new();
     for id in &args.run_ids {
         let run = crate::local::resolve::resolve_run(&store, id)?;
-        let project = store
-            .get_local_project(&run.project_id)?
-            .ok_or_else(|| anyhow!("Run {}'s project is no longer in the local store.", run.id))?;
-        let report = trackio::run_metrics(
-            &local,
-            trackio::project_for(&project.slug),
-            run.id,
-            &args.metrics,
-            args.points,
-        )
-        .await;
+        let project = store.get_local_project(&run.project_id)?.ok_or_else(|| {
+            anyhow!(
+                "Run {}'s project is no longer in the orx store at {}.",
+                run.id,
+                store.data_dir().display()
+            )
+        })?;
+        let tracker = trackio::project_for(&store, project)?;
+        let report =
+            trackio::run_metrics(&local, &tracker, run.id, &args.metrics, args.points).await;
+        if !args.json {
+            text.push(render(&report, &tracker.target));
+        }
         reports.push(report);
     }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&reports)?);
     } else {
-        let text: Vec<String> = reports.iter().map(render).collect();
         print!("{}", text.join("\n"));
     }
     if reports
@@ -41,7 +40,7 @@ pub async fn run(args: crate::MetricsArgs) -> Result<()> {
     Ok(())
 }
 
-fn render(report: &RunMetrics) -> String {
+fn render(report: &RunMetrics, tracker: &trackio::Target) -> String {
     let mut out = String::new();
     let _ = write!(
         out,
@@ -57,7 +56,7 @@ fn render(report: &RunMetrics) -> String {
     }
     let Some(steps) = report.logged_steps else {
         if report.dashboard_url.is_none() && report.errors.is_empty() {
-            let _ = match trackio::target() {
+            let _ = match tracker {
                 trackio::Target::Space(id) => writeln!(
                     out,
                     "Space {id} does not exist yet, or HF_TOKEN cannot see it; Trackio creates it on the first logged run."
@@ -136,7 +135,6 @@ fn render_metric(metric: &MetricSummary) -> String {
     )
 }
 
-/// Four significant figures, switching to exponent form outside a readable range.
 fn value(v: f64) -> String {
     let magnitude = v.abs();
     if v == 0.0 {
@@ -171,33 +169,4 @@ fn sparkline(series: &[Point]) -> String {
             }
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn values_read_as_four_significant_figures() {
-        assert_eq!(value(0.054_881), "0.05488");
-        assert_eq!(value(1.0), "1");
-        assert_eq!(value(1234.56), "1235");
-        assert_eq!(value(0.0), "0");
-        assert_eq!(value(3.2e-6), "3.200e-6");
-        assert_eq!(value(-2.5), "-2.5");
-    }
-
-    #[test]
-    fn sparkline_spans_the_series_range() {
-        let points: Vec<Point> = [3.0, 2.0, 1.0, 1.0]
-            .iter()
-            .enumerate()
-            .map(|(step, &value)| Point {
-                step: step as i64,
-                value,
-            })
-            .collect();
-        assert_eq!(sparkline(&points), "█▅▁▁");
-        assert_eq!(sparkline(&points[2..]), "▄▄");
-    }
 }

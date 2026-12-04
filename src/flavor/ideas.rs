@@ -1377,7 +1377,7 @@ pub(crate) fn adjustment(ideas: &[Idea]) -> Option<Adjustment> {
     if misses.len() < MIN_FORECASTS_FOR_ADJUSTMENT {
         return None;
     }
-    misses.sort_by(|a, b| a.total_cmp(b));
+    misses.sort_by(f64::total_cmp);
     // The smallest stretch that covers 80% of past outcomes.
     let rank = ((0.8 * misses.len() as f64).ceil() as usize).clamp(1, misses.len());
     Some(Adjustment {

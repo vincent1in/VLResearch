@@ -1,52 +1,27 @@
-//! Codex app-server host — one long-lived `codex app-server` child per chat
-//! session, speaking newline-delimited JSON-RPC 2.0 over stdio (the protocol
-//! the Codex TUI/IDE use; `jsonrpc` field omitted on the wire, requests flow
-//! in BOTH directions — the server sends us approval requests we must answer
-//! by id). Mirrors `AgentHost` (opencode.rs): spawn on demand, reap on read,
-//! release when idle (`agent_lifecycle`), kill on session delete / shutdown.
-//!
-//! Wire shapes were pinned against codex-cli 0.144.0 via
-//! `codex app-server generate-json-schema` plus a live spike (see the fixture
-//! transcript in `harness/codex.rs` tests): notifications and server requests
-//! carry camelCase params; approval replies are `{"decision": "accept" |
-//! "acceptForSession" | "decline" | "cancel"}` (wrapped, not bare); thread ids
-//! are plain UUIDs persisted as rollout files under the selected `CODEX_HOME`,
-//! so `thread/resume {threadId}` survives an `orx up` restart.
-
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::keep::{self, KeptHandle, KeptStdin, KeptStdout};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::error::{anyhow, Result};
 use crate::local::agent_lifecycle::{IdlePolicy, REAPER_INTERVAL};
-use crate::local::harness::codex::{ensure_orx_data_dir, find_codex_required};
+use crate::local::harness::codex::{find_codex, find_codex_required};
+use crate::local::harness::SetupFailure;
 use crate::local::native_store::{self, NativeStore};
 
-/// Ceiling on a request's response wait — generous because `thread/start`
-/// blocks on the user's own MCP servers coming up.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(150);
 const HISTORY_READ_TIMEOUT: Duration = Duration::from_secs(2);
-/// Interrupts are best-effort and sit on the user-facing interrupt/delete
-/// paths — never let a wedged child hold those hostage.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
-/// A healthy app-server answers `initialize` immediately.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// `ensure` reaps under the host locks — a wedged child must not stall every bring-up.
 const TERMINATION_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// One inbound line, classified. JSON-RPC over one stream: a message with both
-/// `id` and `method` is a server→client *request* (approvals — must be
-/// answered); `id` alone is a response to one of our requests; `method` alone
-/// is a notification.
 #[derive(Debug, PartialEq)]
 pub enum Line {
     Request {
@@ -80,7 +55,6 @@ impl std::fmt::Display for JsonRpcError {
 
 impl std::error::Error for JsonRpcError {}
 
-/// Classify one wire line. Pure — the reader task and the tests share it.
 pub fn classify_line(line: &str) -> Line {
     let Ok(msg) = serde_json::from_str::<Value>(line) else {
         return Line::Junk;
@@ -92,14 +66,13 @@ pub fn classify_line(line: &str) -> Line {
     let id = msg.get("id");
     match (id, method) {
         (Some(id), Some(method)) => Line::Request {
-            // Echoed back verbatim in the reply — never assume integer.
             id: id.clone(),
             method,
             params: msg.get("params").cloned().unwrap_or(Value::Null),
         },
         (Some(id), None) => {
             let Some(id) = id.as_i64() else {
-                return Line::Junk; // we only ever send integer ids
+                return Line::Junk;
             };
             let result = match msg.get("error") {
                 Some(err) => Err(JsonRpcError {
@@ -123,18 +96,7 @@ pub fn classify_line(line: &str) -> Line {
     }
 }
 
-/// How a server→client request is answered — the reply schema differs per kind,
-/// and a request settled without a turn (raced abort, interrupt) must get the
-/// shape *its* method can parse or codex stays blocked on us.
-///
-/// * `Approval` — `{"decision": accept|acceptForSession|decline|cancel}` (the two
-///   sandbox-escalation requests).
-/// * `McpApproval` — `{"action": accept|decline|cancel, "content": ...}`.
-/// * `UserInput` — `{"answers": {<qid>: {"answers": [...]}}}`; `{}` is tolerated.
-/// * `Other` — a reply schema we don't speak (e.g.
-///   `item/permissions/requestApproval`, whose reply is a permission-profile
-///   object) → a JSON-RPC method-not-found error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerReqKind {
     Approval,
     McpApproval,
@@ -142,9 +104,6 @@ pub enum ServerReqKind {
     Other,
 }
 
-/// Classify a server→client request by its method — the single source of truth
-/// for both the reply shape (settle paths below) and whether the turn loop
-/// surfaces it as an approval card vs a question card.
 pub fn server_req_kind(method: &str) -> ServerReqKind {
     match method {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
@@ -156,85 +115,79 @@ pub fn server_req_kind(method: &str) -> ServerReqKind {
     }
 }
 
-/// One event delivered to the session's in-flight turn.
 #[derive(Debug)]
 pub enum TurnEvent {
+    StartResult(std::result::Result<Value, JsonRpcError>),
+    At {
+        offset: u64,
+        event: Box<TurnEvent>,
+    },
     Notification {
         method: String,
         params: Value,
     },
-    /// A server→client request (approval). The turn loop decides the reply
-    /// (surface a card / auto-answer) and sends it via [`CodexClient::respond`].
     Request {
         id: Value,
         method: String,
         params: Value,
     },
-    /// Child died (EOF on stdout). The turn cannot continue.
     Closed,
 }
 
-/// A live JSON-RPC connection to one session's `codex app-server` child.
 pub struct CodexClient {
-    child: Mutex<Child>,
-    /// npm installs run a node wrapper whose native child survives a SIGKILL
-    /// to the wrapper alone, so teardown must signal the whole group.
-    #[cfg(unix)]
-    process_group_id: u32,
-    /// Windows has no process groups: the npm `codex.cmd` chain's native
-    /// descendants are confined to this Job Object so `terminate()` can kill
-    /// the tree (OR-409). `None` if job enrollment failed at spawn.
-    #[cfg(windows)]
-    job: Option<std::os::windows::io::OwnedHandle>,
-    /// Once set, the group id may be reused — never signal it again.
+    child: KeptHandle,
     terminated: AtomicBool,
-    stdin: Mutex<ChildStdin>,
+    stdin: Mutex<Option<KeptStdin>>,
+    durable: std::sync::Mutex<ClientState>,
+    reader_ready: tokio::sync::Notify,
     next_id: AtomicI64,
-    /// Our outstanding requests. Sync mutex: touched from the reader task and
-    /// from `request()`, held only for map ops, never across an await.
     pending:
         std::sync::Mutex<HashMap<i64, oneshot::Sender<std::result::Result<Value, JsonRpcError>>>>,
-    /// The session's in-flight turn, if any (one per session-child). The
-    /// registration guard drops synchronously on task abort, hence sync mutex.
     turn: std::sync::Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>,
-    /// Server→client requests we have not answered yet: raw JSON id text (ids
-    /// are echoed verbatim) → the kind that dictates the settle shape. Guards
-    /// `respond` against stale answers and lets every settle path pick the
-    /// reply schema `id`'s method can actually parse.
     unanswered: std::sync::Mutex<HashMap<String, ServerReqKind>>,
-    /// The in-flight turn's id (from the `turn/start` response), for
-    /// `turn/interrupt`.
     active_turn: std::sync::Mutex<Option<String>>,
-    /// The thread this child has started/resumed — a fresh child (after crash
-    /// or restart) must `thread/resume` before its next `turn/start`.
     resumed_thread: std::sync::Mutex<Option<String>>,
-    /// The effective model codex reported for this child's thread (top-level
-    /// `model` in the `thread/start` / `thread/resume` response) — the required
-    /// `settings.model` when attaching a `collaborationMode` mask, and the
-    /// escape path when the session carries no explicit model.
     thread_model: std::sync::Mutex<Option<String>>,
-    /// The collaboration-mode mask this child last sent on a `turn/start`, in
-    /// memory only (belt-and-braces alongside the DB `prev_permission_mode`
-    /// signal): a `plan` mask leaves the thread sticky-planned, so a later
-    /// non-plan turn must attach `default` to un-stick it. `None` on a fresh
-    /// child (crash/restart replacement) — the DB signal covers that case.
     last_collab_mode: std::sync::Mutex<Option<&'static str>>,
     native_store: NativeStore,
+    pub(crate) profile: Option<String>,
     alphaxiv_signed_in: bool,
+    skills: Option<u64>,
+    bin: PathBuf,
     session_id: String,
-    /// Each native (thread, turn)'s model, outliving any one orx turn: sub-agents do.
     turn_models: std::sync::Mutex<HashMap<(String, String), String>>,
-    /// Last time this child was handed out, reported thread work, or ended a
-    /// turn — the idle reaper's clock.
     last_active: std::sync::Mutex<Instant>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct OutboundRequest {
+    method: String,
+    response_at: Option<u64>,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct ClientState {
+    legacy: bool,
+    profile: Option<String>,
+    bin: PathBuf,
+    alphaxiv_signed_in: bool,
+    #[serde(default)]
+    skills: Option<u64>,
+    initialize: Option<Value>,
+    offset: u64,
+    models: Vec<((String, String), String)>,
+    collab_mode: Option<String>,
+    next_id: i64,
+    outbound: HashMap<i64, OutboundRequest>,
+    inbound: HashMap<String, (String, Value)>,
+    answered: std::collections::HashSet<String>,
+    outbox: HashMap<String, Value>,
+    thread: Option<String>,
+    model: Option<String>,
+    active_turn: Option<String>,
+}
+
 impl CodexClient {
-    /// Send a client→server request; `Ok(Err(msg))` is a *server-reported*
-    /// JSON-RPC error, `Err(..)` a transport failure (child gone / timeout).
-    /// Callers that must tell "codex said no" apart from "codex didn't answer"
-    /// (e.g. the thread/resume fallback) use this; everyone else wants
-    /// [`Self::request`].
     pub async fn try_request(
         &self,
         method: &str,
@@ -244,14 +197,32 @@ impl CodexClient {
             .await
     }
 
-    /// [`Self::try_request`] with a caller-chosen deadline.
     pub async fn try_request_with_timeout(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
     ) -> Result<std::result::Result<Value, JsonRpcError>> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self
+            .next_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| anyhow!("Codex request id space is exhausted"))?;
+        {
+            let mut state = self.durable.lock().unwrap();
+            state.next_id = state.next_id.max(id + 1);
+            state.outbound.insert(
+                id,
+                OutboundRequest {
+                    method: method.into(),
+                    response_at: None,
+                },
+            );
+            if method == "turn/start" {
+                state.active_turn = None;
+                *self.active_turn.lock().unwrap() = None;
+            }
+            self.save_owner(&state)?;
+        }
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
         let _pending = PendingRequest { client: self, id };
@@ -267,7 +238,6 @@ impl CodexClient {
         }
     }
 
-    /// [`Self::try_request`] with server errors collapsed into `Err`.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
         match self.try_request(method, params).await? {
             Ok(result) => Ok(result),
@@ -275,8 +245,6 @@ impl CodexClient {
         }
     }
 
-    /// Answer a server→client request (approval or userInput). Errors if `id`
-    /// isn't pending — the stale-answer guard (child restarted, turn ended).
     pub async fn respond(&self, id: &Value, result: Value) -> Result<()> {
         if self
             .unanswered
@@ -304,9 +272,6 @@ impl CodexClient {
         self.respond(id, self.approval_reply(id, false)).await
     }
 
-    /// Reject a server→client request whose reply schema we don't speak (e.g.
-    /// `item/tool/requestUserInput`) with a JSON-RPC error — codex fails that
-    /// call instead of blocking on an answer that will never come.
     pub async fn respond_method_unsupported(&self, id: &Value) -> Result<()> {
         if self
             .unanswered
@@ -324,13 +289,6 @@ impl CodexClient {
         .await
     }
 
-    /// Settle every outstanding server request in the shape its method can
-    /// parse, so codex never stays blocked on a request orx is about to
-    /// abandon. Used on interrupt paths. Approval → `{"decision":"cancel"}`
-    /// (deny + interrupt that turn); UserInput → an empty `{"answers": {}}`
-    /// (codex proceeds without answers); Other → a JSON-RPC error. (The old
-    /// blanket `{decision:cancel}` was a latent bug: fired at a userInput id it
-    /// left the request hanging.)
     pub async fn settle_pending_requests(&self) {
         let ids: Vec<(String, ServerReqKind)> = self.unanswered.lock().unwrap().drain().collect();
         for (id, kind) in ids {
@@ -352,48 +310,46 @@ impl CodexClient {
         }
     }
 
-    /// Kill the child's whole process group and reap it; an orphaned native
-    /// app-server would keep the thread's writer lock.
-    async fn terminate(&self) {
-        // Locked first so a racing caller returns only after the reap.
-        let mut child = self.child.lock().await;
-        if self.terminated.swap(true, Ordering::AcqRel) {
+    async fn terminate(self: &Arc<Self>) {
+        self.end(false).await;
+    }
+
+    async fn end(self: &Arc<Self>, interrupt: bool) {
+        let client = self.clone();
+        let ended = tokio::spawn(async move { client.end_detached(interrupt).await });
+        if let Err(error) = ended.await {
+            eprintln!("orx up: stopping a codex app-server failed: {error}");
+        }
+    }
+
+    async fn end_detached(&self, interrupt: bool) {
+        if keep::handing_off() || self.terminated.swap(true, Ordering::AcqRel) {
             return;
         }
-        #[cfg(unix)]
-        if let Ok(process_group_id) = i32::try_from(self.process_group_id) {
-            // SAFETY: spawn assigns the child its own process group before this id is captured.
-            unsafe {
-                libc::kill(-process_group_id, libc::SIGKILL);
-            }
-        }
-        #[cfg(windows)]
-        match self.job.as_ref() {
-            // Kills the wrapper and every descendant it spawned, at once,
-            // then waits them out: the replacement's thread/resume must not
-            // race a still-exiting writer lock holder.
-            Some(job) => {
-                windows_job::terminate(job);
-                windows_job::drain(job).await;
-            }
-            // Job enrollment failed at spawn — best-effort tree kill.
-            None => {
-                if let Some(pid) = child.id() {
-                    windows_job::kill_tree(pid);
-                }
-            }
-        }
-        let _ = child.start_kill();
-        if tokio::time::timeout(TERMINATION_TIMEOUT, child.wait())
+        let input_closed = self.stdin.try_lock().map(|mut stdin| stdin.take()).is_ok();
+        if self
+            .child
+            .end_agent(input_closed && !interrupt, TERMINATION_TIMEOUT)
             .await
-            .is_err()
+            .is_none()
+            && !keep::handing_off()
         {
             eprintln!("orx up: timed out reaping codex app-server");
         }
     }
 
     async fn write_line(&self, msg: &Value) -> Result<()> {
+        if msg.get("method").is_none() {
+            if let Some(id) = msg.get("id") {
+                let mut state = self.durable.lock().unwrap();
+                state.outbox.insert(id.to_string(), msg.clone());
+                self.save_owner(&state)?;
+            }
+        }
         let mut stdin = self.stdin.lock().await;
+        let stdin = stdin
+            .as_mut()
+            .ok_or_else(|| anyhow!("codex app-server stdin: closed to stop Codex"))?;
         stdin
             .write_all(format!("{msg}\n").as_bytes())
             .await
@@ -405,10 +361,78 @@ impl CodexClient {
         Ok(())
     }
 
-    /// Register the session's turn event sink. The returned guard deregisters
-    /// on drop (including task abort mid-turn).
+    fn save_owner(&self, state: &ClientState) -> Result<()> {
+        let mut state = state.clone();
+        state.models = self
+            .turn_models
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        self.child.set_owner(
+            &keep::Owner::Agent {
+                harness: "codex".into(),
+                session_id: self.session_id.clone(),
+                state: serde_json::to_value(&state)?,
+            }
+            .to_value(),
+        )
+    }
+
+    pub fn checkpoint_offset(&self) -> u64 {
+        self.durable.lock().unwrap().offset
+    }
+
+    pub fn saved_through(&self, offset: u64) -> Result<()> {
+        let mut state = self.durable.lock().unwrap();
+        state.offset = state.offset.max(offset);
+        state
+            .outbound
+            .retain(|_, request| request.response_at.is_none_or(|end| end > offset));
+        self.save_owner(&state)
+    }
+
+    pub fn preparing_turn(&self) -> Result<()> {
+        *self.active_turn.lock().unwrap() = None;
+        let mut state = self.durable.lock().unwrap();
+        state.active_turn = None;
+        self.save_owner(&state)
+    }
+
+    pub fn awaiting_turn_start(&self) -> bool {
+        self.durable
+            .lock()
+            .unwrap()
+            .outbound
+            .values()
+            .any(|request| request.method == "turn/start")
+    }
+
+    pub fn active_turn(&self) -> Option<String> {
+        self.active_turn.lock().unwrap().clone()
+    }
+
+    pub fn keeper(&self) -> &KeptHandle {
+        &self.child
+    }
+
     pub fn register_turn(self: &Arc<Self>, tx: mpsc::UnboundedSender<TurnEvent>) -> TurnRoute {
         *self.turn.lock().unwrap() = Some(tx.clone());
+        let state = self.durable.lock().unwrap();
+        for (id, (method, params)) in &state.inbound {
+            if state.outbox.contains_key(id) {
+                continue;
+            }
+            if let Ok(id) = serde_json::from_str(id) {
+                let _ = tx.send(TurnEvent::Request {
+                    id,
+                    method: method.clone(),
+                    params: params.clone(),
+                });
+            }
+        }
+        self.reader_ready.notify_one();
         TurnRoute {
             client: self.clone(),
             tx,
@@ -419,7 +443,13 @@ impl CodexClient {
         *self.last_active.lock().unwrap() = Instant::now();
     }
 
-    /// When this child was last used, or `None` while a turn or request is in flight.
+    async fn running_a_command(&self) -> bool {
+        let pid = self.child.pid();
+        tokio::task::spawn_blocking(move || crate::local::chat::runs_a_detached_command(pid))
+            .await
+            .unwrap_or(true)
+    }
+
     fn idle_since(&self) -> Option<Instant> {
         if self.terminated.load(Ordering::Acquire)
             || self.turn.lock().unwrap().is_some()
@@ -430,37 +460,45 @@ impl CodexClient {
         Some(*self.last_active.lock().unwrap())
     }
 
-    /// The thread this child has already started/resumed, if any.
     pub fn resumed_thread(&self) -> Option<String> {
         self.resumed_thread.lock().unwrap().clone()
     }
 
     pub fn set_resumed_thread(&self, thread_id: &str) {
         *self.resumed_thread.lock().unwrap() = Some(thread_id.to_string());
+        let mut state = self.durable.lock().unwrap();
+        state.thread = Some(thread_id.to_string());
+        if let Err(error) = self.save_owner(&state) {
+            eprintln!("codex owner state: {error:#}");
+        }
     }
 
-    /// The effective model codex reported for this child's thread, if known.
     pub fn thread_model(&self) -> Option<String> {
         self.thread_model.lock().unwrap().clone()
     }
 
-    /// Record the effective model from a `thread/start` / `thread/resume`
-    /// response (the top-level `model` field); ignores absent/empty values so a
-    /// response without one never clobbers a known model.
     pub fn set_thread_model(&self, model: Option<&str>) {
         if let Some(model) = model.filter(|m| !m.is_empty()) {
             *self.thread_model.lock().unwrap() = Some(model.to_string());
+            let mut state = self.durable.lock().unwrap();
+            state.model = Some(model.to_string());
+            if let Err(error) = self.save_owner(&state) {
+                eprintln!("codex owner state: {error:#}");
+            }
         }
     }
 
-    /// The collaboration-mode mask this child last sent (`"plan"` / `"default"`),
-    /// if any — the in-memory belt-and-braces un-stick signal.
     pub fn last_collab_mode(&self) -> Option<&'static str> {
         *self.last_collab_mode.lock().unwrap()
     }
 
     pub fn set_last_collab_mode(&self, mode: &'static str) {
         *self.last_collab_mode.lock().unwrap() = Some(mode);
+        let mut state = self.durable.lock().unwrap();
+        state.collab_mode = Some(mode.into());
+        if let Err(error) = self.save_owner(&state) {
+            eprintln!("codex collaboration mode: {error:#}");
+        }
     }
 
     pub fn native_store(&self) -> NativeStore {
@@ -477,6 +515,11 @@ impl CodexClient {
 
     pub fn set_active_turn(&self, turn_id: &str) {
         *self.active_turn.lock().unwrap() = Some(turn_id.to_string());
+        let mut state = self.durable.lock().unwrap();
+        state.active_turn = Some(turn_id.to_string());
+        if let Err(error) = self.save_owner(&state) {
+            eprintln!("codex owner state: {error:#}");
+        }
     }
 
     pub async fn read_turn_items(&self, thread_id: &str, turn_id: &str) -> Option<Vec<Value>> {
@@ -500,14 +543,7 @@ impl CodexClient {
             .cloned()
     }
 
-    /// Best-effort native interrupt of the in-flight turn. Bounded: this sits
-    /// on the user-facing interrupt/delete paths, and a wedged child (stdin
-    /// full, not answering) must not hold them for the full request timeout.
     pub async fn interrupt_active_turn(&self) {
-        // Settle outstanding requests first, each in its own reply shape (an
-        // approval `cancel` both denies and interrupts server-side; a userInput
-        // gets an empty answer set) — so codex is never left waiting on a
-        // request whose turn orx is abandoning.
         self.settle_pending_requests().await;
         let thread_id = self.resumed_thread();
         let turn_id = self.active_turn.lock().unwrap().clone();
@@ -524,8 +560,6 @@ impl CodexClient {
     }
 }
 
-/// Removes a request's `pending` entry however its caller exits, including
-/// cancellation by an outer timeout; a stale entry would mark the child busy forever.
 struct PendingRequest<'a> {
     client: &'a CodexClient,
     id: i64,
@@ -537,11 +571,6 @@ impl Drop for PendingRequest<'_> {
     }
 }
 
-/// RAII turn registration — dropping (normal exit or task abort) detaches the
-/// event sink so a dangling turn can't receive another turn's events. An
-/// aborted task's guard drops *asynchronously*, possibly after a successor
-/// turn has already registered — so drop only detaches its *own* channel,
-/// never a successor's.
 pub struct TurnRoute {
     client: Arc<CodexClient>,
     tx: mpsc::UnboundedSender<TurnEvent>,
@@ -559,21 +588,93 @@ impl Drop for TurnRoute {
     }
 }
 
-/// Reader task: pump child stdout, route each line. On EOF every pending
-/// request fails and the live turn (if any) gets [`TurnEvent::Closed`].
-async fn read_loop(client: Arc<CodexClient>, stdout: tokio::process::ChildStdout) {
-    let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+async fn read_loop(client: Arc<CodexClient>, stdout: KeptStdout) {
+    read_loop_at(client, stdout, None).await;
+}
+
+async fn read_loop_at(client: Arc<CodexClient>, stdout: KeptStdout, resume_at: Option<u64>) {
+    let mut lines = stdout.lines();
+    if let Some(Err(error)) = resume_at.map(|offset| lines.skip_to(offset)) {
+        eprintln!("codex resume offset: {error}");
+        client.terminate().await;
+        return;
+    }
+    let mut deferred_usage: Vec<(u64, String, Value)> = Vec::new();
+    loop {
+        deferred_usage.retain(|(offset, _, _)| *offset > client.checkpoint_offset());
+        let next = tokio::select! {
+            biased;
+            line = lines.next_line() => line,
+            _ = client.child.wait() => break,
+        };
+        let (line, offset) = match next {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(error) => {
+                eprintln!("codex app-server stdout: {error}");
+                break;
+            }
+        };
         match classify_line(&line) {
             Line::Response { id, result } => {
                 client.touch();
+                let starting;
+                {
+                    let mut state = client.durable.lock().unwrap();
+                    starting = state.outbound.get_mut(&id).is_some_and(|request| {
+                        request.response_at = Some(offset);
+                        request.method == "turn/start"
+                    });
+                    if starting {
+                        if let Ok(value) = &result {
+                            state.active_turn = value
+                                .pointer("/turn/id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            *client.active_turn.lock().unwrap() = state.active_turn.clone();
+                        }
+                    }
+                    if let Err(error) = client.save_owner(&state) {
+                        eprintln!("codex request state: {error:#}");
+                        break;
+                    }
+                }
                 if let Some(tx) = client.pending.lock().unwrap().remove(&id) {
                     let _ = tx.send(result);
+                } else if starting {
+                    if let Some(tx) = client.turn.lock().unwrap().as_ref() {
+                        let _ = tx.send(TurnEvent::At {
+                            offset,
+                            event: Box::new(TurnEvent::StartResult(result)),
+                        });
+                    }
                 }
             }
             Line::Request { id, method, params } => {
                 client.touch();
                 let kind = server_req_kind(&method);
+                if client
+                    .durable
+                    .lock()
+                    .unwrap()
+                    .outbox
+                    .contains_key(&id.to_string())
+                {
+                    continue;
+                }
+                {
+                    let mut state = client.durable.lock().unwrap();
+                    if state.answered.contains(&id.to_string()) {
+                        continue;
+                    }
+                    state
+                        .inbound
+                        .insert(id.to_string(), (method.clone(), params.clone()));
+                    if let Err(error) = client.save_owner(&state) {
+                        eprintln!("codex inbound request state: {error:#}");
+                        break;
+                    }
+                }
                 client
                     .unanswered
                     .lock()
@@ -582,18 +683,21 @@ async fn read_loop(client: Arc<CodexClient>, stdout: tokio::process::ChildStdout
                 let routed = {
                     let turn = client.turn.lock().unwrap();
                     turn.as_ref().is_some_and(|tx| {
-                        tx.send(TurnEvent::Request {
-                            id: id.clone(),
-                            method,
-                            params,
+                        tx.send(TurnEvent::At {
+                            offset,
+                            event: Box::new(TurnEvent::Request {
+                                id: id.clone(),
+                                method,
+                                params,
+                            }),
                         })
                         .is_ok()
                     })
                 };
                 if !routed {
-                    // No turn is listening (raced an abort). Never leave the
-                    // server hanging on a request nobody will answer — each
-                    // kind gets the reply shape its method can parse.
+                    if keep::handing_off() {
+                        continue;
+                    }
                     match kind {
                         ServerReqKind::Approval | ServerReqKind::McpApproval => {
                             let _ = client.respond_decline(&id).await;
@@ -608,15 +712,19 @@ async fn read_loop(client: Arc<CodexClient>, stdout: tokio::process::ChildStdout
                 }
             }
             Line::Notification { method, params } => {
-                // Thread work (incl. sub-agent tails) is activity; account/status chatter is not.
                 if params.get("threadId").is_some() {
                     client.touch();
                 }
-                // Codex settled a request itself (approval deadline, answer
-                // raced): the id is no longer answerable — drop it from the
-                // pending set so the stale-answer guard stays truthful.
                 if method == "serverRequest/resolved" {
                     if let Some(request_id) = params.get("requestId") {
+                        let mut state = client.durable.lock().unwrap();
+                        state.inbound.remove(&request_id.to_string());
+                        state.outbox.remove(&request_id.to_string());
+                        state.answered.insert(request_id.to_string());
+                        if let Err(error) = client.save_owner(&state) {
+                            eprintln!("codex resolved request state: {error:#}");
+                            break;
+                        }
                         client
                             .unanswered
                             .lock()
@@ -632,9 +740,6 @@ async fn read_loop(client: Arc<CodexClient>, stdout: tokio::process::ChildStdout
                     );
                 }
                 let turn = client.turn.lock().unwrap();
-                // Raw event tracing for sub-agent lifecycle debugging; enable
-                // with ORX_CODEX_EVENT_LOG=1 on the backend (dev only). The
-                // flag is read once — this sits on the per-notification path.
                 static EVENT_LOG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
                     std::env::var("ORX_CODEX_EVENT_LOG").is_ok_and(|v| !v.is_empty() && v != "0")
                 });
@@ -654,30 +759,69 @@ async fn read_loop(client: Arc<CodexClient>, stdout: tokio::process::ChildStdout
                             .unwrap_or("-")
                     );
                 }
+                if turn.is_some()
+                    && matches!(
+                        method.as_str(),
+                        "thread/tokenUsage/updated" | "turn/completed"
+                    )
+                {
+                    deferred_usage.push((offset, method.clone(), params.clone()));
+                }
                 let event = TurnEvent::Notification { method, params };
                 let unsent = match turn.as_ref() {
-                    Some(tx) => tx.send(event).err().map(|error| error.0),
+                    Some(tx) => tx
+                        .send(TurnEvent::At {
+                            offset,
+                            event: Box::new(event),
+                        })
+                        .err()
+                        .map(|error| error.0),
                     None => Some(event),
                 };
                 drop(turn);
                 if let Some(TurnEvent::Notification { method, params }) = unsent {
-                    crate::local::harness::codex::record_unowned(
-                        &client.session_id,
-                        &client.turn_models,
-                        &method,
-                        &params,
-                    );
+                    if keep::handing_off() {
+                        continue;
+                    }
+                    match crate::store::Store::open().and_then(|store| {
+                        for (_, method, params) in &deferred_usage {
+                            crate::local::harness::codex::record_unowned_in(
+                                &store,
+                                &client.session_id,
+                                &client.turn_models,
+                                method,
+                                params,
+                            )?;
+                        }
+                        crate::local::harness::codex::record_unowned_in(
+                            &store,
+                            &client.session_id,
+                            &client.turn_models,
+                            &method,
+                            &params,
+                        )
+                    }) {
+                        Ok(()) => {
+                            deferred_usage.clear();
+                            if let Err(error) = client.saved_through(offset) {
+                                eprintln!("codex idle offset: {error:#}");
+                                break;
+                            }
+                            client.child.ack(offset);
+                        }
+                        Err(error) => {
+                            eprintln!("codex idle output: {error:#}");
+                            break;
+                        }
+                    }
                 }
             }
             Line::Junk => {}
         }
     }
-    // EOF or read error: the connection is unusable either way. Kill the child
-    // if it is somehow still alive (a half-dead child left in the registry
-    // would eat a request timeout per turn until restart), then drop pending
-    // senders so callers classify this as an ambiguous transport close rather
-    // than a structured server rejection that would be safe to replay.
-    client.terminate().await;
+    if client.child.try_wait().is_none() {
+        client.terminate().await;
+    }
     client.pending.lock().unwrap().clear();
     client.unanswered.lock().unwrap().clear();
     if let Some(tx) = client.turn.lock().unwrap().as_ref() {
@@ -713,102 +857,104 @@ pub(crate) fn alphaxiv_config(servers: &Value) -> Result<Value> {
     Ok(overrides)
 }
 
-/// Spawn `codex app-server` (no handshake yet — see `CodexHost::ensure`, which
-/// registers the client *before* the handshake so every kill path can reach
-/// the child even if the spawning turn task is aborted mid-handshake).
-fn spawn_client(
+async fn spawn_client(
     session_id: &str,
     up_port: Option<u16>,
     native_store: NativeStore,
+    profile: Option<String>,
     bin: PathBuf,
     codex_home: PathBuf,
+    skills: Option<u64>,
 ) -> Result<Arc<CodexClient>> {
-    let mut cmd = Command::new(&bin);
+    let mut cmd = crate::process::tokio_command(&bin);
     cmd.arg("app-server");
-    if let Some(override_arg) = native_store::codex_sqlite_override(native_store, &codex_home) {
+    if let Some(override_arg) =
+        native_store::codex_sqlite_override(native_store, &codex_home, profile.is_some())
+    {
         cmd.args(["-c", &override_arg]);
     }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(crate::local::chat::harness_log("codex")?))
-        .kill_on_drop(true);
+
     crate::local::chat::prepare_env(&mut cmd);
     cmd.env("CODEX_HOME", codex_home);
-    // Stamp the launching session (one app-server child per orx session) so a
-    // run the agent starts via `orx exp run` is tagged with it and can be
-    // explicitly subscribed to. After prepare_env so it isn't shadowed.
-    crate::local::chat::set_chat_session_env(&mut cmd, session_id, "codex", up_port);
-    // Pin the child's store to the same canonicalized dir the sandbox policy
-    // grants (see harness/codex.rs `ensure_orx_data_dir`) — after prepare_env
-    // so the pin beats a dashboard-synced ORX_DATA_DIR. Unconditional: the
-    // child is shared by every permission mode, so unlike the old per-turn
-    // exec pin this also applies under Bypass (more coherent — agent store ==
-    // served store in every mode).
-    if let Some(dir) = ensure_orx_data_dir() {
-        cmd.env("ORX_DATA_DIR", &dir);
-    }
-    // Own process group: a terminal SIGINT reaches orx up alone, which then
-    // tears the child's group down deliberately (terminate()).
-    #[cfg(unix)]
-    cmd.process_group(0);
-    // Windows has no process groups: spawn suspended so the npm wrapper's
-    // native descendants can be confined to a Job Object before any of them
-    // start (OR-409 — mirrors `jobs::localbox::windows`).
-    #[cfg(windows)]
-    cmd.creation_flags(windows_job::SPAWN_FLAGS);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| anyhow!("Could not spawn {} app-server: {}", bin.display(), e))?;
-    #[cfg(unix)]
-    let process_group_id = child
-        .id()
-        .ok_or_else(|| anyhow!("codex app-server: spawned child has no process id"))?;
-    #[cfg(windows)]
-    let job = {
-        let pid = child
-            .id()
-            .ok_or_else(|| anyhow!("codex app-server: spawned child has no process id"))?;
-        windows_job::enroll(&mut child, pid)
-            .map_err(|e| anyhow!("Could not spawn {} app-server: {}", bin.display(), e))?
-    };
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("codex app-server: no stdout"))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("codex app-server: no stdin"))?;
-
-    let client = Arc::new(CodexClient {
-        child: Mutex::new(child),
-        #[cfg(unix)]
-        process_group_id,
-        #[cfg(windows)]
-        job,
-        terminated: AtomicBool::new(false),
-        stdin: Mutex::new(stdin),
-        next_id: AtomicI64::new(1),
-        pending: std::sync::Mutex::new(HashMap::new()),
-        turn: std::sync::Mutex::new(None),
-        unanswered: std::sync::Mutex::new(HashMap::new()),
-        active_turn: std::sync::Mutex::new(None),
-        resumed_thread: std::sync::Mutex::new(None),
-        thread_model: std::sync::Mutex::new(None),
-        last_collab_mode: std::sync::Mutex::new(None),
-        native_store,
+    crate::local::chat::set_chat_session_env(&mut cmd, session_id, "codex", up_port)?;
+    let state = ClientState {
+        legacy: native_store == NativeStore::Legacy,
+        profile: profile.clone(),
+        bin: bin.clone(),
         alphaxiv_signed_in: crate::alphaxiv::signed_in(),
-        session_id: session_id.to_string(),
-        turn_models: std::sync::Mutex::new(HashMap::new()),
-        last_active: std::sync::Mutex::new(Instant::now()),
-    });
+        skills,
+        next_id: 1,
+        ..Default::default()
+    };
+    let mut child = keep::spawn(keep::Keep {
+        command: cmd.as_std(),
+        io: keep::Io::Pipes {
+            stderr: Some(crate::store::data_dir().join("agent-codex.log")),
+        },
+        retain: keep::LOSSLESS,
+        owner: keep::Owner::Agent {
+            harness: "codex".into(),
+            session_id: session_id.into(),
+            state: serde_json::to_value(&state)?,
+        }
+        .to_value(),
+    })
+    .await?;
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| anyhow!("Codex keeper has no stdout"))?;
+    let client = client_from_kept(child, session_id, state)?;
     tokio::spawn(read_loop(client.clone(), stdout));
     Ok(client)
 }
 
-/// The `initialize` → `initialized` handshake. Split from `spawn_client` so
-/// the host can register the client between the two (abort-safe teardown).
+fn client_from_kept(
+    mut child: keep::Kept,
+    session_id: &str,
+    state: ClientState,
+) -> Result<Arc<CodexClient>> {
+    let stdin = child
+        .take_stdin()
+        .ok_or_else(|| anyhow!("Codex keeper has no stdin"))?;
+    let unanswered = state
+        .inbound
+        .iter()
+        .filter(|(id, _)| !state.outbox.contains_key(*id))
+        .map(|(id, (method, _))| (id.clone(), server_req_kind(method)))
+        .collect();
+    Ok(Arc::new(CodexClient {
+        child: child.handle(),
+        stdin: Mutex::new(Some(stdin)),
+        next_id: AtomicI64::new(state.next_id.max(1)),
+        pending: std::sync::Mutex::new(HashMap::new()),
+        turn: std::sync::Mutex::new(None),
+        unanswered: std::sync::Mutex::new(unanswered),
+        active_turn: std::sync::Mutex::new(state.active_turn.clone()),
+        resumed_thread: std::sync::Mutex::new(state.thread.clone()),
+        thread_model: std::sync::Mutex::new(state.model.clone()),
+        last_collab_mode: std::sync::Mutex::new(match state.collab_mode.as_deref() {
+            Some("plan") => Some("plan"),
+            Some("default") => Some("default"),
+            _ => None,
+        }),
+        native_store: if state.legacy {
+            NativeStore::Legacy
+        } else {
+            NativeStore::Isolated
+        },
+        profile: state.profile.clone(),
+        alphaxiv_signed_in: state.alphaxiv_signed_in,
+        skills: state.skills,
+        bin: state.bin.clone(),
+        session_id: session_id.into(),
+        turn_models: std::sync::Mutex::new(state.models.iter().cloned().collect()),
+        last_active: std::sync::Mutex::new(Instant::now()),
+        durable: std::sync::Mutex::new(state),
+        reader_ready: tokio::sync::Notify::new(),
+        terminated: AtomicBool::new(false),
+    }))
+}
+
 async fn handshake(client: &CodexClient) -> Result<()> {
     let init = client.request(
         "initialize",
@@ -826,8 +972,8 @@ async fn handshake(client: &CodexClient) -> Result<()> {
             "capabilities": { "experimentalApi": true },
         }),
     );
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, init).await {
-        Ok(Ok(_)) => {}
+    let result = match tokio::time::timeout(HANDSHAKE_TIMEOUT, init).await {
+        Ok(Ok(result)) => result,
         Ok(Err(e)) => return Err(e),
         Err(_) => {
             return Err(anyhow!(
@@ -836,15 +982,16 @@ async fn handshake(client: &CodexClient) -> Result<()> {
                 crate::store::data_dir().join("agent-codex.log").display()
             ));
         }
-    }
-    client.write_line(&json!({ "method": "initialized" })).await
+    };
+    client
+        .write_line(&json!({ "method": "initialized" }))
+        .await?;
+    let mut state = client.durable.lock().unwrap();
+    state.initialize = Some(result);
+    client.save_owner(&state)
 }
 
-/// The `orx up` codex host: one `codex app-server` child per chat session,
-/// keyed by the orx session id. Share as `Arc<CodexHost>` in axum state.
 pub struct CodexHost {
-    /// Serializes ensure() spawns (a spawn is quick, and one at a time keeps
-    /// the handshake traffic sane). `inner` is never held across a spawn.
     spawn_lock: Mutex<()>,
     inner: Mutex<HashMap<String, Arc<CodexClient>>>,
     up_port: std::sync::OnceLock<u16>,
@@ -865,53 +1012,129 @@ impl CodexHost {
         }
     }
 
+    pub async fn adopt(&self, adoption: crate::local::harness::Adoption) -> Result<()> {
+        let _spawning = self.spawn_lock.lock().await;
+        let state: ClientState = serde_json::from_value(adoption.state)?;
+        if state.initialize.is_none() {
+            return Err(anyhow!(
+                "Codex keeper has no completed initialize handshake"
+            ));
+        }
+        if self.inner.lock().await.contains_key(&adoption.session_id) {
+            return Err(anyhow!(
+                "Codex session {} already has an app-server",
+                adoption.session_id
+            ));
+        }
+        let mut child = keep::attach(&adoption.keep_id).await?;
+        let stdout = child
+            .take_stdout()
+            .ok_or_else(|| anyhow!("Codex keeper has no stdout"))?;
+        let client = client_from_kept(child, &adoption.session_id, state)?;
+        let answers: Vec<_> = client
+            .durable
+            .lock()
+            .unwrap()
+            .outbox
+            .values()
+            .cloned()
+            .collect();
+        for answer in answers {
+            client.write_line(&answer).await?;
+        }
+        self.inner
+            .lock()
+            .await
+            .insert(adoption.session_id, client.clone());
+        tokio::spawn(async move {
+            if adoption.resume_at.is_some() {
+                client.reader_ready.notified().await;
+            }
+            read_loop_at(client, stdout, adoption.resume_at).await;
+        });
+        Ok(())
+    }
+
     pub fn set_up_port(&self, port: u16) {
         let _ = self.up_port.set(port);
     }
 
-    /// Spawn (or reuse) this session's app-server child. Idempotent while the
-    /// child is alive; a dead child is replaced (its thread is re-resumed by
-    /// the caller — `resumed_thread` starts empty on the replacement).
-    ///
-    /// Cancelled startup retires its child; the detached handoff owns cleanup.
     pub async fn ensure(
         self: &Arc<Self>,
         session_id: &str,
         native_store: NativeStore,
+        profile: Option<&str>,
     ) -> Result<Arc<CodexClient>> {
+        let profile = profile.map(str::to_string);
+        let preparing_profile = profile.clone();
+        let (codex_home, skills) = tokio::task::spawn_blocking(move || {
+            use crate::local::harness::Harness;
+            let skills =
+                crate::local::user_skills::fingerprint(crate::local::harness::codex::Codex.id());
+            match preparing_profile {
+                Some(id) => crate::local::agent_profiles::prepare(&id, "codex"),
+                None => native_store::prepare_codex(native_store),
+            }
+            .map(|home| (home, skills))
+        })
+        .await
+        .map_err(|error| anyhow!("Codex config preparation failed: {error}"))?
+        .map_err(|e| SetupFailure::tag("codex_setup_agent_home", e))?;
         let host = self.clone();
         let session = session_id.to_string();
-        self.ensure_with_spawn(session_id, native_store, async move {
-            let bin = find_codex_required()?;
-            let codex_home =
-                tokio::task::spawn_blocking(move || native_store::prepare_codex(native_store))
+        let spawn_profile = profile.clone();
+        let selected = find_codex();
+        self.ensure_with_spawn(
+            session_id,
+            native_store,
+            profile,
+            selected,
+            skills,
+            async move {
+                let bin = find_codex_required()
+                    .map_err(|e| SetupFailure::tag("codex_setup_binary", e))?;
+                Ok(move || async move {
+                    spawn_client(
+                        &session,
+                        host.up_port.get().copied(),
+                        native_store,
+                        spawn_profile,
+                        bin,
+                        codex_home,
+                        skills,
+                    )
                     .await
-                    .map_err(|error| anyhow!("Codex config preparation failed: {error}"))??;
-            Ok(move || {
-                spawn_client(
-                    &session,
-                    host.up_port.get().copied(),
-                    native_store,
-                    bin,
-                    codex_home,
-                )
-            })
-        })
+                })
+            },
+        )
         .await
     }
 
-    async fn ensure_with_spawn<F>(
+    async fn ensure_with_spawn<F, Fut>(
         self: &Arc<Self>,
         session_id: &str,
         native_store: NativeStore,
+        profile: Option<String>,
+        bin: Option<PathBuf>,
+        skills: Option<u64>,
         prepare: impl std::future::Future<Output = Result<F>>,
     ) -> Result<Arc<CodexClient>>
     where
-        F: FnOnce() -> Result<Arc<CodexClient>> + Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<Arc<CodexClient>>> + Send,
     {
         {
             let _spawning = self.spawn_lock.lock().await;
-            if let Some(existing) = self.reusable_client(session_id, native_store).await {
+            if let Some(existing) = self
+                .reusable_client(
+                    session_id,
+                    native_store,
+                    profile.as_deref(),
+                    bin.as_deref(),
+                    skills,
+                )
+                .await
+            {
                 return Ok(existing);
             }
         }
@@ -925,26 +1148,30 @@ impl CodexHost {
             if ready_tx.is_closed() {
                 return;
             }
-            // Another caller may have completed startup during preparation.
-            if let Some(existing) = host.reusable_client(&session, native_store).await {
+            if let Some(existing) = host
+                .reusable_client(
+                    &session,
+                    native_store,
+                    profile.as_deref(),
+                    bin.as_deref(),
+                    skills,
+                )
+                .await
+            {
                 let _ = ready_tx.send(Ok(existing));
                 return;
             }
-            {
-                let mut guard = host.inner.lock().await;
-                if let Some(stale) = guard.remove(&session) {
-                    stale.terminate().await;
-                }
+            let stale = host.inner.lock().await.remove(&session);
+            if let Some(stale) = stale {
+                stale.terminate().await;
             }
             if ready_tx.is_closed() {
                 return;
             }
-            // The process launch itself has no await; a detached owner always
-            // registers or reaps the child, even if the caller is cancelled.
-            let client = match spawn() {
+            let client = match spawn().await {
                 Ok(client) => client,
                 Err(error) => {
-                    let _ = ready_tx.send(Err(error));
+                    let _ = ready_tx.send(Err(SetupFailure::tag("codex_setup_spawn", error)));
                     return;
                 }
             };
@@ -957,7 +1184,7 @@ impl CodexHost {
                 .await
                 .insert(session.clone(), client.clone());
             let initialized = tokio::select! {
-                result = handshake(&client) => result,
+                result = handshake(&client) => result.map_err(|e| SetupFailure::tag("codex_setup_initialize", e)),
                 _ = &mut accepted_rx => Err(anyhow!("Codex startup was cancelled")),
             };
             if let Err(error) = initialized {
@@ -978,20 +1205,25 @@ impl CodexHost {
         result
     }
 
-    /// Called under spawn_lock, so a client cannot be reused mid-handshake.
     async fn reusable_client(
         &self,
         session_id: &str,
         native_store: NativeStore,
+        profile: Option<&str>,
+        bin: Option<&Path>,
+        skills: Option<u64>,
     ) -> Option<Arc<CodexClient>> {
-        let guard = self.inner.lock().await;
-        let client = guard.get(session_id)?;
+        let client = self.inner.lock().await.get(session_id)?.clone();
         if client.native_store() == native_store
+            && client.profile.as_deref() == profile
+            && bin.is_none_or(|bin| bin == client.bin)
             && client.alphaxiv_signed_in == crate::alphaxiv::signed_in()
-            && matches!(client.child.lock().await.try_wait(), Ok(None))
+            && (!crate::local::user_skills::changed(client.skills, skills)
+                || client.running_a_command().await)
+            && client.child.try_wait().is_none()
         {
             client.touch();
-            Some(client.clone())
+            Some(client)
         } else {
             None
         }
@@ -1009,23 +1241,39 @@ impl CodexHost {
         client.terminate().await;
     }
 
-    /// The session's live client, if any (for inline replies / interrupts).
+    pub async fn resume_client(&self, session_id: &str, keep_id: &str) -> Option<Arc<CodexClient>> {
+        self.inner
+            .lock()
+            .await
+            .get(session_id)
+            .filter(|client| client.child.id() == keep_id)
+            .cloned()
+    }
+
     pub async fn client_for(&self, session_id: &str) -> Option<Arc<CodexClient>> {
         let mut guard = self.inner.lock().await;
         let client = guard.get(session_id)?;
-        if matches!(client.child.lock().await.try_wait(), Ok(None)) {
+        if client.child.try_wait().is_none() {
             client.touch();
             return Some(client.clone());
         }
         let dead = guard.remove(session_id)?;
         drop(guard);
-        // The wrapper can die alone while its native child lives on.
         dead.terminate().await;
         None
     }
 
-    /// Interrupt and harvest the in-flight turn while its child is reachable,
-    /// then retire the child so a successor cannot race native cancellation.
+    pub async fn live_client(&self, profile: Option<&str>) -> Option<Arc<CodexClient>> {
+        let _spawning = self.spawn_lock.lock().await;
+        let clients: Vec<_> = self.inner.lock().await.values().cloned().collect();
+        for client in clients {
+            if client.profile.as_deref() == profile && client.child.try_wait().is_none() {
+                return Some(client);
+            }
+        }
+        None
+    }
+
     pub async fn interrupt_session(&self, session_id: &str) -> Option<Vec<Value>> {
         let client = self.client_for(session_id).await?;
         let thread_id = client.resumed_thread();
@@ -1068,8 +1316,6 @@ impl CodexHost {
         });
     }
 
-    /// Release exited children and those idle past the policy's timeout or over
-    /// its idle limit; the next turn respawns and `thread/resume`s.
     async fn reap_idle_at(&self, now: Instant, policy: IdlePolicy) {
         let clients = self
             .inner
@@ -1084,12 +1330,10 @@ impl CodexHost {
             if client.terminated.load(Ordering::Acquire) {
                 continue;
             }
-            let exited = !matches!(client.child.lock().await.try_wait(), Ok(None));
+            let exited = !client.child.try_wait().is_none();
             let Some(idle_since) = client.idle_since() else {
                 continue;
             };
-            // An exited npm wrapper can leave its native app-server running: release
-            // it now rather than let it hold the warm slot.
             if exited {
                 doomed.push((session_id, client, idle_since, "exited"));
             } else {
@@ -1121,9 +1365,9 @@ impl CodexHost {
             doomed.push((session_id, client, idle_since, reason));
         }
         for (session_id, client, idle_since, reason) in doomed {
+            // A replacement waits for the exit: two app-servers on one thread race its writer lock.
+            let _spawning = self.spawn_lock.lock().await;
             let removed = {
-                // Atomic with the touch in `ensure`/`client_for`: a child handed out since
-                // the snapshot is spared.
                 let mut guard = self.inner.lock().await;
                 let untouched = guard
                     .get(&session_id)
@@ -1141,682 +1385,20 @@ impl CodexHost {
         }
     }
 
-    /// Kill and reap one session's child (on session delete).
     pub async fn kill_session(&self, session_id: &str) {
-        if let Some(client) = self.inner.lock().await.remove(session_id) {
+        // A replacement waits for the exit: two app-servers on one thread race its writer lock.
+        let _spawning = self.spawn_lock.lock().await;
+        let client = self.inner.lock().await.remove(session_id);
+        if let Some(client) = client {
             client.terminate().await;
         }
     }
 
-    /// Kill and reap every child's process group.
     pub async fn shutdown(&self) {
-        for (_, client) in self.inner.lock().await.drain() {
-            client.terminate().await;
+        if keep::handing_off() {
+            return;
         }
-    }
-}
-
-/// Windows process-tree teardown (OR-409). npm's `codex` is a `cmd.exe` shim
-/// spawning `node.exe`/`codex.exe`; a wrapper-only kill orphans the native
-/// app-server, which keeps the thread's writer lock and breaks the
-/// replacement's `thread/resume`. The Job Object (`KILL_ON_JOB_CLOSE`)
-/// confines the whole tree: `TerminateJobObject` kills every descendant, and
-/// orx's own death can't orphan them either. Mirrors
-/// `crate::jobs::localbox::windows`.
-#[cfg(windows)]
-mod windows_job {
-    use std::io;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::time::Duration;
-
-    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
-    };
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-        TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
-    use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
-    };
-
-    use crate::error::{anyhow, Result};
-
-    use super::Child;
-
-    /// Suspended until the child is inside the job — a runnable npm wrapper
-    /// could spawn its native descendants before enrollment; no console
-    /// window, matching the localbox spawns.
-    pub(super) const SPAWN_FLAGS: u32 = CREATE_SUSPENDED | CREATE_NO_WINDOW;
-
-    fn own(handle: HANDLE) -> io::Result<OwnedHandle> {
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: callers pass newly opened handles, transferred exactly once.
-        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
-    }
-
-    /// Confine a suspended `child`'s process tree to a fresh Job Object, then
-    /// resume it. Job-setup failure degrades to `Ok(None)` — `terminate()`
-    /// falls back to `kill_tree`; a resume failure is fatal (`Err`) because a
-    /// suspended child can never answer a request.
-    pub(super) fn enroll(child: &mut Child, pid: u32) -> Result<Option<OwnedHandle>> {
-        let assigned = (|| -> Result<OwnedHandle> {
-            // Anonymous job: the handle lives only on the client.
-            let job = own(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })?;
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            // SAFETY: limits is live and correctly sized for the class requested.
-            if unsafe {
-                SetInformationJobObject(
-                    job.as_raw_handle(),
-                    JobObjectExtendedLimitInformation,
-                    std::ptr::from_ref(&limits).cast(),
-                    std::mem::size_of_val(&limits) as u32,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error().into());
-            }
-            let handle = child
-                .raw_handle()
-                .ok_or_else(|| anyhow!("codex app-server: spawned child has no handle"))?;
-            // SAFETY: both handles are live; the suspended child cannot have
-            // spawned descendants outside the job yet.
-            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), handle) } == 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            Ok(job)
-        })();
-        if let Err(error) = resume(pid) {
-            // A suspended child would hang every request — kill it.
-            let _ = child.start_kill();
-            return Err(error.context("codex app-server: could not resume spawned child"));
-        }
-        match assigned {
-            Ok(job) => Ok(Some(job)),
-            Err(error) => {
-                eprintln!("orx up: codex app-server job setup failed: {error}");
-                Ok(None)
-            }
-        }
-    }
-
-    /// Resume the suspended spawn's threads (the toolhelp enumeration from
-    /// `jobs::localbox::windows::resume`).
-    fn resume(pid: u32) -> Result<()> {
-        // SAFETY: the snapshot owns no process resources and is closed by OwnedHandle.
-        let snapshot = own(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) })?;
-        let mut entry = THREADENTRY32 {
-            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: entry has the required size and remains writable throughout enumeration.
-        let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
-        let mut resumed = false;
-        while found != 0 {
-            if entry.th32OwnerProcessID == pid {
-                // SAFETY: this is the primary thread of our still-suspended child.
-                let thread =
-                    own(unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) })?;
-                // SAFETY: the thread handle has suspend/resume access.
-                let previous = unsafe { ResumeThread(thread.as_raw_handle()) };
-                if previous == u32::MAX {
-                    return Err(io::Error::last_os_error().into());
-                }
-                resumed |= previous == 1;
-            }
-            // SAFETY: same initialized entry and live snapshot as above.
-            found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
-        }
-        if resumed {
-            Ok(())
-        } else {
-            Err(anyhow!("codex app-server: no suspended thread to resume"))
-        }
-    }
-
-    /// Kill every process the job confines — npm wrapper and all descendants.
-    pub(super) fn terminate(job: &OwnedHandle) {
-        // SAFETY: our job handle; terminating an already-empty job is a no-op.
-        if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
-            eprintln!(
-                "orx up: codex app-server job terminate failed: {}",
-                io::Error::last_os_error()
-            );
-        }
-    }
-
-    /// Wait until the job's tree is empty — the wrapper's exit does not mean
-    /// its descendants finished exiting, and the native app-server must be
-    /// fully gone (writer lock released) before a replacement resumes.
-    pub(super) async fn drain(job: &OwnedHandle) {
-        for _ in 0..250 {
-            if active_processes(job) == 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        eprintln!("orx up: timed out draining codex app-server's process tree");
-    }
-
-    /// Fallback for an unenrolled child: `taskkill /T` the tree. `/T` fails if
-    /// any descendant already exited, so the result is not checked — the
-    /// caller still reaps the wrapper.
-    pub(super) fn kill_tree(pid: u32) {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-
-    /// Processes still confined by the job — `drain` waits for this to reach
-    /// zero, and the tests assert teardown empties it.
-    pub(super) fn active_processes(job: &OwnedHandle) -> u32 {
-        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: info is writable and its size matches the class requested.
-        if unsafe {
-            QueryInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectBasicAccountingInformation,
-                std::ptr::from_mut(&mut info).cast(),
-                std::mem::size_of_val(&info) as u32,
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return u32::MAX;
-        }
-        info.ActiveProcesses
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-
-    #[cfg(windows)]
-    use std::os::windows::io::OwnedHandle;
-
-    #[cfg(windows)]
-    fn windows_test_client(mut child: Child, job: Option<OwnedHandle>) -> Arc<CodexClient> {
-        let stdin = child.stdin.take().unwrap();
-        Arc::new(CodexClient {
-            child: Mutex::new(child),
-            job,
-            terminated: AtomicBool::new(false),
-            stdin: Mutex::new(stdin),
-            next_id: AtomicI64::new(1),
-            pending: std::sync::Mutex::new(HashMap::new()),
-            turn: std::sync::Mutex::new(None),
-            unanswered: std::sync::Mutex::new(HashMap::new()),
-            active_turn: std::sync::Mutex::new(None),
-            resumed_thread: std::sync::Mutex::new(None),
-            thread_model: std::sync::Mutex::new(None),
-            last_collab_mode: std::sync::Mutex::new(None),
-            native_store: NativeStore::Isolated,
-            alphaxiv_signed_in: false,
-            session_id: String::new(),
-            turn_models: std::sync::Mutex::new(HashMap::new()),
-            last_active: std::sync::Mutex::new(Instant::now()),
-        })
-    }
-
-    #[cfg(unix)]
-    fn idle_test_client(last_active: Instant) -> Arc<CodexClient> {
-        test_client_running("sleep 600", last_active)
-    }
-
-    #[cfg(unix)]
-    fn test_client_running(shell: &str, last_active: Instant) -> Arc<CodexClient> {
-        test_client(shell, last_active, false)
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn rpc_test_client(shell: &str) -> Arc<CodexClient> {
-        test_client(shell, Instant::now(), true)
-    }
-
-    #[cfg(unix)]
-    fn test_client(shell: &str, last_active: Instant, read_events: bool) -> Arc<CodexClient> {
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", shell])
-            .stdin(Stdio::piped())
-            .stdout(if read_events {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stderr(Stdio::null())
-            .process_group(0);
-        let mut child = command.spawn().unwrap();
-        let process_group_id = child.id().unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take();
-        let client = Arc::new(CodexClient {
-            child: Mutex::new(child),
-            process_group_id,
-            terminated: AtomicBool::new(false),
-            stdin: Mutex::new(stdin),
-            next_id: AtomicI64::new(1),
-            pending: std::sync::Mutex::new(HashMap::new()),
-            turn: std::sync::Mutex::new(None),
-            unanswered: std::sync::Mutex::new(HashMap::new()),
-            active_turn: std::sync::Mutex::new(None),
-            resumed_thread: std::sync::Mutex::new(None),
-            thread_model: std::sync::Mutex::new(None),
-            last_collab_mode: std::sync::Mutex::new(None),
-            native_store: NativeStore::Isolated,
-            alphaxiv_signed_in: false,
-            session_id: String::new(),
-            turn_models: std::sync::Mutex::new(HashMap::new()),
-            last_active: std::sync::Mutex::new(last_active),
-        });
-        if let Some(stdout) = stdout {
-            tokio::spawn(read_loop(client.clone(), stdout));
-        }
-        client
-    }
-
-    #[cfg(unix)]
-    pub(crate) async fn stop_test_client(client: &CodexClient) {
-        client.terminate().await;
-    }
-
-    #[test]
-    fn configured_alphaxiv_is_disabled_when_our_server_uses_the_reserved_name() {
-        let configured =
-            json!({"alphaxiv":{"url":"https://example.com/mcp"},"other":{"command":"other"}});
-        let overrides = alphaxiv_config(&configured).unwrap();
-        assert_eq!(overrides["alphaxiv"], json!({"enabled":false}));
-        assert_eq!(overrides["orx_alphaxiv"]["args"], json!(["alphaxiv-mcp"]));
-        assert!(overrides.get("other").is_none());
-        assert!(alphaxiv_config(&json!({"alphaxiv":{},"orx_alphaxiv":{}})).is_err());
-        assert!(alphaxiv_config(&Value::Null)
-            .unwrap()
-            .get("alphaxiv")
-            .is_some());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn mcp_approval_accepts_and_declines_in_its_native_reply_shape() {
-        let client = idle_test_client(Instant::now());
-        let id = json!(0);
-        client
-            .unanswered
-            .lock()
-            .unwrap()
-            .insert(id.to_string(), ServerReqKind::McpApproval);
-        assert_eq!(
-            client.approval_reply(&id, true),
-            json!({"action":"accept","content":{},"_meta":null})
-        );
-        assert_eq!(
-            client.approval_reply(&id, false),
-            json!({"action":"decline","content":null,"_meta":null})
-        );
-        client.terminate().await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn cancelled_request_does_not_leave_the_child_busy() {
-        let client = idle_test_client(Instant::now());
-
-        let cancelled = tokio::time::timeout(
-            Duration::from_millis(20),
-            client.try_request("thread/read", json!({})),
-        )
-        .await;
-
-        assert!(cancelled.is_err());
-        assert!(client.pending.lock().unwrap().is_empty());
-        assert!(client.idle_since().is_some());
-        client.terminate().await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn initialized_bring_up_hands_off_a_reusable_client() {
-        let host = Arc::new(CodexHost::new());
-        let client = rpc_test_client(
-            r#"IFS= read -r request; printf '%s\n' '{"id":1,"result":{}}'; sleep 600"#,
-        );
-        let spawned = client.clone();
-        let ensured = tokio::time::timeout(
-            Duration::from_secs(2),
-            host.ensure_with_spawn("compact", NativeStore::Isolated, async {
-                Ok(move || Ok(spawned))
-            }),
-        )
-        .await;
-        let reused = tokio::time::timeout(
-            Duration::from_secs(2),
-            host.ensure_with_spawn("compact", NativeStore::Isolated, async {
-                Ok(|| panic!("initialized client must be reused"))
-            }),
-        )
-        .await;
-        host.kill_session("compact").await;
-        assert!(Arc::ptr_eq(&ensured.unwrap().unwrap(), &client));
-        assert!(Arc::ptr_eq(&reused.unwrap().unwrap(), &client));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn cancelled_bring_up_does_not_block_other_chats_or_leak_children() {
-        let host = Arc::new(CodexHost::new());
-        let warm = idle_test_client(Instant::now());
-        host.inner.lock().await.insert("warm".into(), warm.clone());
-        let (started_tx, started_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel();
-        let launched = Arc::new(AtomicBool::new(false));
-        let spawn_flag = launched.clone();
-        let operation_host = host.clone();
-        let operation = tokio::spawn(async move {
-            operation_host
-                .ensure_with_spawn("compact", NativeStore::Isolated, async move {
-                    let _ = started_tx.send(());
-                    let _ = release_rx.await;
-                    Ok(move || {
-                        spawn_flag.store(true, Ordering::Release);
-                        Ok(idle_test_client(Instant::now()))
-                    })
-                })
-                .await
-        });
-        started_rx.await.unwrap();
-        // A stalled preparation neither blocks reuse nor another cold startup.
-        let reused = tokio::time::timeout(
-            Duration::from_secs(2),
-            host.ensure_with_spawn("warm", NativeStore::Isolated, async {
-                Ok(|| panic!("a warm client must not be spawned again"))
-            }),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(Arc::ptr_eq(&reused, &warm));
-        let cold = tokio::time::timeout(
-            Duration::from_secs(2),
-            host.ensure_with_spawn("other", NativeStore::Isolated, async {
-                Err::<fn() -> Result<Arc<CodexClient>>, _>(anyhow!("preparation reached"))
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(cold.err().unwrap().to_string(), "preparation reached");
-        operation.abort();
-        let _ = operation.await;
-        assert!(release_tx.send(()).is_err());
-        assert!(!launched.load(Ordering::Acquire));
-        host.kill_session("warm").await;
-
-        // Cancellation after process launch still reaps the registered child.
-        let client = idle_test_client(Instant::now());
-        let spawned = client.clone();
-        let operation_host = host.clone();
-        let operation = tokio::spawn(async move {
-            operation_host
-                .ensure_with_spawn("compact", NativeStore::Isolated, async {
-                    Ok(move || Ok(spawned))
-                })
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while client.pending.lock().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        operation.abort();
-        let _ = operation.await;
-        let _settled = tokio::time::timeout(Duration::from_secs(2), host.spawn_lock.lock())
-            .await
-            .unwrap();
-        assert!(client.terminated.load(Ordering::Acquire));
-        assert!(host.inner.lock().await.is_empty());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn reaper_releases_an_exited_wrapper_instead_of_keeping_it_warm() {
-        let now = Instant::now();
-        let host = CodexHost::new();
-        let warm = idle_test_client(now - Duration::from_secs(60));
-        // The npm shape: the wrapper exits while its native child keeps running.
-        let exited = test_client_running("sleep 600 & exit 0", now - Duration::from_secs(40));
-        exited.child.lock().await.wait().await.unwrap();
-        for (session_id, client) in [("warm", &warm), ("exited", &exited)] {
-            host.inner
-                .lock()
-                .await
-                .insert(session_id.to_string(), client.clone());
-        }
-
-        host.reap_idle_at(now, IdlePolicy::LOW_MEMORY).await;
-
-        let live = host.inner.lock().await.keys().cloned().collect::<Vec<_>>();
-        assert_eq!(live, ["warm"]);
-        assert!(exited.terminated.load(Ordering::Acquire));
-        let group = -(exited.process_group_id as i32);
-        let mut survivor = true;
-        for _ in 0..50 {
-            survivor = unsafe { libc::kill(group, 0) == 0 };
-            if !survivor {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(!survivor, "the wrapper's native child survived the release");
-        host.shutdown().await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn reaper_releases_idle_children_and_spares_busy_ones() {
-        let now = Instant::now();
-        let host = CodexHost::new();
-        let expired = idle_test_client(now - IdlePolicy::DEFAULT.idle_timeout);
-        let recent = idle_test_client(now - Duration::from_secs(60));
-        let newest = idle_test_client(now - Duration::from_secs(40));
-        let in_turn = idle_test_client(now - Duration::from_secs(3600));
-        let in_request = idle_test_client(now - Duration::from_secs(3600));
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let _route = in_turn.register_turn(tx);
-        let (request_tx, _request_rx) = oneshot::channel();
-        in_request.pending.lock().unwrap().insert(1, request_tx);
-        for (session_id, client) in [
-            ("expired", &expired),
-            ("recent", &recent),
-            ("newest", &newest),
-            ("in-turn", &in_turn),
-            ("in-request", &in_request),
-        ] {
-            host.inner
-                .lock()
-                .await
-                .insert(session_id.to_string(), client.clone());
-        }
-
-        host.reap_idle_at(now, IdlePolicy::DEFAULT).await;
-
-        let mut live = host.inner.lock().await.keys().cloned().collect::<Vec<_>>();
-        live.sort();
-        assert_eq!(live, ["in-request", "in-turn", "newest", "recent"]);
-        assert!(expired.terminated.load(Ordering::Acquire));
-
-        host.reap_idle_at(now, IdlePolicy::LOW_MEMORY).await;
-        assert!(recent.terminated.load(Ordering::Acquire));
-        assert!(!newest.terminated.load(Ordering::Acquire));
-        assert!(!in_request.terminated.load(Ordering::Acquire));
-        assert!(!in_turn.terminated.load(Ordering::Acquire));
-        host.shutdown().await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn terminate_kills_the_native_child_behind_a_wrapper() {
-        // The npm `codex.js` shape: a wrapper whose child outlives its SIGKILL.
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", "sleep 30 & echo $!; wait"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0);
-        let mut child = command.spawn().unwrap();
-        let process_group_id = child.id().unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut native_pid = String::new();
-        stdout.read_line(&mut native_pid).await.unwrap();
-        let client = CodexClient {
-            child: Mutex::new(child),
-            process_group_id,
-            terminated: AtomicBool::new(false),
-            stdin: Mutex::new(stdin),
-            next_id: AtomicI64::new(1),
-            pending: std::sync::Mutex::new(HashMap::new()),
-            turn: std::sync::Mutex::new(None),
-            unanswered: std::sync::Mutex::new(HashMap::new()),
-            active_turn: std::sync::Mutex::new(None),
-            resumed_thread: std::sync::Mutex::new(None),
-            thread_model: std::sync::Mutex::new(None),
-            last_collab_mode: std::sync::Mutex::new(None),
-            native_store: NativeStore::Isolated,
-            alphaxiv_signed_in: false,
-            session_id: String::new(),
-            turn_models: std::sync::Mutex::new(HashMap::new()),
-            last_active: std::sync::Mutex::new(Instant::now()),
-        };
-
-        client.terminate().await;
-        // A second call must not signal the (possibly reused) group again.
-        client.terminate().await;
-        assert!(client.terminated.load(Ordering::Acquire));
-
-        // EOF, not a pid probe: a killed child can linger as an unreaped zombie.
-        let mut rest = Vec::new();
-        let eof = tokio::time::timeout(
-            Duration::from_secs(1),
-            tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut rest),
-        )
-        .await;
-        assert!(
-            eof.is_ok(),
-            "native child {} survived terminate",
-            native_pid.trim()
-        );
-    }
-
-    /// The npm `codex.cmd` shape (OR-409): a `cmd.exe` wrapper whose native
-    /// child (`timeout.exe`) survives a wrapper-only kill while holding the
-    /// thread's writer lock. The Job Object must empty the whole tree.
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn terminate_kills_the_native_child_behind_a_wrapper() {
-        let mut command = Command::new("cmd");
-        command
-            .args(["/c", "timeout /t 600 > nul"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(windows_job::SPAWN_FLAGS);
-        let mut child = command.spawn().unwrap();
-        let pid = child.id().unwrap();
-        let job = windows_job::enroll(&mut child, pid)
-            .unwrap()
-            .expect("job enrollment should succeed");
-        let client = windows_test_client(child, Some(job));
-
-        // Terminating before the wrapper spawns its native child would prove
-        // nothing — wait for the tree to hold both.
-        let job = client.job.as_ref().unwrap();
-        let mut populated = false;
-        for _ in 0..250 {
-            if windows_job::active_processes(job) >= 2 {
-                populated = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(populated, "the wrapper never spawned its native child");
-
-        client.terminate().await;
-        // A second call must not signal the (possibly reused) job again.
-        client.terminate().await;
-        assert!(client.terminated.load(Ordering::Acquire));
-        assert_eq!(
-            windows_job::active_processes(job),
-            0,
-            "the wrapper's native child survived terminate"
-        );
-    }
-
-    #[test]
-    fn classify_discriminates_the_three_wire_shapes() {
-        // Server→client request: id + method. Id kept as raw Value. (Fixture
-        // captured live from the 0.144 spike, trimmed.)
-        assert_eq!(
-            classify_line(
-                r#"{"method":"item/commandExecution/requestApproval","id":0,"params":{"threadId":"t1","turnId":"turn1","itemId":"call_1","startedAtMs":1,"reason":"Allow writing the requested probe file outside the workspace?","command":"/bin/zsh -lc 'touch /outside/probe.txt'","cwd":"/ws"}}"#
-            ),
-            Line::Request {
-                id: json!(0),
-                method: "item/commandExecution/requestApproval".into(),
-                params: json!({
-                    "threadId": "t1", "turnId": "turn1", "itemId": "call_1",
-                    "startedAtMs": 1,
-                    "reason": "Allow writing the requested probe file outside the workspace?",
-                    "command": "/bin/zsh -lc 'touch /outside/probe.txt'", "cwd": "/ws",
-                }),
-            }
-        );
-        // Response to one of our requests: id only.
-        assert_eq!(
-            classify_line(r#"{"id":2,"result":{"thread":{"id":"abc"}}}"#),
-            Line::Response {
-                id: 2,
-                result: Ok(json!({"thread":{"id":"abc"}}))
-            }
-        );
-        // Error response preserves the structured JSON-RPC contract.
-        assert_eq!(
-            classify_line(
-                r#"{"id":3,"error":{"code":-32001,"message":"busy","data":{"retryAfterMs":250}}}"#
-            ),
-            Line::Response {
-                id: 3,
-                result: Err(JsonRpcError {
-                    code: -32001,
-                    message: "busy".into(),
-                    data: Some(json!({"retryAfterMs": 250})),
-                })
-            }
-        );
-        // Notification: method only.
-        assert_eq!(
-            classify_line(r#"{"method":"turn/completed","params":{"threadId":"t"}}"#),
-            Line::Notification {
-                method: "turn/completed".into(),
-                params: json!({"threadId":"t"})
-            }
-        );
-        // Junk never panics.
-        assert_eq!(classify_line("not json"), Line::Junk);
-        assert_eq!(classify_line("{}"), Line::Junk);
-        // Non-integer response id (we only send integers) is junk, not a panic.
-        assert_eq!(classify_line(r#"{"id":"weird","result":{}}"#), Line::Junk);
+        let clients = self.inner.lock().await.drain().collect::<Vec<_>>();
+        futures::future::join_all(clients.iter().map(|(_, client)| client.end(true))).await;
     }
 }

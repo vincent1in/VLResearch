@@ -1,0 +1,37 @@
+import { createContext, useContext } from "react";
+import type { LucideIcon } from "lucide-react";
+import type { RemoteSessionInfo, SshHost } from "./api";
+import type { SettingsSection } from "./workspaceState";
+import type { Workspace } from "./workspace";
+
+export interface MachineSelection {
+  owner: Workspace;
+  activeId: string;
+  sessions: RemoteSessionInfo[];
+  savedHosts: SshHost[];
+  hosts: string[];
+  machineName: (key: string) => string;
+  LocalIcon: LucideIcon;
+  hostsError: string | null;
+  canSwitch: boolean;
+  machines: { id: string; workspace: Workspace; session: RemoteSessionInfo | null }[];
+  hiddenMachines: ReadonlySet<string>;
+  isMachineVisible: (key: string) => boolean;
+  setMachineVisible: (key: string, visible: boolean) => Promise<void>;
+  showAllMachines: () => void;
+  settingsMachine: string | null;
+  setSettingsMachine: (host: string | null) => void;
+  openMachineSettings: (host: string | null, section?: SettingsSection) => void;
+  selectLocal: () => void;
+  connectBackground: (host: string, href?: string) => Promise<RemoteSessionInfo>;
+  open: (id: string, href: string) => Promise<void>;
+}
+
+export const MachineSelectionContext = createContext<MachineSelection | null>(
+  null,
+);
+export function useMachines() {
+  const machines = useContext(MachineSelectionContext);
+  if (!machines) throw new Error("Machine switcher is unavailable");
+  return machines;
+}

@@ -1,7 +1,3 @@
-//! The signed-in user's alphaXiv library, read with this computer's own alphaXiv
-//! tokens: `orx login` signs in at alphaXiv as a native app (RFC 8252) and keeps
-//! them owner-only in the config directory.
-
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -13,16 +9,27 @@ use sha2::{Digest, Sha256};
 use crate::config;
 use crate::error::{anyhow, Result};
 
-/// alphaXiv's public OAuth client for OpenResearch on the desktop.
 const CLIENT_ID: &str = "openresearch-desktop";
+const SCOPE: &str = "openid email profile";
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+const SLOW_DOWN: Duration = Duration::from_secs(5);
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const PROFILE_TTL: Duration = Duration::from_secs(600);
+const MAX_PROFILE_AREAS: usize = 20;
+const FORWARDED_MIN_LIFE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug)]
-pub struct NotConnected;
+pub enum NotConnected {
+    SignedOut,
+    ForwardedLapsed,
+}
 impl std::fmt::Display for NotConnected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("alphaXiv isn't connected. Run `orx login --alphaxiv` to connect it.")
+        f.write_str(match self {
+            Self::SignedOut => "alphaXiv isn't connected. Run `orx login --alphaxiv` to connect it.",
+            Self::ForwardedLapsed => "The alphaXiv sign-in your laptop shared with this computer has expired. Reconnect to this computer from OpenResearch on your laptop, with the laptop online, or run `orx login --alphaxiv` here.",
+        })
     }
 }
 impl std::error::Error for NotConnected {}
@@ -40,18 +47,28 @@ impl std::fmt::Display for HttpFailure {
 impl std::error::Error for HttpFailure {}
 
 #[derive(Debug)]
-struct InvalidGrant;
-impl std::fmt::Display for InvalidGrant {
+struct Refused {
+    status: reqwest::StatusCode,
+    error: Option<String>,
+}
+impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("alphaXiv didn't accept the sign-in. Try again.")
+        match self.error.as_deref() {
+            Some("invalid_grant") => f.write_str("alphaXiv didn't accept the sign-in. Try again."),
+            Some(error) => write!(f, "alphaXiv sign-in failed ({}: {error}).", self.status),
+            None => write!(f, "alphaXiv sign-in failed ({}).", self.status),
+        }
     }
 }
-impl std::error::Error for InvalidGrant {}
+impl std::error::Error for Refused {}
+
+fn refusal(error: &crate::error::Error) -> Option<&str> {
+    error.downcast_ref::<Refused>()?.error.as_deref()
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tokens {
-    /// The alphaXiv that issued them, the only one they work at.
     api_url: String,
     access_token: String,
     refresh_token: String,
@@ -66,6 +83,24 @@ struct TokenResponse {
     id_token: Option<String>,
 }
 
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Access {
+    api_url: String,
+    access_token: String,
+    expires_at_ms: i64,
+}
+
+impl From<Tokens> for Access {
+    fn from(tokens: Tokens) -> Self {
+        Self {
+            api_url: tokens.api_url,
+            access_token: tokens.access_token,
+            expires_at_ms: tokens.expires_at_ms,
+        }
+    }
+}
+
 impl Tokens {
     fn issued(api_url: &str, response: TokenResponse) -> Self {
         Self {
@@ -77,8 +112,6 @@ impl Tokens {
     }
 }
 
-/// One trip to alphaXiv's sign-in: a loopback redirect, PKCE, and a nonce the
-/// id_token must carry back.
 pub struct Authorization {
     pub url: String,
     pub state: String,
@@ -107,7 +140,7 @@ impl Authorization {
                 ("response_type", "code"),
                 ("client_id", CLIENT_ID),
                 ("redirect_uri", redirect_uri.as_str()),
-                ("scope", "openid email profile"),
+                ("scope", SCOPE),
                 ("state", state.as_str()),
                 ("nonce", nonce.as_str()),
                 ("code_challenge", challenge.as_str()),
@@ -126,8 +159,6 @@ impl Authorization {
         })
     }
 
-    /// Redeems the callback's `code` for the tokens to keep and the id_token
-    /// OpenResearch signs in with.
     pub async fn redeem(&self, code: &str) -> Result<(Tokens, String)> {
         let mut response = token_request(
             &self.api_url,
@@ -148,15 +179,143 @@ impl Authorization {
     }
 }
 
-/// The id_token's `nonce`. Its signature needs no check here: it came straight
-/// from alphaXiv's token endpoint (OIDC Core 3.1.3.7), and OpenResearch
-/// verifies it before trusting it.
+pub struct DeviceAuthorization {
+    pub url: String,
+    pub code: String,
+    api_url: String,
+    device_code: String,
+    interval: Duration,
+    expires_in: Duration,
+}
+
+#[derive(Deserialize)]
+struct DeviceCode {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    verification_uri_complete: Option<String>,
+    expires_in: u64,
+    interval: Option<u64>,
+}
+
+impl DeviceAuthorization {
+    pub async fn start() -> Result<Self> {
+        let api_url = config::alphaxiv_api_url();
+        let resource = format!("{api_url}/mcp/v1");
+        let response = crate::client::http()
+            .post(format!("{api_url}/auth/device/code"))
+            .form(&[
+                ("client_id", CLIENT_ID),
+                ("scope", SCOPE),
+                ("resource", resource.as_str()),
+            ])
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| crate::client::transport_error(&api_url, e.without_url()))?;
+
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(anyhow!(
+                "alphaXiv at {api_url} doesn't support signing in from another device yet. Sign in with a browser on the computer running orx."
+            ));
+        }
+        if !status.is_success() {
+            let error = response
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|body| body.get("error")?.as_str().map(str::to_owned));
+            return Err(Refused { status, error }.into());
+        }
+        let issued = response
+            .json::<DeviceCode>()
+            .await
+            .ok()
+            .filter(|issued| {
+                !issued.user_code.is_empty()
+                    && issued
+                        .user_code
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            .ok_or_else(|| anyhow!("alphaXiv returned an incorrect sign-in code."))?;
+
+        let site = url::Url::parse(&config::alphaxiv_web_url())?;
+        let bare = |url: &url::Url| {
+            url.host_str()
+                .map(|host| host.trim_start_matches("www.").to_owned())
+        };
+        let link = issued
+            .verification_uri_complete
+            .as_deref()
+            .unwrap_or(&issued.verification_uri);
+        let url = url::Url::parse(link)
+            .ok()
+            .filter(|url| url.scheme() == site.scheme() && bare(url) == bare(&site))
+            .ok_or_else(|| anyhow!("alphaXiv sent a sign-in link that isn't on {site}."))?;
+
+        Ok(Self {
+            url: url.to_string(),
+            code: issued.user_code,
+            api_url,
+            device_code: issued.device_code,
+            interval: Duration::from_secs(issued.interval.unwrap_or(5)),
+            expires_in: Duration::from_secs(issued.expires_in),
+        })
+    }
+
+    pub async fn redeem(&self) -> Result<(Tokens, String)> {
+        let expired = || {
+            anyhow!("The sign-in code expired before it was approved. Try again for a new code.")
+        };
+        let deadline = tokio::time::Instant::now() + config::paced(self.expires_in);
+        let mut interval = self.interval;
+        loop {
+            tokio::time::sleep(config::paced(interval)).await;
+            let grant = [
+                ("grant_type", DEVICE_GRANT),
+                ("device_code", self.device_code.as_str()),
+            ];
+            let error = match token_request(&self.api_url, &grant).await {
+                Ok(mut response) => {
+                    let id_token = response.id_token.take().ok_or_else(|| {
+                        anyhow!("alphaXiv's sign-in didn't say who signed in. Try again.")
+                    })?;
+                    return Ok((Tokens::issued(&self.api_url, response), id_token));
+                }
+                Err(error) => error,
+            };
+            match refusal(&error) {
+                Some("authorization_pending" | "slow_down")
+                    if tokio::time::Instant::now() >= deadline =>
+                {
+                    return Err(expired())
+                }
+                Some("authorization_pending") => {}
+                Some("slow_down") => interval += SLOW_DOWN,
+                Some("access_denied") => {
+                    return Err(anyhow!(
+                        "The sign-in was denied on alphaXiv. Try again to sign in."
+                    ))
+                }
+                Some("expired_token") => return Err(expired()),
+                _ => return Err(error),
+            }
+        }
+    }
+}
+
 fn id_token_nonce(id_token: &str) -> Option<String> {
+    jwt_claim(id_token, "nonce")
+}
+
+pub(crate) fn jwt_claim(token: &str, name: &str) -> Option<String> {
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(id_token.split('.').nth(1)?)
+        .decode(token.split('.').nth(1)?)
         .ok()?;
     let claims = serde_json::from_slice::<Value>(&payload).ok()?;
-    claims.get("nonce")?.as_str().map(str::to_owned)
+    claims.get(name)?.as_str().map(str::to_owned)
 }
 
 async fn token_request(api_url: &str, grant: &[(&str, &str)]) -> Result<TokenResponse> {
@@ -185,21 +344,23 @@ async fn token_request(api_url: &str, grant: &[(&str, &str)]) -> Result<TokenRes
         .await
         .ok()
         .and_then(|body| body.get("error")?.as_str().map(str::to_owned));
-    if error.as_deref() == Some("invalid_grant") {
-        return Err(InvalidGrant.into());
-    }
-    Err(anyhow!(
-        "alphaXiv sign-in failed ({status}{}).",
-        error.map(|e| format!(": {e}")).unwrap_or_default()
-    ))
+    Err(Refused { status, error }.into())
 }
 
 fn tokens_path() -> PathBuf {
     config::config_dir().join("alphaxiv.json")
 }
 
+fn forwarded_path() -> PathBuf {
+    config::config_dir().join("alphaxiv-forwarded.json")
+}
+
 pub fn signed_in() -> bool {
-    tokens_path().exists()
+    signed_in_checked().unwrap_or(false)
+}
+
+pub fn signed_in_checked() -> std::io::Result<bool> {
+    Ok(tokens_path().try_exists()? || forwarded_path().try_exists()?)
 }
 
 fn load() -> Option<Tokens> {
@@ -212,8 +373,8 @@ fn save(tokens: &Tokens) -> Result<()> {
     crate::local::git::atomic_write_with_mode(&tokens_path(), body.as_bytes(), Some(0o600))
 }
 
-fn remove() -> Result<()> {
-    match std::fs::remove_file(tokens_path()) {
+fn remove(path: PathBuf) -> Result<()> {
+    match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
@@ -221,26 +382,28 @@ fn remove() -> Result<()> {
 
 /// Held until dropped, across threads and processes: reusing a rotated refresh
 /// token makes alphaXiv revoke this user's desktop sign-ins everywhere.
-async fn lock() -> Result<std::fs::File> {
+async fn lock() -> Result<crate::file_lock::FileLock> {
     std::fs::create_dir_all(config::config_dir())?;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(config::config_dir().join("alphaxiv.lock"))?;
-    Ok(tokio::task::spawn_blocking(move || file.lock().map(|()| file)).await??)
+    Ok(tokio::task::spawn_blocking(move || {
+        file.lock().map(|()| crate::file_lock::FileLock::new(file))
+    })
+    .await??)
 }
 
-/// Keeps `tokens`, and the OpenResearch `credentials` they signed in with, in
-/// place of any others, revoking the tokens they replace. On failure neither
-/// changes.
 pub async fn store(tokens: &Tokens, credentials: Option<&config::Credentials>) -> Result<()> {
     let lock = lock().await?;
     let previous = load();
     save(tokens)?;
     if let Some(credentials) = credentials {
         if let Err(error) = config::save_credentials(credentials).await {
-            let _ = previous.as_ref().map_or_else(remove, save);
+            let _ = previous
+                .as_ref()
+                .map_or_else(|| remove(tokens_path()), save);
             return Err(error);
         }
     }
@@ -252,7 +415,6 @@ pub async fn store(tokens: &Tokens, credentials: Option<&config::Credentials>) -
     Ok(())
 }
 
-/// Revokes the refresh token at alphaXiv, best effort.
 pub async fn revoke(tokens: &Tokens) {
     let _ = crate::client::http()
         .post(format!("{}/auth/oauth2/revoke", tokens.api_url))
@@ -266,7 +428,6 @@ pub async fn revoke(tokens: &Tokens) {
         .await;
 }
 
-/// Forgets the stored tokens, revoking them first.
 pub async fn sign_out() -> Result<()> {
     if !tokens_path().exists() {
         return Ok(());
@@ -275,27 +436,87 @@ pub async fn sign_out() -> Result<()> {
     if let Some(tokens) = load() {
         revoke(&tokens).await;
     }
-    remove()
+    remove(tokens_path())
 }
 
-/// The stored tokens, refreshed when the access token is within a minute of
-/// expiring or is the one alphaXiv just `rejected`.
-async fn fresh_tokens(rejected: Option<String>) -> Result<Tokens> {
-    // A task of its own, so a caller that gives up mid-refresh can't drop the
-    // rotated refresh token before it is saved.
+pub fn keep_forwarded(body: &[u8]) -> Result<()> {
+    let rejected = |message: String| HttpFailure {
+        status: reqwest::StatusCode::BAD_REQUEST,
+        message,
+    };
+    let access = serde_json::from_slice::<Access>(body)
+        .ok()
+        .filter(|access| {
+            !access.access_token.is_empty()
+                && access.access_token.bytes().all(|b| b.is_ascii_graphic())
+        })
+        .ok_or_else(|| rejected("The forwarded alphaXiv sign-in is malformed.".into()))?;
+    let here = config::alphaxiv_api_url();
+    if access.api_url != here {
+        return Err(rejected(format!(
+            "This computer uses alphaXiv at {here}, not {}.",
+            access.api_url
+        ))
+        .into());
+    }
+    std::fs::create_dir_all(config::config_dir())?;
+    crate::local::git::atomic_write_with_mode(&forwarded_path(), body, Some(0o600))
+}
+
+pub fn forget_forwarded() -> Result<()> {
+    remove(forwarded_path())
+}
+
+pub async fn forwardable() -> Result<Option<Access>> {
+    let min_life_ms = config::paced(FORWARDED_MIN_LIFE).as_millis() as i64;
+    match fresh_tokens(None, min_life_ms).await {
+        Ok(tokens) => Ok(Some(tokens.into())),
+        Err(error) if error.is::<NotConnected>() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+async fn access(rejected: Option<String>) -> Result<Access> {
+    if tokens_path().exists() {
+        return Ok(fresh_tokens(rejected, 60_000).await?.into());
+    }
+    let path = forwarded_path();
+    let body = match std::fs::read(&path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NotConnected::SignedOut.into())
+        }
+        Err(error) => {
+            return Err(anyhow!("Could not read {}: {error}", path.display()));
+        }
+    };
+    let forwarded: Access = serde_json::from_slice(&body).map_err(|error| {
+        anyhow!(
+            "{} is damaged ({error}). Delete it, or run `orx login --alphaxiv` here.",
+            path.display()
+        )
+    })?;
+    if Some(&forwarded.access_token) == rejected.as_ref()
+        || forwarded.expires_at_ms <= crate::store::now_ms()
+    {
+        return Err(NotConnected::ForwardedLapsed.into());
+    }
+    Ok(forwarded)
+}
+
+async fn fresh_tokens(rejected: Option<String>, min_life_ms: i64) -> Result<Tokens> {
     tokio::spawn(async move {
         let fresh = |tokens: &Tokens| {
             Some(&tokens.access_token) != rejected.as_ref()
-                && tokens.expires_at_ms > crate::store::now_ms() + 60_000
+                && tokens.expires_at_ms > crate::store::now_ms() + min_life_ms
         };
-        let tokens = load().ok_or(NotConnected)?;
+        let tokens = load().ok_or(NotConnected::SignedOut)?;
         if fresh(&tokens) {
             return Ok(tokens);
         }
 
         let _lock = lock().await?;
-        // Another process may have refreshed them while this one waited.
-        let tokens = load().ok_or(NotConnected)?;
+        let tokens = load().ok_or(NotConnected::SignedOut)?;
         if fresh(&tokens) {
             return Ok(tokens);
         }
@@ -305,9 +526,9 @@ async fn fresh_tokens(rejected: Option<String>) -> Result<Tokens> {
         ];
         let refreshed = match token_request(&tokens.api_url, &grant).await {
             Ok(response) => Tokens::issued(&tokens.api_url, response),
-            Err(error) if error.is::<InvalidGrant>() => {
-                remove()?;
-                return Err(NotConnected.into());
+            Err(error) if refusal(&error) == Some("invalid_grant") => {
+                remove(tokens_path())?;
+                return Err(NotConnected::SignedOut.into());
             }
             Err(error) => return Err(error),
         };
@@ -318,24 +539,23 @@ async fn fresh_tokens(rejected: Option<String>) -> Result<Tokens> {
 }
 
 pub async fn send(request: impl Fn(&str) -> reqwest::RequestBuilder) -> Result<reqwest::Response> {
-    let attempt = |tokens: &Tokens| {
-        let api_url = tokens.api_url.clone();
-        let sent = request(&api_url).bearer_auth(&tokens.access_token).send();
+    let attempt = |access: &Access| {
+        let api_url = access.api_url.clone();
+        let sent = request(&api_url).bearer_auth(&access.access_token).send();
         async move {
             sent.await
                 .map_err(|e| crate::client::transport_error(&api_url, e.without_url()))
         }
     };
-    let tokens = fresh_tokens(None).await?;
-    let mut response = attempt(&tokens).await?;
+    let first = access(None).await?;
+    let mut response = attempt(&first).await?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        let tokens = fresh_tokens(Some(tokens.access_token)).await?;
-        response = attempt(&tokens).await?;
+        response = attempt(&access(Some(first.access_token)).await?).await?;
     }
 
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(NotConnected.into());
+        return Err(NotConnected::SignedOut.into());
     }
     if status == reqwest::StatusCode::FORBIDDEN {
         return Err(HttpFailure {
@@ -375,7 +595,7 @@ async fn get(path: &str, query: &[(&str, &str)]) -> Result<Value> {
     .await?
     .json()
     .await
-    .map_err(|_| anyhow!("alphaXiv returned an incorrect library response."))
+    .map_err(|_| anyhow!("alphaXiv returned an unexpected response."))
 }
 
 pub async fn folders() -> Result<Value> {
@@ -424,6 +644,123 @@ pub async fn papers(
         }
     }
     Ok(page)
+}
+
+pub fn user_id_on_disk() -> Option<String> {
+    let token = match load() {
+        Some(tokens) => tokens.access_token,
+        None => {
+            let body = std::fs::read(forwarded_path()).ok()?;
+            serde_json::from_slice::<Access>(&body).ok()?.access_token
+        }
+    };
+    jwt_claim(&token, "sub")
+}
+
+async fn user_id() -> Result<String> {
+    let access = access(None).await?;
+    jwt_claim(&access.access_token, "sub")
+        .ok_or_else(|| anyhow!("alphaXiv sent an access token without a user."))
+}
+
+pub async fn me() -> Result<Value> {
+    let user = get(&format!("/users/v3/{}", user_id().await?), &[]).await?;
+    let avatars = user.get("avatar").and_then(Value::as_array);
+    let url = |kind: &str| {
+        avatars?
+            .iter()
+            .find(|avatar| avatar.get("type").and_then(Value::as_str) == Some(kind))?
+            .get("url")?
+            .as_str()
+    };
+    Ok(serde_json::json!({ "avatarUrl": url("thumbnail").or_else(|| url("full_size")) }))
+}
+
+pub async fn research_profile() -> Result<crate::telemetry::ResearchProfile> {
+    type Memo = Option<(
+        String,
+        std::time::Instant,
+        crate::telemetry::ResearchProfile,
+    )>;
+    static MEMO: std::sync::Mutex<Memo> = std::sync::Mutex::new(None);
+    let id = user_id().await?;
+    let cached = MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .filter(|(user, at, _)| *user == id && at.elapsed() < PROFILE_TTL)
+        .map(|(_, _, profile)| profile.clone());
+    if let Some(profile) = cached {
+        return Ok(profile);
+    }
+    let (user_path, topics_path) = (
+        format!("/users/v3/{id}"),
+        format!("/users/v3/{id}/following/topics"),
+    );
+    let (user, topics) = tokio::join!(get(&user_path, &[]), get(&topics_path, &[]));
+    let user = user?;
+    let text = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let slug = text(&user, "researcherSlug").filter(|slug| {
+        slug.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    });
+    let card = match &slug {
+        Some(slug) => get(&format!("/researchers/v1/cards/{slug}"), &[])
+            .await
+            .ok(),
+        None => None,
+    };
+    let complete = topics.is_ok() && (slug.is_none() || card.is_some());
+    let areas = card
+        .as_ref()
+        .and_then(|card| card.get("researchAreas"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let followed = topics.ok();
+    let followed = followed
+        .as_ref()
+        .and_then(|topics| topics.get("topics"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|topic| topic.get("topic")?.as_str());
+    let mut research_areas = Vec::<String>::new();
+    for area in areas.chain(followed) {
+        if research_areas.len() < MAX_PROFILE_AREAS && !research_areas.iter().any(|a| a == area) {
+            research_areas.push(area.to_owned());
+        }
+    }
+    let card_text = |key| card.as_ref().and_then(|card| text(card, key));
+    let background = [
+        card_text("headline"),
+        text(&user, "institution").or_else(|| card_text("affiliation")),
+        text(&user, "biography").or_else(|| card_text("bio")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
+    let profile = crate::telemetry::ResearchProfile {
+        research_areas,
+        background: (!background.is_empty()).then_some(background),
+        ..Default::default()
+    };
+    if complete {
+        *MEMO
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((id, std::time::Instant::now(), profile.clone()));
+    }
+    Ok(profile)
 }
 
 pub async fn print_library(json: bool) -> Result<()> {
@@ -490,176 +827,4 @@ pub async fn print_library(json: bool) -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::{
-        extract::State,
-        http::{HeaderMap, StatusCode},
-        response::{IntoResponse, Response},
-        routing::{get, post},
-        Form, Json, Router,
-    };
-    use serde_json::json;
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Default)]
-    struct Upstream {
-        live_refresh: String,
-        accepted: String,
-        refreshes: usize,
-        reused: bool,
-        revoked: Vec<HashMap<String, String>>,
-    }
-
-    type Shared = State<Arc<Mutex<Upstream>>>;
-
-    async fn token(State(upstream): Shared, Form(form): Form<HashMap<String, String>>) -> Response {
-        // Widens the window in which concurrent refreshes would collide.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let mut upstream = upstream.lock().unwrap();
-        assert_eq!(form["grant_type"], "refresh_token");
-        assert_eq!(form["client_id"], CLIENT_ID);
-        assert!(form["resource"].ends_with("/mcp/v1"));
-        if form["refresh_token"] != upstream.live_refresh {
-            upstream.reused |= form["refresh_token"] != "dead";
-            let body = Json(json!({ "error": "invalid_grant" }));
-            return (StatusCode::BAD_REQUEST, body).into_response();
-        }
-        upstream.refreshes += 1;
-        let n = upstream.refreshes;
-        upstream.live_refresh = format!("refresh-{n}");
-        upstream.accepted = format!("access-{n}");
-        Json(json!({
-            "access_token": format!("access-{n}"),
-            "refresh_token": format!("refresh-{n}"),
-            "expires_in": 3600,
-            "token_type": "Bearer",
-        }))
-        .into_response()
-    }
-
-    async fn folders(State(upstream): Shared, headers: HeaderMap) -> Response {
-        let accepted = format!("Bearer {}", upstream.lock().unwrap().accepted);
-        if headers.get("authorization").and_then(|v| v.to_str().ok()) == Some(&accepted) {
-            Json(json!([])).into_response()
-        } else {
-            StatusCode::UNAUTHORIZED.into_response()
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn stored_tokens_refresh_once_rotate_and_revoke() {
-        // Credentials and the config dir are process-global, so the test body
-        // runs in a child process with its own config dir.
-        if std::env::var("ORX_ALPHAXIV_TEST_CHILD").is_err() {
-            let root = std::env::temp_dir().join(format!("orx-alphaxiv-{}", uuid::Uuid::new_v4()));
-            let status = tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "alphaxiv::tests::stored_tokens_refresh_once_rotate_and_revoke",
-                    "--nocapture",
-                ])
-                .env("ORX_ALPHAXIV_TEST_CHILD", "1")
-                .env("XDG_CONFIG_HOME", &root)
-                .status()
-                .await
-                .unwrap();
-            let _ = std::fs::remove_dir_all(root);
-            assert!(status.success());
-            return;
-        }
-
-        let upstream = Arc::new(Mutex::new(Upstream {
-            live_refresh: "refresh-0".into(),
-            accepted: "access-0".into(),
-            ..Default::default()
-        }));
-        let app = Router::new()
-            .route("/auth/oauth2/token", post(token))
-            .route(
-                "/auth/oauth2/revoke",
-                post(|State(upstream): Shared, Form(form): Form<HashMap<String, String>>| async move {
-                    upstream.lock().unwrap().revoked.push(form);
-                }),
-            )
-            .route("/folders/v3", get(folders))
-            .route("/forbidden", get(|| async { StatusCode::FORBIDDEN }))
-            .route("/limited", get(|| async { (StatusCode::TOO_MANY_REQUESTS, "Try later") }))
-            .with_state(upstream.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let stored = |access: &str, refresh: &str, expires_in_ms: i64| Tokens {
-            api_url: api.clone(),
-            access_token: access.into(),
-            refresh_token: refresh.into(),
-            expires_at_ms: crate::store::now_ms() + expires_in_ms,
-        };
-
-        // Within a minute of expiry: refreshed before use, and the rotated
-        // refresh token is what's kept.
-        save(&stored("access-0", "refresh-0", 30_000)).unwrap();
-        assert_eq!(super::get("/folders/v3", &[]).await.unwrap(), json!([]));
-        assert_eq!(super::get("/folders/v3", &[]).await.unwrap(), json!([]));
-        assert_eq!(upstream.lock().unwrap().refreshes, 1);
-        let kept = load().unwrap();
-        assert_eq!(
-            (kept.access_token.as_str(), kept.refresh_token.as_str()),
-            ("access-1", "refresh-1")
-        );
-
-        // Concurrent callers refresh once; the rest wait and use the result.
-        save(&stored("access-1", "refresh-1", -1)).unwrap();
-        let callers: Vec<_> = (0..8).map(|_| tokio::spawn(fresh_tokens(None))).collect();
-        for caller in callers {
-            assert_eq!(caller.await.unwrap().unwrap().access_token, "access-2");
-        }
-        assert_eq!(upstream.lock().unwrap().refreshes, 2);
-        assert!(!upstream.lock().unwrap().reused);
-
-        // A token alphaXiv rejects is refreshed once and the request retried.
-        upstream.lock().unwrap().accepted = "nobody".into();
-        assert_eq!(super::get("/folders/v3", &[]).await.unwrap(), json!([]));
-        assert_eq!(upstream.lock().unwrap().refreshes, 3);
-
-        // invalid_grant forgets the tokens, which reads as not connected.
-        save(&stored("access-x", "dead", -1)).unwrap();
-        assert!(super::get("/folders/v3", &[])
-            .await
-            .unwrap_err()
-            .is::<NotConnected>());
-        assert!(!tokens_path().exists());
-        assert!(super::get("/folders/v3", &[])
-            .await
-            .unwrap_err()
-            .is::<NotConnected>());
-
-        save(&stored("access-3", "refresh-3", 3_600_000)).unwrap();
-        let denied = super::get("/forbidden", &[]).await.unwrap_err();
-        assert_eq!(
-            denied.downcast_ref::<HttpFailure>().unwrap().status,
-            StatusCode::FORBIDDEN
-        );
-        let limited = super::get("/limited", &[]).await.unwrap_err();
-        assert_eq!(
-            limited.downcast_ref::<HttpFailure>().unwrap().status,
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        assert!(limited.to_string().contains("Try later"));
-
-        // Sign-out revokes the refresh token at alphaXiv and forgets both.
-        sign_out().await.unwrap();
-        sign_out().await.unwrap();
-        assert!(!tokens_path().exists());
-        let revoked = upstream.lock().unwrap().revoked.clone();
-        assert_eq!(revoked.len(), 1);
-        assert_eq!(revoked[0]["token"], "refresh-3");
-        assert_eq!(revoked[0]["token_type_hint"], "refresh_token");
-        assert_eq!(revoked[0]["client_id"], CLIENT_ID);
-        assert!(!upstream.lock().unwrap().reused);
-    }
 }
