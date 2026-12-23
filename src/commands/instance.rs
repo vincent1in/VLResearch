@@ -1,11 +1,10 @@
-use crate::client::{
-    create_sandbox, delete_sandbox, list_sandboxes, CreateSandboxBody, SandboxTarget,
-};
-use crate::error::{anyhow, require_credentials, Result};
 use crate::{InstanceCommand, InstanceCreateArgs, InstanceDeleteArgs, InstanceListArgs};
+use account::credentials::require_credentials;
+use account::openresearch::{CreateSandboxBody, OpenResearch, SandboxTarget};
+use system::error::{anyhow, Result};
 
 pub async fn run(args: crate::InstanceArgs) -> Result<()> {
-    let creds = require_credentials().await;
+    let creds = require_credentials().await?;
     match args.command {
         InstanceCommand::Create(create_args) => create(&creds, create_args).await,
         InstanceCommand::List(list_args) => list(&creds, list_args).await,
@@ -13,8 +12,11 @@ pub async fn run(args: crate::InstanceArgs) -> Result<()> {
     }
 }
 
-async fn list(creds: &crate::config::Credentials, args: InstanceListArgs) -> Result<()> {
-    let sandboxes = list_sandboxes(creds, &args.org_id).await?.sandboxes;
+async fn list(creds: &account::credentials::Credentials, args: InstanceListArgs) -> Result<()> {
+    let sandboxes = OpenResearch::new(creds)
+        .sandboxes(&args.org_id)
+        .await?
+        .sandboxes;
     if sandboxes.is_empty() {
         println!("No instances in org {}.", args.org_id);
         return Ok(());
@@ -38,8 +40,10 @@ async fn list(creds: &crate::config::Credentials, args: InstanceListArgs) -> Res
     Ok(())
 }
 
-async fn delete(creds: &crate::config::Credentials, args: InstanceDeleteArgs) -> Result<()> {
-    delete_sandbox(creds, &args.sandbox_id).await?;
+async fn delete(creds: &account::credentials::Credentials, args: InstanceDeleteArgs) -> Result<()> {
+    OpenResearch::new(creds)
+        .delete_sandbox(&args.sandbox_id)
+        .await?;
     println!(
         "\u{2713} Termination requested for instance {}.",
         args.sandbox_id
@@ -47,7 +51,7 @@ async fn delete(creds: &crate::config::Credentials, args: InstanceDeleteArgs) ->
     Ok(())
 }
 
-async fn create(creds: &crate::config::Credentials, args: InstanceCreateArgs) -> Result<()> {
+async fn create(creds: &account::credentials::Credentials, args: InstanceCreateArgs) -> Result<()> {
     let target = if let Some(gpu) = &args.gpu {
         SandboxTarget::New {
             gpu: gpu.to_ascii_uppercase(),
@@ -68,16 +72,14 @@ async fn create(creds: &crate::config::Credentials, args: InstanceCreateArgs) ->
         ));
     };
 
-    let sandbox = create_sandbox(
-        creds,
-        &CreateSandboxBody {
+    let sandbox = OpenResearch::new(creds)
+        .create_sandbox(&CreateSandboxBody {
             organization_id: args.org_id.clone(),
             rental_lease: None,
             target,
-        },
-    )
-    .await?
-    .sandbox;
+        })
+        .await?
+        .sandbox;
 
     println!("\u{2713} Instance requested");
     println!("  id:       {}", sandbox.id);

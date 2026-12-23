@@ -1,34 +1,19 @@
-mod alphaxiv;
 mod browser;
-#[allow(dead_code)]
-mod client;
 mod commands;
-mod compute;
 mod config;
-mod editors;
-mod engine;
-mod error;
-mod file_lock;
 // VLResearch: this distribution's additions; see VLRESEARCH.md.
 mod flavor;
 mod folder_picker;
-mod invocation;
-mod jobs;
-mod keep;
-#[allow(dead_code)]
 mod local;
-mod net;
-mod output;
-mod paths;
 mod plane;
-mod process;
-mod remote;
-mod store;
+mod store_import;
 mod telemetry;
+mod ui_event;
 mod updates;
 mod workspace_state;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+pub use compute::backend::ExpRunArgs;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -48,7 +33,7 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
-// NOTE: `local::harness::plan_gate` keeps a hand-maintained allowlist of the
+// NOTE: `agents::plan_gate` keeps a hand-maintained allowlist of the
 // read-only verbs here (what Claude plan mode may run without approval). When
 // you add a *read-only* subcommand, add it there too, or it stays gated in plan
 // mode. `readonly_verbs_are_real_commands` catches renames but not additions.
@@ -161,6 +146,10 @@ enum Command {
     /// an OpenResearch chat; orx writes the report itself.
     Milestone(MilestoneArgs),
 
+    /// Keep this chat researching between the user's messages, or stop. Runs from an
+    /// OpenResearch chat.
+    Research(ResearchArgs),
+
     /// Internal: the Claude plan-mode `PreToolUse` hook body. Reads the hook
     /// payload on stdin and prints an allow decision for read-only `orx`
     /// inspection; not a user command.
@@ -202,6 +191,16 @@ enum Command {
     // VLResearch: this distribution's commands (src/flavor/cli.rs).
     #[command(flatten)]
     Flavor(flavor::cli::FlavorCommand),
+    /// Internal: prints the dashboard API's commands, events and errors as JSON Schema, for `ui/scripts/api-gen.mjs`.
+    #[command(name = "schema", hide = true)]
+    Schema {
+        /// Check the routes older clients call against src/commands/up/frozen.json, failing on a removed route, a changed method, or a removed or newly required field.
+        #[arg(long, conflicts_with = "write_frozen")]
+        check_frozen: bool,
+        /// Rewrite src/commands/up/frozen.json from this build, for a deliberate change to the routes older clients call.
+        #[arg(long)]
+        write_frozen: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -325,18 +324,6 @@ pub enum ProjectCommand {
         /// Leave the artifacts folder out.
         #[arg(long)]
         no_artifacts: bool,
-    },
-
-    /// From a chat: propose making it a project of its own. The user reviews
-    /// the name and folder in the chat; creating it moves the chat's committed
-    /// work there, and the chat continues in that project.
-    Create {
-        /// The project's name.
-        #[arg(long)]
-        name: String,
-        /// Folder for its code; it must be new or empty (default: ~/OpenResearch/<name>).
-        #[arg(long)]
-        path: Option<String>,
     },
 
     /// Delete a project's published openresearch.sh link and its file.
@@ -666,7 +653,7 @@ pub enum ExpCommand {
         /// Give up and exit non-zero after this many seconds (default 1800).
         #[arg(long)]
         timeout: Option<u64>,
-        /// Seconds between retries while the local database is busy (default 5).
+        /// Ignored; kept so scripts that pass it keep working.
         #[arg(long, hide = true)]
         interval: Option<u64>,
     },
@@ -727,202 +714,15 @@ pub enum ViewCommand {
     },
 }
 
-#[derive(Args, Debug, serde::Serialize, serde::Deserialize)]
-pub struct ExpRunArgs {
-    pub exp_id: String,
-    /// Estimate stage and total duration from the parent, and their cost on the chosen compute,
-    /// without launching a run.
-    #[arg(long)]
-    #[serde(skip)]
-    pub estimate: bool,
-    /// Disk in GB for a `--backend openresearch` instance (default 100).
-    #[arg(long)]
-    pub disk: Option<i64>,
-    /// Provider for a `--backend openresearch` GPU flavor. When omitted, the
-    /// cheapest qualified offer is selected.
-    #[arg(long)]
-    pub provider: Option<String>,
-    /// orx-supervised executor: `hf` (Hugging Face Jobs,
-    /// billed to your HF account), `modal` (a Modal Sandbox on your own Modal
-    /// account, billed per second), `k8s` (a Job on your own Kubernetes
-    /// cluster), `ssh` (a detached process on one of your own boxes), `slurm`
-    /// (a batch job on your Slurm cluster, submitted via its login node),
-    /// `ray` (a job on your Ray cluster, via the Ray Jobs API), `vercel` (a
-    /// CPU-only Vercel Sandbox microVM on your own Vercel project), `openresearch`
-    /// (an ephemeral OpenResearch GPU/CPU box billed to your org; needs
-    /// `orx login`), `tinker` (a local controller using remote Tinker model
-    /// compute), or `local` (a detached process on this machine). k8s,
-    /// ssh, slurm, ray, openresearch, tinker, and local are local
-    /// experiments only. The run engine in the OpenResearch server submits
-    /// the job and records its status and logs locally. Omitted on a local experiment: launches on
-    /// the configured default compute target, if set.
-    #[arg(long)]
-    pub backend: Option<String>,
-    /// Hardware flavor. With `--backend hf`: t4-small, a10g-small, a100-large,
-    /// h200, … With `--backend modal`: a Modal GPU (t4, l4, a10g, a100,
-    /// a100-80gb, l40s, h100, h200, or e.g. h100:2) or cpu/cpu-large. With
-    /// `--backend slurm`: a GPU request as a GRES spec (h100:2 → --gres=gpu:h100:2;
-    /// plain `gpu` → one GPU; `cpu` → none; omitted uses the default flavor, if
-    /// the default backend is slurm, else none). With `--backend ray`: optional
-    /// entrypoint resources (`cpu:2`, `gpu:1`, `gpu:1,mem:8GiB`; omit to reserve
-    /// nothing). With `--backend vercel`: optional vCPUs (cpu = 2, cpu-<n> or
-    /// <n>: 1 or an even number up to 32; 2 GB memory each; plans cap this at
-    /// 4 on Hobby, 8 on Pro, and 32 on Enterprise). With `--backend openresearch`: a GPU id from `orx compute`
-    /// (h100_sxm, or h100_sxm:2 for two) or a CPU flavor (cpu5c/cpu5g/cpu5m, or
-    /// cpu5c:32 for the vCPU tier). Not used by k8s (see --manifest) or ssh
-    /// (see --host).
-    #[arg(long)]
-    pub flavor: Option<String>,
-    /// The org to bill the box to (with `--backend openresearch`). Omit when
-    /// you belong to exactly one org.
-    #[arg(long)]
-    pub org: Option<String>,
-    /// The ~/.ssh/config host alias (SSH defaults to its saved default host), or the
-    /// cluster login node (with `--backend slurm`; defaults to the slurm
-    /// settings' host).
-    #[arg(long)]
-    pub host: Option<String>,
-    /// Existing running Docker container on the SSH host (name or ID).
-    #[arg(long, conflicts_with = "no_container")]
-    pub container: Option<String>,
-    /// Run directly on the SSH host, overriding its saved container.
-    #[arg(long)]
-    pub no_container: bool,
-    /// Repo-relative path to the k8s manifest on the experiment branch (with
-    /// `--backend k8s`; default .orx/k8s.yaml). The manifest declares the run's
-    /// resources — image, GPUs, topology — and orx injects the run script, env
-    /// Secret, labels, and a default timeout. See `orx skill` for the contract.
-    #[arg(long)]
-    pub manifest: Option<String>,
-    /// Docker image for the job (with `--backend hf/modal`). Defaults to
-    /// python:3.12 on CPU flavors, a CUDA pytorch image otherwise. With
-    /// `--backend vercel`, a Vercel Container Registry image (default
-    /// vercel/sandbox/python:3.14). With
-    /// `--backend k8s`, set the image in the manifest instead.
-    #[arg(long)]
-    pub image: Option<String>,
-    /// Job timeout (with `--backend hf/modal/vercel/k8s/slurm/openresearch`): 90s,
-    /// 30m, 4h, 1d. Default 4h (HF's own default is only 30 minutes; Vercel
-    /// defaults to 40m on Hobby so a 45-minute session still includes 5 minutes
-    /// to read logs and the exit status, and caps a session at 24h otherwise). With
-    /// `--backend k8s` it counts from the run's start, excluding the wait for a
-    /// node or image, unless the manifest sets activeDeadlineSeconds. With `--backend slurm` it becomes `#SBATCH --time=` and
-    /// has no 4h default — unset falls back to the slurm settings, then the
-    /// cluster's own limit. With `--backend openresearch` it bounds the run's
-    /// wall clock on the box (the box itself is deleted when the run ends).
-    /// Not supported with `--backend ray` (Ray Jobs have no time limit).
-    #[arg(long)]
-    pub timeout: Option<String>,
-    /// Cores for the job (with `--backend slurm`): `#SBATCH --cpus-per-task=`.
-    /// Omitted falls back to the slurm settings, then the partition default —
-    /// which on many clusters is a single core, whatever the GPU request.
-    #[arg(long)]
-    pub cpus: Option<u32>,
-    /// Host memory for the job (with `--backend slurm`): `#SBATCH --mem=`, in
-    /// Slurm's own syntax (64G, 4000M, or a bare number for megabytes).
-    /// Omitted falls back to the slurm settings, then the partition default,
-    /// which is usually `DefMemPerCPU` × the core count — so raising `--cpus`
-    /// raises memory with it.
-    #[arg(long)]
-    pub mem: Option<String>,
-    /// Slurm partition for this run; overrides the saved default. Accepts comma-separated names.
-    #[arg(long)]
-    pub partition: Option<String>,
-    /// Slurm quality of service for this run (`#SBATCH --qos=`); overrides the saved default.
-    #[arg(long)]
-    pub qos: Option<String>,
-    /// Slurm nodes to run on (`#SBATCH --nodelist=`), e.g. node[01-04].
-    #[arg(long)]
-    pub nodelist: Option<String>,
-    /// Slurm node features to require (`#SBATCH --constraint=`), e.g. a100&ib.
-    #[arg(long)]
-    pub constraint: Option<String>,
-    /// Slurm nodes to avoid (`#SBATCH --exclude=`), e.g. node07.
-    #[arg(long)]
-    pub exclude: Option<String>,
-    /// An extra `#SBATCH` line for this run, such as --sbatch-arg='--rsc g=1'; repeatable,
-    /// written after the saved ones. Options orx writes itself are refused.
-    #[arg(long = "sbatch-arg", value_name = "ARG", allow_hyphen_values = true)]
-    #[serde(default)]
-    pub sbatch_args: Vec<String>,
-    /// Launch even when another run is already in flight for this experiment.
-    #[arg(long)]
-    pub force: bool,
-    /// Internal attribution forwarded through the local orx up API.
-    #[arg(skip)]
-    pub chat_session_id: Option<String>,
-    #[arg(long, hide = true)]
-    pub invocation_context: Option<String>,
-    /// The native agent CLI whose shell ran `orx exp run`, read once in that process.
-    #[arg(skip)]
-    pub agent_origin: Option<String>,
-    /// Handled by `orx up` for a caller: launch evidence comes only from the request.
-    #[arg(skip)]
-    pub forwarded: bool,
-    #[arg(skip)]
-    pub telemetry_suppressed: bool,
-    /// The caller's compute settings, which must be the server's.
-    #[arg(skip)]
-    #[serde(default)]
-    pub caller_config_dir: Option<std::path::PathBuf>,
-    /// The caller's interpreter overrides (`ORX_MODAL_PYTHON`, …), which must be the server's.
-    #[arg(skip)]
-    #[serde(default)]
-    pub caller_python_overrides: std::collections::BTreeMap<String, String>,
-    /// What the caller's config dir sets for this backend; absent from an orx that sends only
-    /// the dir.
-    #[arg(skip)]
-    #[serde(default)]
-    pub caller_compute_settings: Option<crate::commands::up::LaunchSettings>,
-}
-
 pub(crate) fn agent_origin() -> Option<String> {
-    let found: Vec<_> = [
-        ("CLAUDECODE", "claude-code"),
-        ("CODEX_THREAD_ID", "codex"),
-        ("OPENCODE", "opencode"),
-        ("CURSOR_AGENT", "cursor"),
-    ]
-    .into_iter()
-    .filter(|(key, _)| std::env::var(key).is_ok_and(|value| !value.is_empty()))
-    .map(|(_, harness)| harness.to_string())
-    .collect();
+    let found: Vec<_> = agents::origin_markers()
+        .filter(|(key, _)| std::env::var(key).is_ok_and(|value| !value.is_empty()))
+        .map(|(_, harness)| harness.to_string())
+        .collect();
     match found.len() {
         0 => None,
         1 => found.into_iter().next(),
         _ => Some("unknown".into()),
-    }
-}
-
-impl ExpRunArgs {
-    pub(crate) fn invocation_identity(
-        &self,
-    ) -> crate::error::Result<Option<crate::store::InvocationIdentity>> {
-        let context = self
-            .invocation_context
-            .clone()
-            .or_else(|| (!self.forwarded).then(|| std::env::var("ORX_INVOCATION_CONTEXT").ok())?);
-        let identity: Option<crate::store::InvocationIdentity> = match context {
-            Some(json) => Some(serde_json::from_str(&json)?),
-            None if !self.forwarded && self.launching_chat_session().is_some() => {
-                std::env::var("CODEX_THREAD_ID")
-                    .ok()
-                    .and_then(|thread| crate::local::harness::codex::running_turn_identity(&thread))
-            }
-            None => None,
-        };
-        if let Some(identity) = &identity {
-            identity.validate()?;
-        }
-        Ok(identity)
-    }
-
-    pub fn launching_chat_session(&self) -> Option<String> {
-        self.chat_session_id.clone().or_else(|| {
-            (!self.forwarded)
-                .then(crate::local::chat::launching_chat_session)
-                .flatten()
-        })
     }
 }
 
@@ -990,6 +790,10 @@ pub enum RemoteHostCommand {
     Restart {
         #[arg(long)]
         expected_instance: String,
+        #[arg(long, hide = true)]
+        require_dashboard_protocol: Option<u32>,
+        #[arg(long, hide = true)]
+        channel: Option<String>,
     },
     Ensure {
         #[arg(long)]
@@ -1070,6 +874,84 @@ pub enum SwarmCommand {
     },
     /// Show all swarm members and their current state.
     Who,
+    /// Ask a non-blocking question (routed to the Director, or directly to the operator from the Director).
+    Ask {
+        /// Short 1-line summary of the question.
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional multiple-choice option (repeatable).
+        #[arg(long = "option")]
+        options: Vec<String>,
+        /// Allow selecting multiple options.
+        #[arg(long)]
+        multi_select: bool,
+        /// What productive work you will continue doing while waiting.
+        #[arg(long)]
+        fallback: Option<String>,
+        #[arg(required = true, num_args = 1..)]
+        question: Vec<String>,
+    },
+    /// Merge a duplicate question into an existing one and subscribe to its answer.
+    Dedupe {
+        duplicate_id: String,
+        existing_id: String,
+    },
+    /// Dismiss an open question you asked (or any open question as the Director).
+    Dismiss {
+        question_id: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// List open (or all) non-blocking swarm questions.
+    Questions {
+        /// Which questions to list. Defaults to `open`.
+        #[arg(long, value_enum)]
+        status: Option<SwarmQuestionStatus>,
+        /// Only questions waiting on this audience.
+        #[arg(long, value_enum)]
+        audience: Option<SwarmQuestionAudience>,
+    },
+    /// Triage a member question as the Director (`answer`, `escalate`, or `dismiss`).
+    Triage {
+        question_id: String,
+        #[arg(long, value_enum)]
+        action: SwarmTriageAction,
+        #[arg(long = "answer")]
+        answers: Vec<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        director_note: Option<String>,
+        #[arg(long = "option")]
+        options: Vec<String>,
+        /// Escalate as multi-select; pass `false` to clear it.
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        multi_select: Option<bool>,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwarmQuestionStatus {
+    Open,
+    Answered,
+    Dismissed,
+    All,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwarmQuestionAudience {
+    Director,
+    Operator,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwarmTriageAction {
+    Answer,
+    Escalate,
+    Dismiss,
 }
 
 #[derive(Args, Debug)]
@@ -1119,6 +1001,30 @@ pub struct FeedbackArgs {
     /// characters.
     #[arg(long)]
     pub quote: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ResearchArgs {
+    #[command(subcommand)]
+    pub command: ResearchCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ResearchCommand {
+    /// Keep this chat working toward an open-ended goal: after each turn, orx asks it to have a
+    /// fresh reviewer check its progress and decide the next step. Run it again to change the goal.
+    Start {
+        /// The goal, in at most 500 characters, such as "beat 1.47 val loss within 2e15 FLOPs".
+        #[arg(allow_hyphen_values = true)]
+        goal: String,
+    },
+    /// End the reviews, once the goal is met, the ideas are exhausted, or only the user can
+    /// unblock the work.
+    Stop {
+        /// Why the work ends here, in at most 500 characters. The status report keeps it.
+        #[arg(allow_hyphen_values = true)]
+        why: String,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -1262,6 +1168,12 @@ pub struct UpdateArgs {
     /// repeated failures back off.
     #[arg(long, hide = true)]
     pub background: bool,
+    /// Internal: refuse to stage or install a release whose dashboard protocol differs.
+    #[arg(long, hide = true)]
+    pub require_dashboard_protocol: Option<u32>,
+    /// Internal: override the release channel for this update invocation.
+    #[arg(long, hide = true)]
+    pub channel: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1279,7 +1191,7 @@ pub struct DeleteArgs {
 
 #[derive(Subcommand, Debug, Clone, Copy)]
 pub enum DeleteCommand {
-    /// Delete only orx.db and its SQLite sidecars. Project folders are untouched.
+    /// Delete only the database (store.db, and the orx.db older versions used) and their SQLite sidecars. Project folders are untouched.
     #[command(alias = "db")]
     Database,
     /// Delete the running orx executable and its matching installer receipt.
@@ -1301,6 +1213,12 @@ pub struct PaperArgs {
     #[arg(long)]
     pub full: bool,
 }
+
+const OWNERS: store::Owners = store::Owners {
+    chats: &chats::ChatTables,
+    runs: &runs::RunTables,
+    turns: &turns::db::TurnTables,
+};
 
 fn main() {
     // Before any thread starts: a keeper forks to leave this process tree.
@@ -1339,22 +1257,16 @@ async fn run_cli() {
         return;
     }
     if std::env::var_os("ORX_ENGINE_ASKPASS").is_some() {
-        if engine::transport::askpass::relay().await.is_err() {
-            std::process::exit(1);
-        }
-        return;
-    }
-    if std::env::var_os("ORX_SSH_ASKPASS_ENDPOINT").is_some() {
-        if jobs::ssh::service::askpass().await.is_err() {
+        if remote::transport::askpass::relay().await.is_err() {
             std::process::exit(1);
         }
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("ssh-service") {
         let result = if std::env::args().nth(2).as_deref() == Some("stop") {
-            jobs::ssh::service::shutdown_idle().await
+            remote::ssh::service::shutdown_idle().await
         } else {
-            jobs::ssh::service::run().await
+            remote::ssh::service::run(commands::remote_host::ask_active_runs).await
         };
         if let Err(error) = result {
             eprintln!("{error}");
@@ -1371,13 +1283,15 @@ async fn run_cli() {
     #[cfg(target_os = "macos")]
     if commands::app::launched_as_app_bundle() && std::env::args_os().len() == 1 {
         commands::app::hydrate_shell_env().await;
-        telemetry::set_flag(false);
+        account::telemetry::set_flag(false);
         commands::app::run().await;
         return;
     }
     #[cfg(all(desktop_app, not(target_os = "macos")))]
     if commands::app::launched_with_app_arg() {
-        telemetry::set_flag(std::env::var_os(commands::app::APP_NO_TELEMETRY_ENV).is_some());
+        account::telemetry::set_flag(
+            std::env::var_os(commands::app::APP_NO_TELEMETRY_ENV).is_some(),
+        );
         commands::app::run().await;
         return;
     }
@@ -1389,7 +1303,7 @@ async fn run_cli() {
 
             let root = Cli::command();
             let mut command = &root;
-            let mut path = invocation::orx().to_owned();
+            let mut path = system::shell_env::orx().to_owned();
             for argument in std::env::args_os().skip(1) {
                 let Some(argument) = argument.to_str() else {
                     break;
@@ -1439,7 +1353,7 @@ async fn run_cli() {
         return;
     }
     if ends_with_its_stdout(&command) {
-        output::end_when_stdout_closes();
+        system::output::end_when_stdout_closes();
     }
     if matches!(command, Command::InvocationGate) {
         // Older Claude settings files still invoke this hook.
@@ -1484,10 +1398,14 @@ async fn run_cli() {
         return;
     }
     if let Command::PublishBranch(args) = &command {
-        let publish = || -> error::Result<()> {
-            let lock = store::open_lifecycle_lock()?;
+        let publish = || -> system::error::Result<()> {
+            let lock = system::lock::open_lifecycle_lock()?;
             let _guard = lock.read()?;
-            local::git::push_branch(&args.repo_path, &args.branch, &args.owner, &args.repo)
+            projects::git::Repo::open(&args.repo_path).push_branch(
+                &args.branch,
+                &args.owner,
+                &args.repo,
+            )
         };
         if let Err(err) = publish() {
             eprintln!("orx publish-branch: {err}");
@@ -1502,11 +1420,12 @@ async fn run_cli() {
     ))
     .then(|| updates::UpdateWarning::start(!matches!(command, Command::Up(_))));
 
-    telemetry::set_flag(cli.no_telemetry);
-    let session = telemetry::TelemetrySession::start(
+    account::telemetry::set_flag(cli.no_telemetry);
+    let session = account::telemetry::TelemetrySession::start(
+        OWNERS,
         should_capture_command(&command).then(|| command_name(&command)),
         match &command {
-            Command::Up(args) => Some(telemetry::UpLaunchMode::of(args)),
+            Command::Up(args) => Some(telemetry::launch_mode(args)),
             _ => None,
         },
     );
@@ -1521,7 +1440,7 @@ async fn run_cli() {
         eprintln!("{err}");
         show_error_dialog(&err.to_string());
         // sysexits' EX_TEMPFAIL: the app's sign-in dialog says to try again in a moment.
-        let code = if err.is::<client::AlphaXivUnavailable>() {
+        let code = if err.is::<account::openresearch::AlphaXivUnavailable>() {
             75
         } else {
             1
@@ -1548,7 +1467,7 @@ fn relaunch_as_app(no_telemetry: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
     let started = std::env::current_exe().and_then(|exe| {
-        let mut app = crate::process::command(exe);
+        let mut app = system::process::command(exe);
         if no_telemetry {
             app.env(commands::app::APP_NO_TELEMETRY_ENV, "1");
         }
@@ -1595,7 +1514,7 @@ fn show_error_dialog(message: &str) {
     if !commands::app::launched_as_app_bundle() || std::env::args_os().len() != 1 {
         return;
     }
-    let _ = crate::process::command("osascript")
+    let _ = system::process::command("osascript")
         .args([
             "-e",
             "on run argv\ndisplay alert \"OpenResearch could not start\" message (item 1 of argv) as critical\nend run",
@@ -1618,9 +1537,9 @@ fn show_error_dialog(message: &str) {
         ),
         ("kdialog", &["--title", "OpenResearch", "--error"][..]),
     ] {
-        let mut dialog = crate::process::command(program);
+        let mut dialog = system::process::command(program);
         dialog.args(args).arg(message);
-        local::shell_env::restore_host_gui_env(&mut dialog);
+        system::shell_env::restore_host_gui_env(&mut dialog);
         if dialog.status().is_ok() {
             return;
         }
@@ -1705,6 +1624,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Telemetry(_) => "telemetry",
         Command::Feedback(_) => "feedback",
         Command::Milestone(_) => "milestone",
+        Command::Research(_) => "research",
         Command::PlanGate => "plan-gate",
         Command::InvocationGate => "invocation-gate",
         Command::Mcp => "mcp",
@@ -1714,15 +1634,18 @@ fn command_name(command: &Command) -> &'static str {
         Command::RemoteHost(_) => "remote-host",
         Command::AgentSurface { .. } => "agent-surface",
         Command::Flavor(command) => command.name(), // VLResearch
+        Command::Schema { .. } => "schema",
     }
 }
 
-async fn dispatch(command: Command) -> error::Result<()> {
+async fn dispatch(command: Command) -> system::error::Result<()> {
     let uses_lock = command_uses_lifecycle_lock(&command);
-    if uses_lock {
+    if matches!(&command, Command::Up(args) if args.remote.is_none()) {
         local::storage::prepare().await?;
     }
-    let lifecycle_lock = uses_lock.then(store::open_lifecycle_lock).transpose()?;
+    let lifecycle_lock = uses_lock
+        .then(system::lock::open_lifecycle_lock)
+        .transpose()?;
     let _lifecycle_guard = lifecycle_lock
         .as_ref()
         .map(fd_lock::RwLock::read)
@@ -1732,7 +1655,7 @@ async fn dispatch(command: Command) -> error::Result<()> {
         Command::Login(args) => commands::login::run(args).await,
         Command::Logout => commands::logout::run().await,
         Command::Alphaxiv(args) => match args.command {
-            AlphaXivCommand::Library { json } => alphaxiv::print_library(json).await,
+            AlphaXivCommand::Library { json } => account::alphaxiv::print_library(json).await,
             AlphaXivCommand::Tools { name } => commands::alphaxiv_mcp::print_tools(name).await,
             AlphaXivCommand::Call { name, arguments } => {
                 commands::alphaxiv_mcp::call(&name, arguments).await
@@ -1779,6 +1702,7 @@ async fn dispatch(command: Command) -> error::Result<()> {
         Command::Telemetry(args) => commands::telemetry::run(args).await,
         Command::Feedback(args) => commands::feedback::run(args).await,
         Command::Milestone(args) => commands::milestone::run(args).await,
+        Command::Research(args) => commands::research::run(args).await,
         Command::PlanGate => commands::plan_gate::run().await,
         Command::InvocationGate => unreachable!("handled before dispatch"),
         Command::Mcp => commands::mcp::run().await,
@@ -1790,32 +1714,19 @@ async fn dispatch(command: Command) -> error::Result<()> {
         Command::RemoteHost(_) => unreachable!("handled before dispatch"),
         Command::AgentSurface { out } => local::agent_surface::write(&out),
         Command::Flavor(command) => flavor::cli::run(command).await, // VLResearch
+        Command::Schema {
+            check_frozen: true, ..
+        } => commands::up::frozen::check().await,
+        Command::Schema {
+            write_frozen: true, ..
+        } => commands::up::frozen::write().await,
+        Command::Schema { .. } => commands::up::command::print_schema(),
     }
 }
 
 fn command_uses_lifecycle_lock(command: &Command) -> bool {
-    !matches!(
+    matches!(
         command,
-        Command::Login(_)
-            | Command::Logout
-            | Command::Alphaxiv(_)
-            | Command::Agents(_)
-            | Command::InstallSkills(_)
-            | Command::Instructions(_)
-            | Command::Swarm(_)
-            | Command::Discover(_)
-            | Command::Paper(_)
-            | Command::Version(_)
-            | Command::Delete(_)
-            | Command::Telemetry(_)
-            | Command::Feedback(_)
-            | Command::PlanGate
-            | Command::InvocationGate
-            | Command::AlphaxivMcp
-            | Command::Mcp
-            | Command::AntigravityGate
-            | Command::PublishBranch(_)
-            | Command::RemoteHost(_)
-            | Command::AgentSurface { .. }
+        Command::Up(_) | Command::Skills(_) | Command::Templates(_) | Command::Update(_)
     )
 }

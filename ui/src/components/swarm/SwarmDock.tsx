@@ -1,30 +1,27 @@
 import { Popover } from "@base-ui/react/popover";
 import { useQuery } from "@tanstack/react-query";
-import { Bot, ChevronDown, ChevronUp, Cpu, Play, Square, Timer } from "lucide-react";
+import { Bot, ChevronDown, ChevronUp, Cpu, MessageCircleQuestion, Play, Square, Timer, X } from "lucide-react";
 import { useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import type { AgentSelection, Harness, SwarmControlOptions, SwarmDetail, SwarmMember, SwarmShownRun } from "../../api";
+import type { AgentSelection, Harness, SwarmDetail, SwarmMember } from "../../api";
+import type { ControlSwarmBody } from "../../api.gen";
 import { autoDir, fmtClock } from "../../i18n";
 import { m } from "../../paraglide/messages.js";
 import { getLocale } from "../../paraglide/runtime.js";
-import { runModel } from "../../runMonitor/model";
-import { shortLabels, summarize } from "../../runMonitor/summary";
 import { useWorkspace } from "../../workspace";
 import { WorkspaceDomContext } from "../../WorkspaceDom";
 import { ModelMark } from "../HarnessLogo";
 import { ModelPicker } from "../ModelPicker";
-import { RunStrip } from "../run/RunStrip";
-import { RunSummary } from "../run/RunSummary";
 import { Button, Input, Tooltip } from "../ui";
 import { cn } from "../ui/cn";
 import { fmtMoney } from "../Usage";
 import { AgentShapeMark } from "./AgentShapeMark";
+import { isBreakthrough, mentionsOperator } from "./SwarmBoardContext";
 import { asAgentShape, defaultSwarmThinking, formatRemainingMs, jobKind, memberModelName, memberToneClasses, thinkingChoicesFor } from "./swarmConfig";
 import { SwarmComputePill } from "./SwarmComputePill";
 import { SwarmIcon } from "./SwarmIcon";
 import { SystemMetricsPill } from "./SystemMetricsPill";
 
 const EMPTY_HARNESSES: Harness[] = [];
-const ENDED_RUN = ["done", "failed", "cancelled", "lost"];
 
 const EXTEND_OPTIONS = [
   { label: "+30m", extendMs: 30 * 60_000 },
@@ -38,9 +35,9 @@ const MENU_ROW =
 
 const PILL = "h-7 gap-1.5 px-2 text-xs text-subtext [&:hover:not(:disabled)]:bg-hover-muted";
 
-function queuedRunsLabel(count: number): string {
+export function questionsCountLabel(count: number): string {
   const plural = new Intl.PluralRules(getLocale()).select(count) === "one";
-  return plural ? m.swarm_queued_runs_one({ count }) : m.swarm_queued_runs_other({ count });
+  return plural ? m.swarm_questions_count_one({ count }) : m.swarm_questions_count_other({ count });
 }
 
 function failingLabel(failing: NonNullable<SwarmMember["failing"]>): string {
@@ -66,29 +63,28 @@ export function SwarmDock({
   detail,
   starting,
   boardOpen,
+  questionsShown,
   onToggleBoard,
+  onToggleQuestions,
   onInspectMember,
-  onOpenExperiment,
   onOpenAgentSettings,
 }: {
   detail: SwarmDetail;
   starting: boolean;
   boardOpen: boolean;
+  questionsShown: boolean;
   onToggleBoard: () => void;
+  onToggleQuestions: () => void;
   onInspectMember: (member: SwarmMember) => void;
-  onOpenExperiment: (experimentId: string, runId?: string) => void;
   onOpenAgentSettings: () => void;
 }) {
   const workspace = useWorkspace();
   const { portalContainer } = useContext(WorkspaceDomContext);
   const { data: harnesses = EMPTY_HARNESSES } = useQuery(workspace.queries.getHarnessesQuery());
   const { swarm, members, posts, shownRuns } = detail;
-  const spend = detail.spend ?? { agentsUsd: detail.spentUsd, computeUsd: 0, agentsBilled: false, computeBilled: false };
+  const { spend } = detail;
 
   const [now, setNow] = useState(() => Date.now());
-  const [trackerOpen, setTrackerOpen] = useState(false);
-  const [queuedOpen, setQueuedOpen] = useState(false);
-  const [collapsedRuns, setCollapsedRuns] = useState<ReadonlySet<string>>(() => new Set());
   const [rosterOpen, setRosterOpen] = useState(false);
   const [timerOpen, setTimerOpen] = useState(false);
   const [resumeOpen, setResumeOpen] = useState(false);
@@ -100,59 +96,17 @@ export function SwarmDock({
     return () => window.clearInterval(timer);
   }, []);
 
-  const membersBySession = useMemo(() => new Map(members.map((item) => [item.sessionId, item])), [members]);
-
-  const activeShownRuns = useMemo<SwarmShownRun[]>(
-    () => shownRuns.filter((item) => !ENDED_RUN.includes(item.run.status) && (item.run.status !== "starting" || !item.run.waitingReason)),
-    [shownRuns],
-  );
-  const queuedShownRuns = useMemo<SwarmShownRun[]>(
-    () => shownRuns.filter((item) => item.run.status === "starting" && Boolean(item.run.waitingReason)),
-    [shownRuns],
-  );
-  const activeRunModels = useMemo(
-    () => activeShownRuns.map((item) => runModel({
-      item,
-      monitor: null,
-      monitorFailed: false,
-      shown: true,
-      agent: membersBySession.get(item.sessionId)?.name ?? "",
-      now,
-      nextRetryMs: null,
-    })),
-    [activeShownRuns, membersBySession, now],
-  );
-  const activeRunTitles = useMemo(
-    () => activeShownRuns.map((item) => item.experimentName || item.experimentSlug || item.run.experimentId),
-    [activeShownRuns],
-  );
-  const activeRunNamed = useMemo(() => shortLabels(activeRunTitles), [activeRunTitles]);
-  const activeRunSummary = useMemo(
-    () => summarize(activeRunModels, activeRunNamed, undefined, now, trackerOpen),
-    [activeRunModels, activeRunNamed, now, trackerOpen],
-  );
-
-  const activeRunsByMember = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const item of shownRuns) {
-      if (ENDED_RUN.includes(item.run.status)) continue;
-      const owner = membersBySession.get(item.sessionId);
-      if (owner) counts.set(owner.id, (counts.get(owner.id) ?? 0) + 1);
-    }
-    return counts;
-  }, [shownRuns, membersBySession]);
-
   const { workingCount, experimentingCount, idleCount } = useMemo(() => {
     let working = 0;
     let experimenting = 0;
     let idle = 0;
     for (const member of members) {
       if (member.busy) working += 1;
-      else if ((activeRunsByMember.get(member.id) ?? 0) > 0) experimenting += 1;
+      else if (member.activeRuns > 0) experimenting += 1;
       else idle += 1;
     }
     return { workingCount: working, experimentingCount: experimenting, idleCount: idle };
-  }, [members, activeRunsByMember]);
+  }, [members]);
 
   const rosterBreakdown = [
     workingCount > 0 ? m.swarm_working_count({ count: workingCount }) : null,
@@ -186,15 +140,20 @@ export function SwarmDock({
     return list;
   }, [members]);
 
-  const unreadCount = useMemo(
-    () => posts.filter((post) => post.id > swarm.userLastReadPostId && post.authorKind !== "user").length,
+  const unreadPings = useMemo(
+    () => posts.filter((post) => post.id > swarm.userLastReadPostId && (mentionsOperator(post) || isBreakthrough(post.meta))).length,
     [posts, swarm.userLastReadPostId],
+  );
+
+  const openOperatorQuestions = useMemo(
+    () => detail.questions.filter((q) => q.status === "open" && q.audience === "operator"),
+    [detail.questions],
   );
 
   const isRunning = swarm.status === "running";
   const remainingLabel = swarm.endsAt ? m.swarm_time_left({ time: formatRemainingMs(swarm.endsAt - now) }) : null;
 
-  async function runControl(action: "resume" | "stop" | "limits", options?: SwarmControlOptions) {
+  async function runControl(action: "resume" | "stop" | "limits", options?: Omit<ControlSwarmBody, "action">) {
     if (controlling) return;
     setControlling(true);
     setControlError(null);
@@ -220,92 +179,8 @@ export function SwarmDock({
     }
   }
 
-  function toggleRun(id: string) {
-    setCollapsedRuns((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }
-
   return (
     <div className="mb-1.5 flex flex-col gap-1.5">
-      {(activeShownRuns.length > 0 || queuedShownRuns.length > 0) && (
-        <div className="@container overflow-hidden rounded-lg border border-border bg-surface text-sm text-text">
-          {activeShownRuns.length > 0 && (
-            <>
-              <RunSummary
-                models={activeRunModels}
-                context={null}
-                parts={activeRunSummary.parts}
-                firstDone={activeRunSummary.firstDone}
-                open={trackerOpen}
-                onToggle={() => setTrackerOpen((v) => !v)}
-              />
-              {trackerOpen && (
-                <ul role="list" className="m-0 max-h-[35vh] list-none overflow-y-auto overscroll-y-contain p-0">
-                  {activeShownRuns.map((item, idx) => (
-                    <li key={item.run.id} className="border-t border-border-variant">
-                      <RunStrip
-                        model={activeRunModels[idx]}
-                        open={!collapsedRuns.has(item.run.id)}
-                        monitor={null}
-                        agent={membersBySession.get(item.sessionId)?.name ?? null}
-                        label={{ text: activeRunNamed.labels[idx], title: activeRunTitles[idx] }}
-                        onToggle={() => toggleRun(item.run.id)}
-                        onOpenRun={() => onOpenExperiment(item.run.experimentId, item.run.id)}
-                      />
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </>
-          )}
-
-          {queuedShownRuns.length > 0 && (
-            <div className={activeShownRuns.length > 0 ? "border-t border-border-variant" : undefined}>
-              <button
-                type="button"
-                aria-expanded={queuedOpen}
-                onClick={() => setQueuedOpen((v) => !v)}
-                className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-xs text-subtext transition-colors duration-120 ease-standard hover:bg-hover-subtle hover:text-text focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-focus"
-              >
-                <span className="inline-flex items-center gap-2">
-                  <span className="size-1.5 rounded-full bg-accent-amber" aria-hidden="true" />
-                  <span className="font-medium">{queuedRunsLabel(queuedShownRuns.length)}</span>
-                </span>
-                {queuedOpen ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
-              </button>
-              {queuedOpen && (
-                <ul className="m-0 flex list-none flex-col divide-y divide-border-variant border-t border-border-variant p-0">
-                  {queuedShownRuns.map((item) => {
-                    const owner = membersBySession.get(item.sessionId);
-                    return (
-                      <li key={item.run.id} className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => onOpenExperiment(item.run.experimentId, item.run.id)}
-                          className="flex min-w-0 cursor-pointer items-center gap-2 text-start hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-focus"
-                        >
-                          {owner && (
-                            <AgentShapeMark shape={asAgentShape(owner.shape)} size={11} className={memberToneClasses(owner.tone).toneClass} />
-                          )}
-                          <code className="truncate font-mono text-xs text-text">
-                            {item.experimentSlug || item.experimentName || item.run.experimentId}
-                          </code>
-                        </button>
-                        <span className="shrink-0 text-2xs text-muted">{owner ? `@${owner.name}` : item.run.status}</span>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
       <div className="@container">
       <div className="flex min-w-0 items-center gap-1">
         <Button
@@ -314,18 +189,52 @@ export function SwarmDock({
           variant="ghost"
           active={boardOpen}
           aria-pressed={boardOpen}
-          aria-label={unreadCount > 0 ? `${m.swarm_board_tab()} (${unreadCount})` : m.swarm_board_tab()}
+          aria-label={unreadPings > 0 ? m.swarm_board_tab_pings({ count: unreadPings }) : m.swarm_board_tab()}
           onClick={onToggleBoard}
           className={cn(PILL, "text-text")}
         >
           <SwarmIcon size={14} live={isRunning} className={isRunning ? "text-accent-teal" : "text-muted"} />
           <span>{m.swarm_board_tab()}</span>
-          {unreadCount > 0 && (
+          {unreadPings > 0 && (
             <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-accent-blue px-1 font-mono text-2xs font-semibold leading-none tabular-nums text-white">
-              {unreadCount > 99 ? "99+" : unreadCount}
+              {unreadPings > 99 ? "99+" : unreadPings}
             </span>
           )}
         </Button>
+
+        {openOperatorQuestions.length > 0 && (
+          <Button
+            type="button"
+            size="small"
+            variant={questionsShown ? "amber" : "ghost"}
+            active={questionsShown}
+            aria-pressed={questionsShown}
+            aria-label={questionsCountLabel(openOperatorQuestions.length)}
+            onClick={onToggleQuestions}
+            className={cn(
+              questionsShown
+                ? "h-7 gap-1.5 px-2 text-xs font-medium border-accent-amber/35 text-ink-amber"
+                : cn(PILL, "text-text"),
+            )}
+          >
+            {questionsShown ? (
+              <X size={13} className="shrink-0" aria-hidden="true" />
+            ) : (
+              <MessageCircleQuestion size={14} className="shrink-0 text-mark-amber" aria-hidden="true" />
+            )}
+            <span>{m.swarm_questions_tab()}</span>
+            <span
+              className={cn(
+                "inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 font-mono text-2xs font-semibold leading-none tabular-nums",
+                questionsShown
+                  ? "bg-background/80 text-ink-amber"
+                  : "bg-accent-amber-subtle text-ink-amber",
+              )}
+            >
+              {openOperatorQuestions.length > 99 ? "99+" : openOperatorQuestions.length}
+            </span>
+          </Button>
+        )}
 
         <span aria-hidden="true" className="mx-0.5 h-4 w-px shrink-0 bg-border-variant" />
 
@@ -350,7 +259,7 @@ export function SwarmDock({
                     const tones = memberToneClasses(member.tone);
                     const state = member.failing
                       ? "failing"
-                      : member.busy ? "working" : (activeRunsByMember.get(member.id) ?? 0) > 0 ? "experimenting" : "idle";
+                      : member.busy ? "working" : member.activeRuns > 0 ? "experimenting" : "idle";
                     const stateLabel = {
                       failing: m.swarm_state_failing(),
                       working: m.swarm_state_working(),

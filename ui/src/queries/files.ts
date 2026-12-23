@@ -5,6 +5,7 @@ import { isCommit } from "./invalidation";
 import { mutations } from "./mutations";
 import { queryOptions, type FetchQueryOptions } from "@tanstack/react-query";
 import type * as api from "../api";
+import type { ArtifactEntry } from "../api.gen";
 
 type ArtifactPreviewFile = Omit<api.ProjectFile, "root">;
 export type LoadedFile =
@@ -145,6 +146,7 @@ export function createFileQueries(client: WorkspaceClient, api: Api) {
                 ? "download"
                 : "text"
               : (metadata?.presentation ?? "download"),
+            version: body?.version,
           };
         };
         const fromCheckout = async (): Promise<api.ProjectFile | null> => {
@@ -209,7 +211,7 @@ export function createFileQueries(client: WorkspaceClient, api: Api) {
   };
 }
 
-function editArtifact(entries: api.ArtifactEntry[], path: string, edit: (entry: api.ArtifactEntry) => api.ArtifactEntry | null): api.ArtifactEntry[] {
+function editArtifact(entries: ArtifactEntry[], path: string, edit: (entry: ArtifactEntry) => ArtifactEntry | null): ArtifactEntry[] {
   return entries.flatMap((entry) => {
     if (entry.path === path) return edit(entry) ?? [];
     if (!entry.children || !path.startsWith(`${entry.path}/`)) return [entry];
@@ -217,7 +219,7 @@ function editArtifact(entries: api.ArtifactEntry[], path: string, edit: (entry: 
   });
 }
 
-function movedArtifact(entry: api.ArtifactEntry, from: string, to: string): api.ArtifactEntry {
+function movedArtifact(entry: ArtifactEntry, from: string, to: string): ArtifactEntry {
   const path = to + entry.path.slice(from.length);
   const children = entry.children?.map((child) => movedArtifact(child, from, to));
   return { ...entry, path, ...(children && { children }) };
@@ -247,7 +249,7 @@ export const mutManageArtifactFile = mutations.define({
   optimistic({ helpers, args: [ws, projectId, path, action] }) {
     if (action.action === "duplicate") return;
     const newName = action.action === "rename" ? action.newName : null;
-    const edit = (entry: api.ArtifactEntry) =>
+    const edit = (entry: ArtifactEntry) =>
       newName === null ? null : { ...movedArtifact(entry, path, renamedPath(path, newName)), name: newName };
     helpers(ws.queryClient).updateExisting(ws.queries.getArtifactsQuery(projectId), (artifacts) =>
       ({ ...artifacts, entries: editArtifact(artifacts.entries, path, edit) }));
@@ -292,6 +294,31 @@ export const mutSaveProjectFile = mutations.define({
       : loaded));
   },
   key: ({ args: [ws, projectId, sessionId, path] }) => [ws.identity, projectId, sessionId ?? "", path],
+  describe: "save the file",
+  describeResult: null,
+  refetchOnSuccess: false,
+});
+
+export const mutSaveArtifactFile = mutations.define({
+  id: "files/artifact-save",
+  mutate: (ws: Workspace, projectId: string, path: string, content: string, expectedVersion: string) =>
+    ws.api.saveArtifactFile(projectId, path, content, { expectedVersion }),
+  optimistic({ args: [ws, projectId, path, content], onSuccess }) {
+    onSuccess(({ version }) => {
+      ws.queryClient.setQueriesData<LoadedFile>({
+        queryKey: ws.workspaceKey("resolvedFile", projectId),
+        predicate: (query) => query.queryKey[7] === null,
+      }, (loaded) => loaded?.source === "artifact" && loaded.file.path === path
+        ? { ...loaded, file: { ...loaded.file, content, version } }
+        : loaded);
+      ws.queryClient.setQueryData<api.FileTextBody | null>(
+        ws.queries.getArtifactFileTextQuery(projectId, path).queryKey,
+        (body) => body ? { ...body, content, binary: false, truncated: false, version } : body,
+      );
+      void ws.queryClient.invalidateQueries({ queryKey: ws.queries.getArtifactsQuery(projectId).queryKey });
+    });
+  },
+  key: ({ args: [ws, projectId, path] }) => [ws.identity, projectId, "artifact", path],
   describe: "save the file",
   describeResult: null,
   refetchOnSuccess: false,

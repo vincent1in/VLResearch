@@ -1,6 +1,5 @@
 import type { AlphaXivFolder, ChatPart } from "../api";
 import { isParentUpdate } from "../chatRendering";
-import type { ProjectProposal } from "../components/NoProject";
 import { checklistLabel } from "../flavor/checklist"; // VLResearch
 import { autoDir, fmtNumber, ltr } from "../i18n";
 import type { OrxLitCall } from "../orxCommand";
@@ -38,11 +37,11 @@ export interface ToolActivity {
   runIds?: string[];
   experimentIds?: string[];
   spawnedSessionIds?: string[];
+  review?: boolean;
   runLabel?: (experiment: string) => string;
   runProgressLabel?: (experiment: string) => string;
   aside?: boolean;
   guide?: boolean;
-  projectProposal?: ProjectProposal;
 }
 
 export function inputString(input: Record<string, unknown>, ...keys: string[]): string | null {
@@ -384,10 +383,43 @@ const TOOL_ALIASES = new Map([
   ["web_search", "websearch"],
 ]);
 
+function formatVideoTimestamp(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = String(total % 60).padStart(2, "0");
+  return hours > 0 ? `${hours}:${String(minutes).padStart(2, "0")}:${secs}` : `${minutes}:${secs}`;
+}
+
+function videoToolActivity(name: string, input: Record<string, unknown>): ToolActivity | null {
+  if (!name.startsWith("video_understanding.")) return null;
+  const args = (typeof input.arguments === "object" && input.arguments !== null
+    ? input.arguments
+    : input) as Record<string, unknown>;
+  let detail = "";
+  if (name === "video_understanding.get_metadata") {
+    const rawPath = typeof args.path === "string" ? args.path : "";
+    detail = rawPath ? ltr(rawPath.split(/[/\\]/).pop() || rawPath) : "";
+  } else if (name === "video_understanding.video_view") {
+    const start = typeof args.start === "number" && Number.isFinite(args.start) ? args.start : null;
+    const end = typeof args.end === "number" && Number.isFinite(args.end) ? args.end : null;
+    if (start !== null && end !== null) detail = ltr(`${formatVideoTimestamp(start)}-${formatVideoTimestamp(end)}`);
+    else if (start !== null && start > 0) detail = ltr(`${formatVideoTimestamp(start)}+`);
+  }
+  return {
+    kind: "read",
+    icon: "film",
+    label: detail ? m.activity_inspected_video_range({ range: detail }) : m.activity_inspected_video(),
+    progressLabel: detail ? m.activity_inspecting_video_range({ range: detail }) : m.activity_inspecting_video(),
+  };
+}
+
 function otherActivity(tool: string, title: string | undefined, input: Record<string, unknown>, detail: string | null): ToolActivity {
   const mcp = /^mcp__(.+?)__(.+)$/.exec(tool) ?? /^([\w-]+):([\w.-]+)$/.exec(tool);
   if (mcp) {
     const [, server, name] = mcp;
+    const video = videoToolActivity(name, input);
+    if (video) return video;
     return {
       kind: "command",
       icon: "plug",
@@ -442,8 +474,8 @@ function shellActivity(part: ChatPart, input: Record<string, unknown>): ToolActi
   const background = input.run_in_background === true;
   if (!rawCommand && !commandArgv?.length) {
     const titled = part.state?.title ? withVariables(meaningfulCommand(part.state.title)) : "";
-    const orx = titled ? orxShellActivity({ command: titled, commandArgv: null, output, completed: part.state?.status === "completed", runIds: [], experimentIds: [], legacyIds: [] }) : null;
-    if (orx?.projectProposal || orx?.kind === "project") return orx;
+    const orx = titled ? orxShellActivity({ command: titled, commandArgv: null, output, runIds: [], experimentIds: [], legacyIds: [] }) : null;
+    if (orx?.kind === "project") return orx;
     return { kind: "command", icon: "terminal", label: m.chat_panel_ran_a_command(), progressLabel: m.activity_running_a_command() };
   }
   const script = shellBody(rawCommand ?? commandArgv?.join(" ") ?? "");
@@ -457,7 +489,6 @@ function shellActivity(part: ChatPart, input: Record<string, unknown>): ToolActi
     command,
     commandArgv,
     output,
-    completed: part.state?.status === "completed",
     runIds: normalizedTargetIds(inputStringArray(input, "runTargetIds")),
     experimentIds: normalizedTargetIds(inputStringArray(input, "experimentTargetIds")),
     legacyIds: normalizedTargetIds(inputStringArray(input, "targetIds")),
@@ -487,12 +518,15 @@ function orxToolActivity(tool: string, input: Record<string, unknown>, output: s
       const model = inputString(input, "model");
       const title = inputString(input, "title");
       const named = model ? ltr(model) : null;
-      const activity = title && named
+      const review = input.review === true;
+      const activity = review
+        ? chat("users", m.activity_started_progress_review(), m.activity_starting_progress_review())
+        : title && named
         ? chat("users", m.activity_delegated_to({ title: autoDir(title), model: named }), m.activity_delegating_to({ title: autoDir(title), model: named }))
         : named
           ? chat("users", m.activity_delegated_task_to({ model: named }), m.activity_delegating_task_to({ model: named }))
           : chat("users", m.chat_panel_delegated_a_task_to_a_new_agent(), m.activity_delegating());
-      return { ...activity, spawnedSessionIds: spawnedSessionIds(output) };
+      return { ...activity, spawnedSessionIds: spawnedSessionIds(output), review };
     }
     case "send":
       return chat("send", m.activity_messaged_chat(), m.activity_messaging_chat());

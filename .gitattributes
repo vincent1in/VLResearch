@@ -11,6 +11,9 @@
 *.pt binary
 *.pkl binary
 
+ui/src/api.gen.ts linguist-generated
+ui/src/api.schema.json linguist-generated
+src/commands/up/frozen.json linguist-generated
 # VLResearch: README.md is this distribution's own; upstream's README edits are
 # never merged into it. Needs `git config merge.ours.driver true` (the sync
 # script sets it).

@@ -63,6 +63,33 @@ test('an approval and a terminal in flight carry over to another executable with
   expect(answered, 'and was answered once, by the process that asked').toMatchObject([{ pid: asked[0]!.pid }])
 })
 
+test('Apply names a running sign-in and stops it only once the user agrees', async ({ page, launchOrx }) => {
+  const waitingSignIn = (root: string) => writeFileSync(path.join(root, 'bin', 'gh'), '#!/bin/sh\nread answer\n', { mode: 0o755 })
+  const orx = await launchOrx({ appWindow: true, seed: waitingSignIn })
+  await orx.onboard()
+  const project = await orx.createProject('sign-in')
+  writeFileSync(path.join(orx.config, 'update-check-unknown.json'), JSON.stringify({ checked_at: 0, latest: '999.0.0', installed_version: '999.0.0', installed_tag: 'v999.0.0' }))
+
+  const signIn = new (WebSocket as unknown as new (url: URL, options: { headers: Record<string, string> }) => WebSocket)(
+    new URL('/api/settings/commands/run?command=gh+auth+login', orx.url.replace('http', 'ws')),
+    { headers: { origin: orx.url } },
+  )
+  const closed = new Promise((resolve) => signIn.addEventListener('close', resolve))
+  await new Promise((resolve) => signIn.addEventListener('open', resolve))
+
+  const olderDashboard = await page.request.post(`${orx.url}/api/update/restart`, { headers: { origin: orx.url }, data: { stopAgents: true } })
+  expect(olderDashboard.status(), 'a dashboard that never showed the sign-in cannot stop it').toBe(409)
+  expect((await olderDashboard.json()).error).toBe("OpenResearch can't restart yet: `gh auth login` is still running in Settings. Try again once it finishes.")
+
+  await project.open(page)
+  await page.getByRole('button', { name: 'Apply', exact: true }).click()
+  const asking = page.getByRole('dialog', { name: 'Work is still running' })
+  await expect(asking).toContainText('Running gh auth login')
+  await asking.getByRole('button', { name: 'Apply', exact: true }).click()
+  await expect(page.getByRole('alertdialog', { name: 'Updating OpenResearch' })).toBeVisible()
+  await closed
+})
+
 test('a page restarting into an update keeps its overlay through the reload', async ({ page, launchOrx }) => {
   const orx = await launchOrx({ appWindow: true })
   await orx.onboard()
@@ -90,4 +117,70 @@ test('a page restarting into an update keeps its overlay through the reload', as
   await page.getByRole('button', { name: 'Close' }).click()
   await expect(unchanged).toBeHidden()
   await expect(restart).toBeVisible()
+})
+
+test('the stopped screen offers Update when self-updates are available and reports failures', async ({ page, launchOrx }) => {
+  const orx = await launchOrx({ appWindow: true })
+  await orx.onboard()
+  const project = await orx.createProject('stopped-update')
+  await page.addInitScript(() => {
+    const messages: string[] = []
+    const win = window as unknown as {
+      __ORX_DESKTOP__: boolean
+      __orxIpc: string[]
+      __orxRequestServerUpdate?: () => void
+      ipc: { postMessage: (msg: string) => void }
+    }
+    win.__ORX_DESKTOP__ = true
+    win.__orxIpc = messages
+    win.ipc = Object.freeze({
+      postMessage: (msg: string) => messages.push(msg),
+    })
+    Object.defineProperty(window, '__orxRequestServerUpdate', {
+      value: () => win.ipc.postMessage('server:update:signed'),
+      configurable: false,
+      writable: false,
+    })
+  })
+  await project.open(page)
+  await expect(page.getByRole('button', { name: 'Settings', exact: true })).toBeVisible()
+  await page.evaluate(() => {
+    window.dispatchEvent(
+      new CustomEvent('orx:server-stopped', {
+        detail: {
+          reason: '/tmp/store.db was written by a newer orx: it has migrations this version does not know (0005). Update orx, then start it again.',
+          log: 'exit status: 1',
+          canUpdate: true,
+          preferUpdate: true,
+        },
+      }),
+    )
+  })
+
+  const stopped = page.getByRole('alertdialog', { name: 'OpenResearch stopped' })
+  await expect(stopped).toBeVisible()
+  await expect(stopped).toContainText('was written by a newer orx')
+  const updateButton = stopped.getByRole('button', { name: 'Update', exact: true })
+  await expect(updateButton).toBeVisible()
+  await expect(updateButton).toBeFocused()
+  await expect(stopped.getByRole('button', { name: 'Restart', exact: true })).toBeVisible()
+  await expect(stopped.getByRole('button', { name: 'Quit', exact: true })).toBeVisible()
+
+  await updateButton.click()
+  const updating = page.getByRole('alertdialog', { name: 'Updating OpenResearch' })
+  await expect(updating).toBeVisible()
+  await expect(updating).toContainText('Downloading and installing…')
+  const posted = await page.evaluate(() => (window as unknown as { __orxIpc: string[] }).__orxIpc)
+  expect(posted).toContain('server:update:signed')
+
+  await page.evaluate(() => {
+    window.dispatchEvent(
+      new CustomEvent('orx:server-update-failed', {
+        detail: { error: 'OpenResearch 0.2.32 is already up to date on the stable channel.' },
+      }),
+    )
+  })
+  await expect(stopped).toBeVisible()
+  await expect(stopped).toContainText('already up to date on the stable channel')
+  await expect(stopped.getByRole('button', { name: 'Update', exact: true })).toBeVisible()
 })

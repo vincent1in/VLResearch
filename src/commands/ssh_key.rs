@@ -1,8 +1,8 @@
-use crate::client::{create_ssh_key, list_ssh_keys};
-use crate::config::Credentials;
-use crate::error::{anyhow, Result};
-use crate::local::ssh_identity::{self, fingerprint, key_comment};
-use crate::output::print_table;
+use account::credentials::Credentials;
+use account::openresearch::OpenResearch;
+use compute::ssh_identity::{self, fingerprint, key_comment};
+use system::error::{anyhow, Result};
+use system::output::print_table;
 
 pub(crate) const DEFAULT_KEY: &str = "~/.ssh/id_ed25519.pub";
 
@@ -10,7 +10,7 @@ const REGISTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20)
 
 pub(crate) async fn ensure_default_registered(creds: &Credentials) -> Result<bool> {
     tokio::time::timeout(REGISTER_TIMEOUT, async {
-        let ssh_dir = crate::config::home_dir()
+        let ssh_dir = system::paths::home_dir()
             .ok_or_else(|| anyhow!("Couldn't locate your home directory."))?
             .join(".ssh");
         let mut builder = std::fs::DirBuilder::new();
@@ -31,7 +31,7 @@ pub(crate) async fn ensure_default_registered(creds: &Credentials) -> Result<boo
         let _guard = lock
             .try_write()
             .map_err(|_| anyhow!("SSH key setup is already running. Try again shortly."))?;
-        let existing = list_ssh_keys(creds).await?;
+        let existing = OpenResearch::new(creds).ssh_keys().await?;
         let line = ensure_default_public_key(&ssh_dir).await?;
         let fp =
             fingerprint(&line).ok_or_else(|| anyhow!("{DEFAULT_KEY} isn't an SSH public key."))?;
@@ -42,7 +42,9 @@ pub(crate) async fn ensure_default_registered(creds: &Credentials) -> Result<boo
         {
             return Ok(false);
         }
-        create_ssh_key(creds, &device_name(&line), &line).await?;
+        OpenResearch::new(creds)
+            .create_ssh_key(&device_name(&line), &line)
+            .await?;
         Ok(true)
     })
     .await
@@ -64,7 +66,7 @@ async fn ensure_default_public_key(ssh_dir: &std::path::Path) -> Result<String> 
     let private = ssh_dir.join("id_ed25519");
     let public = ssh_dir.join("id_ed25519.pub");
     if !public.try_exists()? {
-        let mut command = crate::process::tokio_command("ssh-keygen");
+        let mut command = system::process::tokio_command("ssh-keygen");
         if private.try_exists()? {
             println!("Restoring the public-key file from the existing private key\u{2026}");
             command.args(["-y", "-P", "", "-f"]).arg(&private);
@@ -111,7 +113,7 @@ async fn ensure_default_public_key(ssh_dir: &std::path::Path) -> Result<String> 
 
 fn expand(path: &str) -> std::path::PathBuf {
     match path.strip_prefix("~/") {
-        Some(rest) => crate::config::home_dir()
+        Some(rest) => system::paths::home_dir()
             .map(|h| h.join(rest))
             .unwrap_or_else(|| path.into()),
         None => path.into(),
@@ -121,7 +123,7 @@ fn expand(path: &str) -> std::path::PathBuf {
 fn device_name(line: &str) -> String {
     key_comment(line)
         .or_else(|| {
-            crate::process::command("hostname")
+            system::process::command("hostname")
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
@@ -132,7 +134,7 @@ fn device_name(line: &str) -> String {
 }
 
 pub async fn add(path: Option<String>) -> Result<()> {
-    let creds = crate::error::require_credentials().await;
+    let creds = account::credentials::require_credentials().await?;
     match path {
         Some(path) => add_with_creds(&creds, path).await,
         None => {
@@ -174,7 +176,7 @@ async fn add_with_creds(creds: &Credentials, path: String) -> Result<()> {
     }
 
     let fp = fingerprint(line).ok_or_else(|| anyhow!("{shown} isn't an SSH public key."))?;
-    if let Ok(existing) = list_ssh_keys(creds).await {
+    if let Ok(existing) = OpenResearch::new(creds).ssh_keys().await {
         if let Some(dup) = existing
             .ssh_keys
             .iter()
@@ -189,8 +191,8 @@ async fn add_with_creds(creds: &Credentials, path: String) -> Result<()> {
     }
 
     let name = device_name(line);
-    let key = create_ssh_key(creds, &name, line).await.map_err(|err| {
-        if err.is::<crate::client::Unauthorized>() {
+    let key = OpenResearch::new(creds).create_ssh_key(&name, line).await.map_err(|err| {
+        if err.is::<account::openresearch::Unauthorized>() {
             anyhow!(
                 "The server wouldn't register a key with this token.\n  \
                  • It may predate `orx ssh-key add` — add the key to your OpenResearch account instead.\n  \
@@ -210,8 +212,8 @@ async fn add_with_creds(creds: &Credentials, path: String) -> Result<()> {
 }
 
 pub async fn list() -> Result<()> {
-    let creds = crate::error::require_credentials().await;
-    let keys = list_ssh_keys(&creds).await?.ssh_keys;
+    let creds = account::credentials::require_credentials().await?;
+    let keys = OpenResearch::new(&creds).ssh_keys().await?.ssh_keys;
     if keys.is_empty() {
         println!("No SSH keys registered. Add this computer's key:");
         println!("  orx ssh-key add {DEFAULT_KEY}");

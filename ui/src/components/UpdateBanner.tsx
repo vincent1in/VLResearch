@@ -1,14 +1,14 @@
 import { useWorkspace } from "../workspace";
 import { useQuery } from "@tanstack/react-query";
-import { useRouter } from "@tanstack/react-router";
 import { askBeforeRestarting, stoppedByRestart } from "../closeDialog";
+import { useMachines } from "../machineSelection";
 
 import { m } from "../paraglide/messages.js";
 import { ltr } from "../i18n";
 import { RefreshCw, X } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import type { Changes, UpdateStatus } from "../api";
+import { dashboardProtocol, type Changes, type UpdateStatus } from "../api.gen";
 import type { Workspace } from "../workspace";
 import { getLocale } from "../paraglide/runtime.js";
 import { mutRestartApp } from "../queries/settings";
@@ -62,7 +62,7 @@ export function useRestartApp(status: UpdateStatus | null): RestartState {
   const workspace = useWorkspace();
   const { getUpdateStatusQuery, getPendingWorkQuery } = workspace.queries;
   const { isCurrentScope, queryClient, dialogs } = workspace;
-  const router = useRouter();
+  const machines = useMachines();
 
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -83,11 +83,11 @@ export function useRestartApp(status: UpdateStatus | null): RestartState {
     asking.current = true;
     void (async () => {
       const work = await queryClient.fetchQuery({ ...getPendingWorkQuery(), staleTime: 0 }).catch(() => null);
-      const agents = stoppedByRestart(work?.agents ?? []);
-      const open = (href: string) => void router.navigate({ href });
-      const agreed = agents.length === 0 || (await askBeforeRestarting(dialogs, agents, { machine: workspace, open }));
+      const machine = machines.machines.find((entry) => entry.workspace === workspace)?.id ?? "local";
+      const open = (href: string) => void machines.open(machine, href);
+      const stops = work ? await askBeforeRestarting(dialogs, stoppedByRestart(work), { machine: workspace, open }) : { agents: [], sessions: [] };
       asking.current = false;
-      if (!agreed || retired()) return;
+      if (!stops || retired()) return;
 
       setRestarting(true);
       setError(null);
@@ -108,7 +108,8 @@ export function useRestartApp(status: UpdateStatus | null): RestartState {
       const isStopped = () => stopped;
       const done = () => stopped || retired();
       try {
-        await mutRestartApp.runAsHeadlessPromise(workspace, work !== null, {});
+        const stop = { stopAgents: stops.agents.length > 0, stopSessions: stops.sessions.length > 0 };
+        await mutRestartApp.runAsHeadlessPromise(workspace, stop, {});
         if (done()) return;
         const deadline = Date.now() + RESTART_TIMEOUT_MS;
         while (Date.now() < deadline) {
@@ -138,6 +139,8 @@ export function useRestartApp(status: UpdateStatus | null): RestartState {
 
 const versionLabel = (version: string) => ltr(/^\d/.test(version) ? `v${version}` : version);
 
+const PROTOCOL_RELOAD = "orx:protocol-reload";
+
 export function UpdateHandoff({ workspace }: { workspace: Workspace }) {
   const { data: status } = useQuery(workspace.queries.getUpdateStatusQuery());
   const build = useRef<string | null>(null);
@@ -145,6 +148,11 @@ export function UpdateHandoff({ workspace }: { workspace: Workspace }) {
 
   useEffect(() => {
     if (!status) return;
+    if (status.dashboardProtocol !== dashboardProtocol && sessionStorage.getItem(PROTOCOL_RELOAD) !== status.instance) {
+      sessionStorage.setItem(PROTOCOL_RELOAD, status.instance);
+      window.location.reload();
+      return;
+    }
     if (build.current === null) {
       build.current = status.build;
       const overlay = window.orxUpdateOverlay;
@@ -189,39 +197,67 @@ const STARTING_POLL_MS = 500;
 interface ServerStop {
   reason: string | null;
   log: string;
+  canUpdate?: boolean;
+  preferUpdate?: boolean;
+}
+
+interface StoppedState {
+  log: string;
+  canUpdate: boolean;
+  preferUpdate: boolean;
+  actions: HTMLElement;
+  details: HTMLElement;
 }
 
 export function ServerStopped({ workspace }: { workspace: Workspace }) {
-  const [stopped, setStopped] = useState<{ log: string; actions: HTMLElement; details: HTMLElement } | null>(null);
+  const [stopped, setStopped] = useState<StoppedState | null>(null);
+  const lastStop = useRef<{ log: string; canUpdate: boolean; preferUpdate: boolean } | null>(null);
   const attempt = useRef(0);
 
   useEffect(() => {
-    const onStopped = (event: Event) => {
+    const showStopped = (body: string, meta: { log: string; canUpdate: boolean; preferUpdate: boolean }) => {
       const overlay = window.orxUpdateOverlay;
-      if (!overlay) return;
-      const stop = (event as CustomEvent<ServerStop | null>).detail;
+      if (!overlay) return false;
       attempt.current += 1;
-      overlay.show({ title: m.server_stopped_title(), body: stop?.reason || m.server_stopped_body(), busy: false });
+      overlay.show({ title: m.server_stopped_title(), body, busy: false });
       const actions = overlay.actions();
       const details = overlay.details();
-      if (!actions || !details) return;
-      setStopped({ log: stop?.log ?? "", actions, details });
-      window.ipc?.postMessage("server:asking");
+      if (!actions || !details) return false;
+      lastStop.current = meta;
+      setStopped({ ...meta, actions, details });
+      return true;
+    };
+    const onStopped = (event: Event) => {
+      const stop = (event as CustomEvent<ServerStop | null>).detail;
+      const meta = {
+        log: stop?.log ?? "",
+        canUpdate: Boolean(stop?.canUpdate),
+        preferUpdate: Boolean(stop?.canUpdate && stop.preferUpdate),
+      };
+      if (showStopped(stop?.reason || m.server_stopped_body(), meta)) {
+        window.ipc?.postMessage("server:asking");
+      }
+    };
+    const onUpdateFailed = (event: Event) => {
+      const { detail } = event as CustomEvent<{ error?: string } | null>;
+      const meta = lastStop.current ?? { log: "", canUpdate: true, preferUpdate: false };
+      showStopped(detail?.error || m.server_stopped_body(), meta);
     };
     window.addEventListener("orx:server-stopped", onStopped);
-    return () => window.removeEventListener("orx:server-stopped", onStopped);
+    window.addEventListener("orx:server-update-failed", onUpdateFailed);
+    return () => {
+      window.removeEventListener("orx:server-stopped", onStopped);
+      window.removeEventListener("orx:server-update-failed", onUpdateFailed);
+    };
   }, []);
 
   if (!stopped) return null;
-  const restart = () => {
-    const current = ++attempt.current;
-    setStopped(null);
-    window.orxUpdateOverlay?.show({ title: m.server_starting_title(), body: m.server_starting_body(), busy: true });
-    window.ipc?.postMessage("server:start");
+  const pollUntilReady = (current: number) => {
     void (async () => {
       const options = { ...workspace.queries.getUpdateStatusQuery(), staleTime: 0, retry: false };
       while (attempt.current === current) {
         await new Promise((resolve) => setTimeout(resolve, STARTING_POLL_MS));
+        if (attempt.current !== current) return;
         if (await workspace.queryClient.fetchQuery(options).catch(() => null)) {
           window.location.reload();
           return;
@@ -229,6 +265,34 @@ export function ServerStopped({ workspace }: { workspace: Workspace }) {
       }
     })();
   };
+  const restart = () => {
+    const current = ++attempt.current;
+    setStopped(null);
+    window.orxUpdateOverlay?.show({ title: m.server_starting_title(), body: m.server_starting_body(), busy: true });
+    window.ipc?.postMessage("server:start");
+    pollUntilReady(current);
+  };
+  const update = () => {
+    const current = ++attempt.current;
+    setStopped(null);
+    window.orxUpdateOverlay?.show({ title: m.update_overlay_applying_title(), body: m.server_updating_body(), busy: true });
+    if (typeof window.__orxRequestServerUpdate === "function") {
+      window.__orxRequestServerUpdate();
+    } else {
+      window.ipc?.postMessage("server:update");
+    }
+    pollUntilReady(current);
+  };
+  const updateButton = stopped.canUpdate ? (
+    <Button type="button" variant={stopped.preferUpdate ? "primary" : "default"} autoFocus={stopped.preferUpdate} onClick={update}>
+      {m.server_stopped_update()}
+    </Button>
+  ) : null;
+  const restartButton = (
+    <Button type="button" variant={stopped.preferUpdate ? "default" : "primary"} autoFocus={!stopped.preferUpdate} onClick={restart}>
+      {m.server_stopped_restart()}
+    </Button>
+  );
   return (
     <>
       {stopped.log && createPortal(
@@ -247,7 +311,17 @@ export function ServerStopped({ workspace }: { workspace: Workspace }) {
       {createPortal(
         <EscapeScope onEscape={() => {}}>
           <Button type="button" onClick={() => window.ipc?.postMessage("app:quit")}>{m.server_stopped_quit()}</Button>
-          <Button type="button" variant="primary" autoFocus onClick={restart}>{m.server_stopped_restart()}</Button>
+          {stopped.preferUpdate ? (
+            <>
+              {restartButton}
+              {updateButton}
+            </>
+          ) : (
+            <>
+              {updateButton}
+              {restartButton}
+            </>
+          )}
         </EscapeScope>,
         stopped.actions,
       )}
@@ -276,7 +350,7 @@ export function UpdateBanner({ status, hasSidebar = false }: { status: UpdateSta
 
   // `installedVersion`, not `latest`: a release can land between the install and
   // the restart, and the banner must name what is actually on disk.
-  const version = status?.restartRequired ? status.installedVersion : null;
+  const version = status?.restartRequired ? status.installedVersion ?? null : null;
   const { restarting, error, restart } = useRestartApp(status);
   const onScreen = shown !== null && dismissed !== shown;
   if (version !== shown && (!version || !held || onScreen)) setShown(version);

@@ -1,81 +1,146 @@
 use tokio::sync::broadcast::error::RecvError;
 
 use super::*;
-use crate::local::harness::codex::{AccountError, ResetOutcome};
-use crate::local::usage::{ChatSpend, Reader, Sweep, UsageReport, PLANS};
+use agents::usage::{PlanUsage, Reader, Sweep, PLANS};
 
 const SIGN_IN_CHECK: Duration = Duration::from_secs(120);
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct UsageReport {
+    #[schemars(schema_with = "system::schema::nullable::<Vec<PlanUsage>>")]
+    plans: Option<Vec<PlanUsage>>,
+    days: Vec<String>,
+    agents: Vec<::runs::spend::AgentSpend>,
+    compute: Vec<::runs::spend::BackendSpend>,
+    limits: Vec<chats::commands::UsageLimit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat: Option<ChatSpend>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ChatSpend {
+    agent: Vec<system::usage::Cost>,
+    #[schemars(schema_with = "system::schema::nullable::<::runs::spend::ChatCompute>")]
+    compute: Option<::runs::spend::ChatCompute>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 pub(super) struct UsageQuery {
     chat: Option<String>,
 }
 
-pub(super) async fn usage(state: State<AppState>, query: Query<UsageQuery>) -> ApiResult {
-    report(state, query, false).await
+pub(super) struct GetUsage;
+
+impl command::Command for GetUsage {
+    const NAME: &'static str = "usage.get";
+    const METHOD: Option<Method> = Some(Method::GET);
+    const PATH: &'static str = "/api/usage";
+    type Path = ();
+    type Input = UsageQuery;
+    type Output = UsageReport;
+    type Error = ApiError;
+    type Cx = super::command::Cx;
+
+    async fn handle(
+        cx: command::Cx,
+        (): (),
+        query: UsageQuery,
+    ) -> std::result::Result<UsageReport, ApiError> {
+        report(cx.state, query, false).await
+    }
 }
 
-pub(super) async fn refresh(state: State<AppState>, query: Query<UsageQuery>) -> ApiResult {
-    report(state, query, true).await
+pub(super) struct RefreshUsage;
+
+impl command::Command for RefreshUsage {
+    const NAME: &'static str = "usage.refresh";
+    const METHOD: Option<Method> = Some(Method::POST);
+    const PATH: &'static str = "/api/usage/refresh";
+    const QUERY: bool = true;
+    type Path = ();
+    type Input = UsageQuery;
+    type Output = UsageReport;
+    type Error = ApiError;
+    type Cx = super::command::Cx;
+
+    async fn handle(
+        cx: command::Cx,
+        (): (),
+        query: UsageQuery,
+    ) -> std::result::Result<UsageReport, ApiError> {
+        report(cx.state, query, true).await
+    }
 }
 
 async fn report(
-    State(state): State<AppState>,
-    Query(query): Query<UsageQuery>,
+    state: Server,
+    query: UsageQuery,
     force: bool,
-) -> ApiResult {
+) -> std::result::Result<UsageReport, ApiError> {
     if let Some(sweep) = PLANS.begin_sweep(std::time::Instant::now(), force) {
         tokio::spawn(read_plans(state.clone(), force, sweep));
     }
 
     let plans = PLANS.report();
-    let now = crate::store::now_ms();
+    let now = system::now_ms();
     let report = tokio::task::spawn_blocking(move || -> Result<UsageReport> {
         let store = Store::open()?;
         let chat = query
             .chat
             .map(|id| -> Result<ChatSpend> {
                 Ok(ChatSpend {
-                    agent: store.chat_cost(&id)?,
-                    compute: local::spend::chat_compute(&store, &id, now)?,
+                    agent: turns::Turns::chat_cost(&store, &id)?,
+                    compute: ::runs::spend::chat_compute(&store, &id, now)?,
                 })
             })
             .transpose()?;
-        let week = local::spend::seven_days(&store, now, plans.as_deref())?;
+        let week = ::runs::spend::seven_days(crate::OWNERS, &store, now, plans.as_deref())?;
         Ok(UsageReport {
             plans,
+            days: week.days,
+            agents: week.agents,
+            compute: week.compute,
+            limits: chats::Chats::usage_limits(&store)?,
             chat,
-            limits: store.usage_limits()?,
-            ..week
         })
     })
     .await
     .map_err(|error| anyhow!("Reading usage stopped: {error}"))??;
-    Ok(Json(json!(report)))
+    Ok(report)
 }
 
-async fn read_plans(state: AppState, force: bool, sweep: Sweep<'static>) {
+async fn read_plans(state: Server, force: bool, sweep: Sweep<'static>) {
     PLANS.sync(readers(&state).await);
-    PLANS
-        .read(
-            PLANS.claim(None, std::time::Instant::now(), force),
-            &state.chat.codex,
-        )
-        .await;
+    let started = std::time::Instant::now();
+    let readers = PLANS.claim(None, started, force);
+    let plans = PLANS.read(readers).await;
+    for plan in plans {
+        if let Err(error) = state.chat.usage_limit(chats::LimitChange::Reconcile {
+            plan: &plan,
+            started,
+        }) {
+            eprintln!(
+                "orx up: could not reconcile {}'s usage limit: {error:#}",
+                plan.harness
+            );
+        }
+    }
     drop(sweep);
-    state.chat.emit_event("usage.changed", json!({}));
+    state.events.emit(UiEvent::UsageChanged {});
 }
 
-async fn readers(state: &AppState) -> Vec<Reader> {
-    let mut events = state.chat.subscribe();
+async fn readers(state: &Server) -> Vec<Reader> {
+    let mut events = state.events.subscribe();
     let deadline = tokio::time::Instant::now() + SIGN_IN_CHECK;
     let query = HarnessQuery::default();
-    let mut payload = harnesses_payload(state, &query).await;
+    let mut payload = state.harnesses.payload(&query).await;
     while payload_is_provisional(&payload) {
         let checked = async {
             loop {
                 match events.recv().await {
-                    Ok(("harness.catalog", _)) | Err(RecvError::Lagged(_)) => return true,
+                    Ok(UiEvent::HarnessCatalog {}) | Err(RecvError::Lagged(_)) => return true,
                     Ok(_) => {}
                     Err(RecvError::Closed) => return false,
                 }
@@ -84,9 +149,9 @@ async fn readers(state: &AppState) -> Vec<Reader> {
         if tokio::time::timeout_at(deadline, checked).await != Ok(true) {
             break;
         }
-        payload = harnesses_payload(state, &query).await;
+        payload = state.harnesses.payload(&query).await;
     }
-    let hidden = match Store::open().and_then(|store| store.ui_state()) {
+    let hidden = match Store::open().and_then(|store| account::ui_state(&store)) {
         Ok(ui) => ui.hidden_agents,
         Err(error) => {
             eprintln!(
@@ -98,75 +163,51 @@ async fn readers(state: &AppState) -> Vec<Reader> {
     let entries = payload["harnesses"].as_array_mut().into_iter().flatten();
     entries
         .filter_map(|entry| {
-            entry["off"] = json!(local::model_routes::turned_off(entry, &hidden));
-            Reader::from_entry(entry)
+            entry["off"] = json!(agents::models::routes::turned_off(entry, &hidden));
+            agents::usage::reader(entry)
         })
         .collect()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct ResetRequest {
+pub(super) struct ClearLimitRequest {
+    model: Option<String>,
+    #[schemars(with = "String")]
+    harness: agents::Harness,
     profile: Option<String>,
-    credit_id: Option<String>,
-    attempt: String,
 }
 
-pub(super) async fn reset(
-    State(state): State<AppState>,
-    Json(request): Json<ResetRequest>,
-) -> ApiResult {
-    if request.attempt.trim().is_empty() {
-        return Err(bad_request("A reset needs an attempt key."));
-    }
-    let profile = request.profile.as_deref();
-    let Some(reader) = PLANS.reader("codex", profile) else {
-        return Err(ApiError(
-            StatusCode::NOT_FOUND,
-            "This Codex account isn't signed in on this machine anymore.".into(),
-        ));
-    };
-    let home = reader.home()?;
-    let consumed = local::harness::codex::consume_reset(
-        &state.chat.codex,
-        profile,
-        &reader.bin,
-        home.as_deref(),
-        request.credit_id.as_deref(),
-        &request.attempt,
-    )
-    .await;
+pub(super) struct ClearUsageLimit;
 
-    let claimed = PLANS.claim(Some(("codex", profile)), std::time::Instant::now(), true);
-    PLANS.read(claimed, &state.chat.codex).await;
-    state.chat.emit_event("usage.changed", json!({}));
+impl command::Command for ClearUsageLimit {
+    const NAME: &'static str = "usage.limit.clear";
+    const METHOD: Option<Method> = Some(Method::POST);
+    const PATH: &'static str = "/api/usage/limit/clear";
+    type Path = ();
+    type Input = ClearLimitRequest;
+    type Output = Acknowledged;
+    type Error = ApiError;
+    type Cx = super::command::Cx;
 
-    let outcome = consumed.map_err(|error| match error {
-        AccountError::Unsupported => ApiError(
-            StatusCode::CONFLICT,
-            match &reader.version {
-                Some(version) => {
-                    format!("Codex {version} can't use resets. Update Codex, then try again.")
-                }
-                None => {
-                    "This version of Codex can't use resets. Update Codex, then try again.".into()
-                }
-            },
-        ),
-        AccountError::Rejected(message) => ApiError(
-            StatusCode::BAD_GATEWAY,
-            format!("Codex couldn't use the reset: {message}"),
-        ),
-        AccountError::Unanswered(message) => ApiError(
-            StatusCode::BAD_GATEWAY,
-            format!("{message} Try again; it won't use a second reset."),
-        ),
-    })?;
-    if matches!(
-        outcome,
-        ResetOutcome::Reset | ResetOutcome::NothingToReset | ResetOutcome::AlreadyRedeemed
-    ) {
-        state.chat.lift_usage_limit(("codex", profile));
+    async fn handle(
+        cx: command::Cx,
+        (): (),
+        request: ClearLimitRequest,
+    ) -> std::result::Result<Acknowledged, ApiError> {
+        let state = cx.state;
+        state
+            .chat
+            .usage_limit(chats::LimitChange::Clear {
+                account: (&request.harness, request.profile.as_deref()),
+                model: request.model.as_deref(),
+            })
+            .map_err(|error| {
+                anyhow!(
+                    "Could not clear {}'s usage limit: {error:#}",
+                    request.harness
+                )
+            })?;
+        Ok(Acknowledged { ok: true })
     }
-    Ok(Json(json!({ "outcome": outcome })))
 }

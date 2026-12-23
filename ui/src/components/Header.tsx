@@ -32,7 +32,7 @@ export function SidebarToggle({ open, onClick, className }: { open: boolean; onC
 
 export function RailHeader({ onCollapse }: { onCollapse?: () => void }) {
   return (
-    <div className="rail-brand mac-titlebar-spacer flex h-12 shrink-0 items-center gap-1.5 ps-2.5 pe-2 max-md:ps-1 mac-titlebar:h-titlebar mac-titlebar:ps-[calc(var(--spacing-titlebar-toggle)+2.375rem)]">
+    <div className="rail-brand mac-titlebar-spacer flex h-12 shrink-0 items-center gap-1.5 ps-2.5 pe-2 max-md:ps-1 mac-titlebar:h-titlebar mac-titlebar:-mb-1 mac-titlebar:ps-[calc(var(--spacing-titlebar-toggle)+2.375rem)]">
       {/* The macOS app keeps one toggle beside the traffic lights for both states. */}
       {onCollapse && <SidebarToggle open onClick={onCollapse} className="mac-titlebar:hidden" />}
       <Brand />
@@ -77,7 +77,7 @@ function Brand() {
       : status.selfUpdates ? { label: checking ? m.chat_working() : status.updateAvailable ? m.settings_update_now() : m.settings_check_now(), run: check }
         : null;
   const currentTag = status && !canary && !dev ? `v${status.current}` : null;
-  const changes = status && (status.updateAvailable || status.restartRequired) ? describeChanges(status.changes) : null;
+  const changes = status && (status.updateAvailable || status.restartRequired) ? describeChanges(status.changes ?? null) : null;
   const shownError = restart.error ? m.update_banner_restart_failed({ error: restart.error }) : error;
 
   return (

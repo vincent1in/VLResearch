@@ -2,7 +2,7 @@
 
 import { execFileSync, spawn, spawnSync, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, constants, copyFileSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, copyFileSync, cpSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -16,6 +16,8 @@ const SCRIPT = fileURLToPath(import.meta.url)
 const ROOT = path.dirname(SCRIPT)
 const DEV = path.join(ROOT, '.dev')
 const LIVE = path.join(DEV, 'live')
+const CONFIG = path.join('config', 'openresearch')
+const REMOTES = path.join(DEV, 'remotes')
 const STATES = path.join(DEV, 'states')
 const WINDOWS = process.platform === 'win32'
 const EXE = WINDOWS ? '.exe' : ''
@@ -68,6 +70,7 @@ const USAGE = `Usage:
   node dev.ts status [--json]
   node dev.ts logs [api|web|app|build] [-n LINES]
   node dev.ts restart | stop
+  node dev.ts remote SSH_HOST [--root /absolute/path]
   node dev.ts save NAME
 
 Each worktree has one dev server: the backend and Vite, with data in .dev/live. It runs in the
@@ -78,16 +81,26 @@ URLs, and exits. desktop also opens the app window. restart rebuilds the backend
 The first run starts with onboarding done. A state flag replaces .dev/live, keeping the old one
 as .dev/states/previous:
   --onboarding   start empty, at onboarding
-  --copy         copy your installed app's database, run logs and run signals
-  --state NAME   load a state saved with \`save NAME\``
+  --copy         copy your installed app's database, run logs, run signals and synced environment (including credentials)
+  --state NAME   load a state saved with \`save NAME\`
+
+For real-machine testing, build the dashboard with pnpm --dir ui build if ui/dist is missing.
+Run node dev.ts remote SSH_HOST, then node dev.ts. In the web
+dashboard choose Machines → Connect to remote and enter the same SSH host (an alias or
+user@host:port). The Linux build uses Zig and cargo-zigbuild and lives under
+~/.orx-dev/<worktree>-<hash> unless --root names another dedicated directory.
+Run the remote command again after Rust changes to replace the binary and restart the
+isolated host. Run node dev.ts restart to rebuild the laptop side of a running dev server.`
 
 const env = {
   ...process.env,
   ORX_DATA_DIR: path.join(LIVE, 'data'),
   XDG_CONFIG_HOME: path.join(LIVE, 'config'),
+  ORX_CONFIG_DIR: path.join(LIVE, CONFIG),
   // Settings every checkout shares, such as where bug reports go.
   ORX_SHARED_CONFIG_DIR: path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'openresearch'),
   ORX_CACHE_DIR: path.join(DEV, 'cache'),
+  ORX_DEV_REMOTES: REMOTES,
 }
 
 const SOURCES = ['api', 'web', 'app', 'build'] as const
@@ -99,6 +112,7 @@ type Options =
   | { command: 'status'; json: boolean }
   | { command: 'logs'; source: Source | null; lines: number }
   | { command: 'restart' | 'stop' }
+  | { command: 'remote'; host: string; root?: string }
   | { command: 'run'; desktop: boolean; seed: Seed | null }
 type Ports = { ui: number; backend: number }
 type Owner = { pid: number; ppid: number; command: string }
@@ -150,6 +164,14 @@ export function parseArgs(argv: string[]): Options {
   if (command === 'restart' || command === 'stop') {
     noArguments()
     return { command }
+  }
+  if (command === 'remote') {
+    const [host, flag, root] = rest
+    if (!host || !/^[\w@.:[\]-]+$/.test(host) || host.startsWith('-') ||
+        (rest.length !== 1 && (rest.length !== 3 || flag !== '--root' || !root?.startsWith('/') || /[:\r\n]/.test(root)))) {
+      throw new Error('Usage: node dev.ts remote SSH_HOST [--root /absolute/path]')
+    }
+    return { command, host, root }
   }
 
   const desktop = command === 'desktop'
@@ -283,32 +305,6 @@ function installedDataDir() {
   return path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'openresearch')
 }
 
-/** A run's detached `orx supervise` keeps writing into the live state, so loading another would move it out from under the run. */
-function refuseWhileRunsAreSupervised() {
-  const runLogs = path.join(env.ORX_DATA_DIR, 'run-logs')
-  const locks = existsSync(runLogs) ? readdirSync(runLogs).filter((name) => name.endsWith('.supervisor.lock')) : []
-  if (!locks.length) return
-
-  if (WINDOWS) {
-    // No lsof: a file another process holds open refuses an open that shares nothing.
-    // libuv's UV_FS_O_EXLOCK, which Node does not export.
-    const exclusive = 0x10000000
-    const held = locks.filter((name) => {
-      try {
-        closeSync(openSync(path.join(runLogs, name), constants.O_RDONLY | exclusive))
-        return false
-      } catch {
-        return true
-      }
-    })
-    if (held.length) throw new Error(`An experiment is still running (a process holds ${held.join(', ')}); cancel it or let it finish, then load again`)
-    return
-  }
-  const holders = spawnSync('lsof', ['-t', ...locks.map((name) => path.join(runLogs, name))], { encoding: 'utf8' })
-  const pids = (holders.stdout ?? '').split('\n').filter(Boolean)
-  if (pids.length) throw new Error(`An experiment is still running (orx supervise, pid ${pids.join(', ')}); cancel it or let it finish, then load again`)
-}
-
 async function replaceLive(seed: Seed) {
   const next = `${LIVE}.next`
   rmSync(next, { recursive: true, force: true })
@@ -327,11 +323,19 @@ async function replaceLive(seed: Seed) {
 
   if (seed.kind === 'copy') {
     const source = installedDataDir()
-    if (!existsSync(path.join(source, 'orx.db'))) throw new Error(`No database at ${source}`)
-    await backupDatabase(path.join(source, 'orx.db'), path.join(next, 'data', 'orx.db'))
+    const database = ['store.db', 'orx.db'].find((name) => existsSync(path.join(source, name)))
+    if (!database) throw new Error(`No database at ${source}`)
+    await backupDatabase(path.join(source, database), path.join(next, 'data', database))
     for (const runData of ['run-logs', 'run-signals']) {
       const from = path.join(source, runData)
       if (existsSync(from)) await copyState(from, path.join(next, 'data', runData))
+    }
+
+    const syncedEnv = path.join(os.homedir(), '.openresearch', 'env')
+    if (statSync(syncedEnv, { throwIfNoEntry: false })) {
+      const config = path.join(next, CONFIG)
+      mkdirSync(config)
+      writeFileSync(path.join(config, 'env'), readFileSync(syncedEnv), { mode: 0o600 })
     }
   }
 
@@ -466,6 +470,126 @@ async function build() {
     rmSync(host, { force: true })
     copyFileSync(path.join(target, 'debug', 'orx-host'), host, constants.COPYFILE_FICLONE)
   }
+}
+
+async function installDevRemote(host: string, requestedRoot?: string) {
+  const targetProbe = spawnSync('cargo', ['zigbuild', '--help'], { stdio: 'ignore' })
+  if (targetProbe.status !== 0) throw new Error('Install cargo-zigbuild with cargo install cargo-zigbuild --version 0.23.4 --locked')
+  if (spawnSync('zig', ['version'], { stdio: 'ignore' }).status !== 0) throw new Error('Put Zig on PATH to build for Linux')
+  if (!existsSync(path.join(ROOT, 'ui', 'dist', 'index.html'))) throw new Error('Build the dashboard with pnpm --dir ui build before cross-building')
+
+  const endpoint = host.match(/^((?:[^:]+@)?(?:\[[^\]]+\]|[^:]+)):(\d+)$/)
+  const destination = endpoint?.[1] ?? host
+  const sshArgs = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15']
+  if (endpoint) sshArgs.push('-p', endpoint[2])
+
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
+  const ssh = (script: string, input: 'ignore' | number = 'ignore') => {
+    const result = spawnSync('ssh', [...sshArgs, '--', destination, `sh -c ${quote(script)}`], { encoding: 'utf8', stdio: [input, 'pipe', 'inherit'] })
+    if (result.error) throw new Error(`Could not run SSH for ${host}: ${result.error.message}`)
+    if (result.status !== 0) throw new Error(`SSH to ${host} failed (${result.signal ?? `exit ${result.status}`})`)
+    return result.stdout
+  }
+  const platformMarker = 'ORX_DEV_TARGET='
+  const probe = ssh(`printf '${platformMarker}%s %s %s\\n' "$(uname -s)" "$(uname -m)" "$(id -un)"`)
+  const targetLine = probe.split('\n').find((line) => line.startsWith(platformMarker))
+  if (!targetLine) throw new Error(`Could not determine the target platform on ${host}`)
+  const [platform, arch, user] = targetLine.slice(platformMarker.length).split(' ')
+  if (platform !== 'Linux' || !['x86_64', 'aarch64'].includes(arch) || !user) {
+    throw new Error(`Unsupported remote platform on ${host}: ${platform} ${arch}`)
+  }
+
+  const target = `${arch}-unknown-linux-musl`
+  const build = spawnSync('cargo', ['zigbuild', '--release', '--locked', '--bin', 'orx', '--target', target], { cwd: ROOT, stdio: 'inherit' })
+  if (build.error) throw build.error
+  if (build.status !== 0) throw new Error(`Cross-build for ${target} failed`)
+
+  const binary = path.resolve(process.env.CARGO_TARGET_DIR || path.join(ROOT, 'target'), target, 'release', 'orx')
+  const hash = createHash('sha256')
+  for await (const chunk of createReadStream(binary)) hash.update(chunk)
+  const digest = hash.digest('hex')
+  const owner = WORKTREE_HASH.toString('hex')
+  const defaultRoot = `"$HOME"/.orx-dev/${LABEL}-${owner.slice(0, 8)}`
+  const fd = openSync(binary, 'r')
+  let output: string
+  try {
+    output = ssh(String.raw`set -e
+umask 077
+root=$(realpath -m -- ${requestedRoot ? quote(requestedRoot) : defaultRoot})
+for installed in "$HOME/.cargo" "$HOME/.openresearch" "$HOME/.local/share/openresearch" "$HOME/.cache/openresearch" "$HOME/.config/openresearch" \
+    "$CARGO_HOME" "$ORX_DATA_DIR" "$ORX_CACHE_DIR" "$ORX_CONFIG_DIR" \
+    "${'$'}{XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/openresearch}" "${'$'}{XDG_DATA_HOME:+$XDG_DATA_HOME/openresearch}"; do
+  [ -n "$installed" ] || continue
+  installed=$(realpath -m -- "$installed")
+  case "$root/" in "$installed/"*) printf 'Dev root overlaps %s.\n' "$installed" >&2; exit 1 ;; esac
+  case "$installed/" in "$root/"*) printf 'Dev root overlaps %s.\n' "$installed" >&2; exit 1 ;; esac
+done
+if [ ! -e "$root" ]; then
+  mkdir -p "$(dirname "$root")"
+  mkdir "$root"
+  printf '%s\n' ${owner} > "$root/.orx-dev"
+fi
+if [ "$(cat "$root/.orx-dev" 2>/dev/null)" != ${owner} ]; then
+  printf 'Choose a new dev root. %s already exists. This worktree needs its own directory.\n' "$root" >&2
+  exit 1
+fi
+exec 9<"$root"
+flock -x 9
+for dir in bin data cache config; do
+  if [ -L "$root/$dir" ]; then
+    printf 'Dev directory %s/%s is a symlink.\n' "$root" "$dir" >&2
+    exit 1
+  fi
+  mkdir -p "$root/$dir"
+done
+tmp=$(mktemp -d "$root/.install.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+cat > "$tmp/orx"
+printf '%s  %s\n' ${digest} "$tmp/orx" | sha256sum -c >&2
+chmod 700 "$tmp/orx"
+if [ "$("$tmp/orx" --no-telemetry version --build-channel)" != development ]; then
+  printf 'Expected a development build for %s.\n' "$root" >&2
+  exit 1
+fi
+launcher="$root/bin/orx"
+reinstall=false
+[ ! -x "$launcher" ] || reinstall=true
+cat > "$tmp/launcher" <<'ORX_LAUNCHER'
+#!/bin/sh
+root=$(dirname "$(dirname "$0")")
+export ORX_DATA_DIR="$root/data" ORX_CACHE_DIR="$root/cache" ORX_CONFIG_DIR="$root/config"
+unset ORX_SHARED_CONFIG_DIR
+export PATH="$root/bin:$PATH"
+exec "$root/bin/orx-dev" "$@"
+ORX_LAUNCHER
+chmod 700 "$tmp/launcher"
+mv -Tf "$tmp/orx" "$root/bin/orx-dev"
+mv -Tf "$tmp/launcher" "$launcher"
+descriptor=$("$launcher" remote-host ensure 9<&-)
+if "$reinstall"; then
+  instance=$(printf '%s\n' "$descriptor" | sed -n 's/^ORX_REMOTE_HOST=.*"instanceId":"\([^"]*\)".*/\1/p')
+  if [ -z "$instance" ]; then
+    printf 'Could not read the dev host instance at %s.\n' "$root" >&2
+    exit 1
+  fi
+  "$launcher" remote-host restart --expected-instance "$instance" 9<&-
+  "$launcher" remote-host ensure --expected-instance "$instance" 9<&- >/dev/null
+fi
+printf 'ORX_DEV_ROOT=%s\nORX_DEV_BUILD=%s\n' "$root" "$("$launcher" --no-telemetry version --build-id 9<&-)"
+`, fd)
+  } finally {
+    closeSync(fd)
+  }
+
+  const root = output.split('\n').find((line) => line.startsWith('ORX_DEV_ROOT='))?.slice('ORX_DEV_ROOT='.length)
+  const buildId = output.split('\n').find((line) => line.startsWith('ORX_DEV_BUILD='))?.slice('ORX_DEV_BUILD='.length)
+  if (!root || !buildId) throw new Error(`Could not read the installed dev root and build on ${host}`)
+  mkdirSync(REMOTES, { recursive: true })
+  const entry = path.join(REMOTES, createHash('sha256').update(host).digest('hex'))
+  const temp = `${entry}.${process.pid}`
+  writeFileSync(temp, JSON.stringify({ root, user }))
+  renameSync(temp, entry)
+  console.log(`Installed ${buildId} (${target}, sha256 ${digest}) on ${host} at ${root}`)
 }
 
 async function startBackend() {
@@ -633,10 +757,7 @@ function settled() {
 
 async function startup(seed: Seed | null) {
   const started = performance.now()
-  if (seed) {
-    refuseWhileRunsAreSupervised()
-    await replaceLive(seed)
-  }
+  if (seed) await replaceLive(seed)
   const fresh = !existsSync(LIVE)
   for (const dir of [env.ORX_DATA_DIR, env.XDG_CONFIG_HOME, env.ORX_CACHE_DIR]) mkdirSync(dir, { recursive: true })
   await Promise.all([
@@ -675,7 +796,6 @@ async function restart() {
 }
 
 async function load(seed: Seed) {
-  refuseWhileRunsAreSupervised()
   const previousWindow = appWindow
   const previousBackend = backend
   appWindow = null
@@ -1015,6 +1135,8 @@ async function main() {
   switch (options.command) {
     case 'help':
       return console.log(USAGE)
+    case 'remote':
+      return installDevRemote(options.host, options.root)
     case 'save': {
       if (!existsSync(LIVE)) throw new Error('Nothing to save yet; run node dev.ts first')
       const destination = path.join(STATES, options.name)

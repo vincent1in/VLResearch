@@ -7,6 +7,8 @@ import { startRunScripts, type Runs } from './run.ts'
 
 export { expect }
 
+export const openChatRow = (page: Page, name: RegExp) => page.getByRole('complementary').getByRole('button', { name }).and(page.locator('[aria-current="page"]'))
+
 export const composer = (page: Page) => page.getByRole('textbox', { name: /^(Describe |Ask a follow-up)/ })
 
 export async function send(page: Page, text: string) {
@@ -15,10 +17,28 @@ export async function send(page: Page, text: string) {
   await composer(page).press('Enter')
 }
 
+export type ChatState = {
+  messages: { role: string; parts: { id: string; type: string; text?: string; state?: { status?: string; error?: string } }[] }[]
+  queued: { text: string; dispatchState: string; error?: string }[]
+}
+
+export async function chatState(page: Page): Promise<ChatState> {
+  const id = /\/tasks\/([^/?#]+)/.exec(page.url())?.[1]
+  if (!id) throw new Error(`No chat is open at ${page.url()}`)
+  const response = await page.request.get(new URL(`/api/chat/sessions/${id}/messages`, page.url()).toString())
+  if (!response.ok()) throw new Error(`Reading chat ${id} failed: ${response.status()}`)
+  return (await response.json()) as ChatState
+}
+
+export const told = (state: ChatState, text: string) => ({
+  sent: state.messages.filter(({ role, parts }) => role === 'user' && parts.some((part) => part.text?.includes(text))).length,
+  steered: state.messages.flatMap(({ parts }) => parts).filter((part) => part.type === 'steer' && part.text?.includes(text)).length,
+})
+
 const size = (file: string) => statSync(file, { throwIfNoEntry: false })?.size ?? 0
 const since = (file: string, offset: number) => (size(file) ? readFileSync(file).subarray(offset).toString() : '')
 
-export const test = base.extend<{ launchOrx: (options?: { ownBuild?: boolean; appWindow?: boolean; prewarm?: boolean }) => Promise<Orx>; project: Project }, { agent: Agent; runs: Runs; outside: Outside; orx: Orx }>({
+export const test = base.extend<{ launchOrx: (options?: Omit<Parameters<typeof startOrx>[0], 'agent' | 'outside'>) => Promise<Orx>; project: Project }, { agent: Agent; runs: Runs; outside: Outside; orx: Orx }>({
   agent: [
     async ({}, use) => {
       const agent = await startAgentScripts()
@@ -48,7 +68,7 @@ export const test = base.extend<{ launchOrx: (options?: { ownBuild?: boolean; ap
       const orx = await startOrx({ agent, outside })
       await orx.onboard()
       await use(orx)
-      await orx.stop()
+      await orx.close()
       if (!process.env.ORX_E2E_KEEP) rmSync(orx.root, { recursive: true, force: true })
     },
     { scope: 'worker', timeout: 60_000 },
@@ -63,7 +83,7 @@ export const test = base.extend<{ launchOrx: (options?: { ownBuild?: boolean; ap
       return orx
     })
     for (const orx of launched) {
-      await orx.stop()
+      await orx.close()
       await info.attach('launched orx.log', { path: orx.log })
       if (size(orx.agentLog)) await info.attach('launched agent.log', { path: orx.agentLog })
       if (!process.env.ORX_E2E_KEEP && info.status === info.expectedStatus) rmSync(orx.root, { recursive: true, force: true })
