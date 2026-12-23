@@ -233,6 +233,8 @@ pub(crate) fn routes(api: Arc<Api>) -> Router {
         .route("/api/runs/{id}/view/show", get(show_view))
         .route("/api/experiments/{id}/view", get(view).put(set_view))
         .with_state(api)
+        // VLResearch: this distribution's endpoints, under /api/vlresearch.
+        .merge(crate::flavor::api::router())
 }
 
 #[derive(Deserialize)]
