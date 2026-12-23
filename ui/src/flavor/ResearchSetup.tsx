@@ -426,7 +426,7 @@ export function ResearchSetup({
                 value={chosen ?? ""}
                 aria-label="Coding agent"
                 onChange={(event) => {
-                  setAgent(event.target.value as HarnessId);
+                  setAgent(event.target.value);
                   started.current = null;
                 }}
               >
