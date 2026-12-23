@@ -525,7 +525,7 @@ function useConfirmBrief(optimizationId: string) {
       if (!response.ok) throw new Error((await response.text()) || `HTTP ${response.status}`);
       const confirmed = parseBrief(await response.json());
       const chat = confirmed.brief?.chatSessionId;
-      if (chat) await workspace.api.sendChatMessage(chat, CONFIRMED_MESSAGE);
+      if (chat) await workspace.api.sendChatMessage(chat, CONFIRMED_MESSAGE, `ct_${crypto.randomUUID()}`);
       await refreshResearch(workspace);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : String(failure));

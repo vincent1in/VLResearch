@@ -191,7 +191,7 @@ export function ResearchSetup({
         ).id;
         const sessionId = started.current;
         await write(request, "PUT", `${base}/brief/chat`, { sessionId });
-        await api.sendChatMessage(sessionId, kickoffMessage(projectId, id, queued.length + saved.size));
+        await api.sendChatMessage(sessionId, kickoffMessage(projectId, id, queued.length + saved.size), `ct_${crypto.randomUUID()}`);
         await refresh();
         onSaved(id);
         const pane = new URLSearchParams(window.location.search).get("pane");
