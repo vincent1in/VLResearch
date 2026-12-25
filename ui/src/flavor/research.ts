@@ -433,7 +433,7 @@ export function parseOptimizations(value: unknown): OptimizationList {
  * most recently changed. */
 export function defaultOptimization(list: readonly BriefPayload[], activeSessionId: string | null): string | null {
   const running = activeSessionId ? list.find((payload) => payload.brief?.chatSessionId === activeSessionId) : undefined;
-  return (running ?? list[0])?.brief?.id ?? null;
+  return (running ?? list.at(0))?.brief?.id ?? null;
 }
 
 /** How the switcher names an optimization: its objective, else its metric. */
@@ -748,7 +748,7 @@ export function forecastText(idea: Idea): string {
 
 /** "+0.0044 (−0.0008 to +0.0083)": the forecast as past misses suggest reading it. */
 export function adjustedText(idea: Idea): string | null {
-  const adjusted = idea.adjusted;
+  const { adjusted } = idea;
   if (!adjusted) return null;
   return `${formatSigned(adjusted.forecast)} (${formatSigned(adjusted.low)} to ${formatSigned(adjusted.high)})`;
 }
@@ -894,7 +894,7 @@ export function draftFromBrief(payload: BriefPayload): SetupDraft {
     stopRule: brief?.stopRule ?? "",
     pointers: brief?.pointers ?? "",
     sources: brief?.sources ?? "",
-    guards: (guards ?? []).map((guard) => ({ key: guard.key, max: shown(guard.max), min: shown(guard.min), split: guard.split ?? "" })),
+    guards: guards.map((guard) => ({ key: guard.key, max: shown(guard.max), min: shown(guard.min), split: guard.split ?? "" })),
     ideas: [{ title: "", forecast: "" }],
   };
 }

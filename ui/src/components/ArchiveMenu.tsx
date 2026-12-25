@@ -1,10 +1,12 @@
-import { showConfirmDialog } from "../dialog";
-import { useId, useState } from "react";
+import { useContext, useId } from "react";
+import { WorkspaceDomContext } from "../WorkspaceDom";
+import { useWorkspace } from "../workspace";
+
 import { DirectionProvider } from "@base-ui/react/direction-provider";
 import { Menu } from "@base-ui/react/menu";
 import { Ellipsis } from "lucide-react";
 import { m } from "../paraglide/messages.js";
-import type { Experiment } from "../api";
+import type { LocalExperiment } from "../api.gen";
 import { Button, IconButton, MenuItem } from "./ui";
 
 export type ArchiveActions = {
@@ -17,8 +19,8 @@ export type ArchiveActions = {
   remove: boolean;
 };
 
-export function archiveActionsByExperiment(experiments: Experiment[]): Map<string, ArchiveActions> {
-  const children = new Map<string, Experiment[]>();
+export function archiveActionsByExperiment(experiments: LocalExperiment[]): Map<string, ArchiveActions> {
+  const children = new Map<string, LocalExperiment[]>();
   const byId = new Map(experiments.map((experiment) => [experiment.id, experiment]));
   for (const experiment of experiments) {
     if (!experiment.parentExperimentId) continue;
@@ -73,26 +75,26 @@ export function ArchiveMenu({ id, name, actions, onArchive, onDelete, compact = 
   onDelete: (id: string) => void | Promise<void>;
   compact?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const { portalContainer } = useContext(WorkspaceDomContext);
+
+  const { showConfirmDialog } = useWorkspace().dialogs;
+
   const triggerId = useId();
 
   return (
-    <div className="nodrag ms-auto shrink-0">
+    <div className="ms-auto shrink-0">
       <DirectionProvider direction={typeof document !== "undefined" && document.documentElement.dir === "rtl" ? "rtl" : "ltr"}>
-        <Menu.Root open={open} onOpenChange={setOpen} triggerId={triggerId} modal={false}>
+        <Menu.Root triggerId={triggerId} modal={false}>
           <Menu.Trigger
             id={triggerId}
             render={compact
-              ? <IconButton type="button" size="small" className="node-action" aria-label={m.tree_archive_manage_experiment({ name })} />
+              ? <IconButton type="button" size="small" aria-label={m.tree_archive_manage_experiment({ name })} />
               : <Button type="button" size="small" aria-label={m.tree_archive_manage_experiment({ name })} />
             }
-            // XYFlow consumes mousedown before React's bubble handlers receive it.
-            onMouseDown={(event) => event.preventBaseUIHandler()}
-            onClick={(event) => { event.preventBaseUIHandler(); setOpen((value) => !value); }}
           >
             {compact ? <Ellipsis size={16} aria-hidden="true" /> : m.tree_archive_manage()}
           </Menu.Trigger>
-          <Menu.Portal>
+          <Menu.Portal container={portalContainer}>
             <Menu.Positioner className="z-70" positionMethod="fixed" align="end" sideOffset={4} collisionPadding={4}>
               <Menu.Popup className="outline-none max-h-(--available-height) overflow-y-auto option-menu min-w-44 rounded-lg border border-border bg-background p-1.5 shadow-menu">
                 {actions.archiveAbove && <Menu.Item nativeButton render={<MenuItem className="data-highlighted:bg-surface" />} onClick={() => onArchive(id, "ancestors", true)}>{m.tree_archive_above()}</Menu.Item>}
@@ -104,7 +106,7 @@ export function ArchiveMenu({ id, name, actions, onArchive, onDelete, compact = 
                 {actions.remove && <Menu.Item nativeButton render={<MenuItem danger className="data-highlighted:bg-surface" />} onClick={() => {
                   showConfirmDialog({
                     title: m.tree_delete_experiment(),
-                    description: m.tree_delete_experiment_confirm({ name }),
+                    description: `${m.tree_delete_experiment_confirm({ name })}\n\n${m.delete_pending_stop_warning()}`,
                     destructive: true,
                     confirmLabel: m.chat_panel_delete(),
                     onConfirm: () => onDelete(id),

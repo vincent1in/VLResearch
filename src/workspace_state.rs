@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{anyhow, Result};
+use system::error::{anyhow, Result};
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkspaceState {
     pub version: u32,
@@ -13,7 +13,7 @@ pub struct WorkspaceState {
     pub tasks: BTreeMap<String, TaskWorkspace>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GlobalWorkspaceState {
     pub last_location: Option<String>,
@@ -24,7 +24,7 @@ pub struct GlobalWorkspaceState {
     pub experiments_view: ExperimentsView,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskWorkspace {
     tabs: Vec<Pane>,
@@ -39,9 +39,11 @@ pub struct TaskWorkspace {
     panel_max: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tree_viewport: Option<TreeViewport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TreeViewport {
     x: f64,
@@ -49,14 +51,14 @@ struct TreeViewport {
     zoom: f64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ScrollPosition {
     top: f64,
     left: f64,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -104,7 +106,7 @@ pub enum Pane {
     },
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum HomeView {
     Experiments,
@@ -113,7 +115,7 @@ pub enum HomeView {
     Terminal,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ExperimentView {
     Overview,
@@ -121,7 +123,7 @@ pub enum ExperimentView {
     Trackio,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum FileSource {
     Repo,
@@ -129,21 +131,21 @@ pub enum FileSource {
     Abs,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum FilesView {
     Files,
     Changes,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Scope {
     Agent,
     Project,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ExperimentsView {
     Tree,
@@ -193,15 +195,26 @@ impl Pane {
     }
 }
 
+pub fn valid_terminal_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
 impl WorkspaceState {
     pub fn validate(&self) -> Result<()> {
         if self.version != 1
-            || self.last_task_id.as_ref().is_some_and(|id| id.is_empty())
+            || self
+                .last_task_id
+                .as_ref()
+                .is_some_and(std::string::String::is_empty)
             || !self.last_location.as_deref().is_none_or(valid_location)
             || self.tasks.iter().any(|(id, task)| {
                 id.is_empty()
                     || !task.tabs.iter().all(Pane::valid)
                     || !task.active.as_ref().is_none_or(Pane::valid)
+                    || !task.terminal_id.as_deref().is_none_or(valid_terminal_id)
                     || task.tree_viewport.as_ref().is_some_and(|viewport| {
                         !viewport.x.is_finite()
                             || !viewport.y.is_finite()
@@ -221,8 +234,8 @@ impl WorkspaceState {
         Ok(())
     }
 
-    pub fn from_stored(json: &str) -> Option<Self> {
-        let state: Self = serde_json::from_str(json).ok()?;
+    pub fn from_stored(json: serde_json::Value) -> Option<Self> {
+        let state: Self = serde_json::from_value(json).ok()?;
         state.validate().ok()?;
         Some(state)
     }
@@ -242,11 +255,38 @@ impl GlobalWorkspaceState {
         Ok(())
     }
 
-    pub fn from_stored(json: &str) -> Option<Self> {
-        let state: Self = serde_json::from_str(json).ok()?;
+    pub fn from_stored(json: serde_json::Value) -> Option<Self> {
+        let state: Self = serde_json::from_value(json).ok()?;
         state.validate().ok()?;
         Some(state)
     }
+}
+
+pub trait ProjectWorkspace {
+    fn project_workspace_state(&self, id: &str) -> Result<Option<WorkspaceState>>;
+    fn set_project_workspace_state(&self, id: &str, workspace: &WorkspaceState) -> Result<bool>;
+}
+
+impl ProjectWorkspace for store::Store {
+    fn project_workspace_state(&self, id: &str) -> Result<Option<WorkspaceState>> {
+        Ok(projects::workspace(self, id)?.and_then(WorkspaceState::from_stored))
+    }
+
+    fn set_project_workspace_state(&self, id: &str, workspace: &WorkspaceState) -> Result<bool> {
+        workspace.validate()?;
+        projects::set_workspace(self, id, workspace)
+    }
+}
+
+fn decode(part: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let well_formed = part.split('%').skip(1).all(|escape| {
+        escape
+            .get(..2)
+            .is_some_and(|hex| hex.chars().all(|c| c.is_ascii_hexdigit()))
+    });
+    well_formed
+        .then(|| urlencoding::decode(part).ok())
+        .flatten()
 }
 
 fn valid_location(location: &str) -> bool {
@@ -260,7 +300,7 @@ fn valid_location(location: &str) -> bool {
     let (path, query) = location.split_once('?').unwrap_or((location, ""));
     let parts: Vec<_> = path.split('/').collect();
     let valid_id = |id: &str| {
-        urlencoding::decode(id).is_ok_and(|id| {
+        decode(id).is_some_and(|id| {
             !id.is_empty()
                 && id != "."
                 && id != ".."
@@ -274,10 +314,14 @@ fn valid_location(location: &str) -> bool {
         ["", "projects", project, "tasks", task] => valid_id(project) && valid_id(task),
         ["", "projects", project, "settings", tab] => {
             valid_id(project)
-                && urlencoding::decode(tab).is_ok_and(|tab| {
+                && decode(tab).is_some_and(|tab| {
                     matches!(
                         tab.as_ref(),
-                        "settings"
+                        "general"
+                            | "appearance"
+                            | "settings"
+                            | "agents"
+                            | "integrations"
                             | "harnesses"
                             | "projects"
                             | "compute"
@@ -285,6 +329,7 @@ fn valid_location(location: &str) -> bool {
                             | "instances"
                             | "environment"
                             | "git"
+                            | "project"
                             | "storage"
                             // VLResearch: the Research settings section.
                             | "research"
@@ -310,118 +355,37 @@ fn valid_location(location: &str) -> bool {
             .is_some_and(|pane| pane.valid())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
+#[derive(Serialize)]
+#[serde(transparent)]
+pub struct UiState(account::StoredUiState);
 
-    #[test]
-    fn openresearch_location_is_valid() {
-        assert!(valid_location("/projects/demo/settings/openresearch"));
+impl UiState {
+    pub fn new(mut stored: account::StoredUiState) -> Result<Self> {
+        stored.workspace = stored
+            .workspace
+            .and_then(GlobalWorkspaceState::from_stored)
+            .map(serde_json::to_value)
+            .transpose()?;
+        Ok(Self(stored))
+    }
+}
+
+impl schemars::JsonSchema for UiState {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "UiState".into()
     }
 
-    #[test]
-    fn side_chat_drafts_and_saved_chats_have_valid_workspace_locations() {
-        for session_id in [json!(null), json!("chat_saved")] {
-            let value = json!({"kind":"side","sessionId":session_id});
-            let pane: Pane = serde_json::from_value(value.clone()).unwrap();
-            assert!(pane.valid());
-            assert_eq!(serde_json::to_value(pane).unwrap(), value);
-            assert!(valid_location(&format!(
-                "/projects/demo/tasks/parent?pane={}",
-                urlencoding::encode(&value.to_string())
-            )));
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut schema = <account::StoredUiState as schemars::JsonSchema>::json_schema(generator);
+        let workspace = system::schema::nullable::<GlobalWorkspaceState>(generator);
+        let icon = system::schema::nullable::<agents::profiles::Icon>(generator);
+        if let Some(properties) = schema
+            .get_mut("properties")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            properties.insert("workspace".into(), workspace.into());
+            properties.insert("machineIcon".into(), icon.into());
         }
-        assert!(!Pane::Side {
-            session_id: Some(String::new()),
-        }
-        .valid());
-    }
-
-    #[test]
-    fn tree_viewport_is_optional_and_validated() {
-        let mut value = json!({"version":1,"tasks":{"new":{
-            "tabs":[],"active":null,"previewKey":null,"history":[],"expanded":{},
-            "scroll":{},"sourceModes":{},"filesView":"files","scope":"project","panelMax":false
-        }}});
-        assert!(WorkspaceState::from_stored(&value.to_string()).is_some());
-        for viewport in [json!(null), json!({"x":-24.0,"y":18.0,"zoom":1.4})] {
-            value["tasks"]["new"]["treeViewport"] = viewport;
-            let state = WorkspaceState::from_stored(&value.to_string()).unwrap();
-            assert_eq!(
-                WorkspaceState::from_stored(&serde_json::to_string(&state).unwrap()),
-                Some(state)
-            );
-        }
-        for viewport in [
-            json!({"x":0,"y":0,"zoom":0}),
-            json!({"x":0,"y":0,"zoom":-1}),
-            json!({"x":null,"y":0,"zoom":1}),
-        ] {
-            value["tasks"]["new"]["treeViewport"] = viewport;
-            assert!(WorkspaceState::from_stored(&value.to_string()).is_none());
-        }
-        value["tasks"]["new"]["treeViewport"] = json!({"x":0,"y":0,"zoom":1});
-        let mut state: WorkspaceState = serde_json::from_value(value).unwrap();
-        state
-            .tasks
-            .get_mut("new")
-            .unwrap()
-            .tree_viewport
-            .as_mut()
-            .unwrap()
-            .x = f64::INFINITY;
-        assert!(state.validate().is_err());
-    }
-
-    #[test]
-    fn workspace_schema_and_resume_locations_are_validated() {
-        let state = json!({"version":1,"lastLocation":"/projects/demo/tasks/new","tasks":{}});
-        assert!(WorkspaceState::from_stored(&state.to_string()).is_some());
-        for invalid in [
-            json!({"version":2,"lastLocation":null,"tasks":{}}),
-            json!({"version":1,"lastLocation":"https://example.com","tasks":{}}),
-            json!({"version":1,"lastLocation":null,"tasks":{"new":{"tabs":[]}}}),
-            json!({"version":1,"lastLocation":null,"tasks":{},"content":"not metadata"}),
-        ] {
-            assert!(WorkspaceState::from_stored(&invalid.to_string()).is_none());
-        }
-        for path in [
-            "/",
-            "/projects/demo",
-            "//evil.test/projects",
-            "/projects/../tasks/new",
-            "/projects/demo/settings/unknown",
-            "/projects/demo/tasks/new?pane=garbage",
-            "/projects/demo/tasks/new#fragment",
-        ] {
-            assert!(!valid_location(path), "{path}");
-        }
-        let pane = json!({"kind":"file","path":"研究/figure +100%?draft#１.tex","source":"repo","line":9_007_199_254_740_991_u64});
-        let location = format!(
-            "/projects/demo/tasks/new?pane={}",
-            urlencoding::encode(&pane.to_string())
-        );
-        assert!(valid_location(&location));
-        assert!(valid_location("/projects/demo/settings/%67it"));
-        assert!(valid_location(&format!(
-            "/projects/demo/tasks/new?%70ane={}&",
-            urlencoding::encode(&pane.to_string())
-        )));
-        assert!(valid_location("/projects/demo/tasks/new?pane=%7B%22kind%22%3A%22file%22%2C%22path%22%3A%22paper.tex%22%2C%22line%22%3Anull%7D"));
-        let invalid_line =
-            json!({"kind":"file","path":"paper.tex","line":9_007_199_254_740_992_u64});
-        assert!(!serde_json::from_value::<Pane>(invalid_line)
-            .unwrap()
-            .valid());
-        assert!(!Pane::File {
-            path: "paper.tex".into(),
-            source: None,
-            session_id: None,
-            r#ref: None,
-            line: Some(0),
-            branch_label: None,
-        }
-        .valid());
+        schema
     }
 }

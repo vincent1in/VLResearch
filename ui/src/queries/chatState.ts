@@ -2,40 +2,33 @@ import type { ChatMessage, ChatPart, QueuedMessage } from "../api";
 import type { ChatEvent } from "../events";
 
 export interface ChatState {
-  // Every branch of the transcript, not just the one on screen — switching
-  // forks is then a pointer move rather than a refetch.
   messagesBySession: Record<string, ChatMessage[]>;
   busySessions: Set<string>;
-  // Messages parked behind a running turn, per session, oldest first.
   queuedBySession: Record<string, QueuedMessage[]>;
-  // Tip of the branch on screen, per session. Absent falls back to the whole
-  // transcript, which is exactly right for a session that was never forked.
   activeLeafBySession: Record<string, string | null>;
 }
 
 export type Action =
   | { type: "activeLeaf"; sessionId: string; leafId: string | null }
-  // Local-only; swept by upsertMessage's LOCAL_PREFIX filter when the next
-  // server message lands, and gone on reload.
   | { type: "localError"; sessionId: string; text: string }
-  // A `!` command just sent, shown running until the server's copy lands —
-  // or, with `error`, the same card marked as never run.
   | { type: "localShell"; sessionId: string; id: string; command: string; error?: string }
   | { type: "upsertMessage"; sessionId: string; message: ChatMessage; onlyIfMissing?: boolean }
   | {
     type: "optimisticUser";
+    id?: string;
     sessionId: string;
     text: string;
     attachments: { url: string; mediaType: string; name?: string }[];
     annotations: { text: string }[];
+    uploadIds?: number[];
   }
+  | { type: "removeLocal" | "confirmLocal"; sessionId: string; messageId: string }
   | { type: "busy"; sessionId: string; busy: boolean }
   | { type: "setQueued"; sessionId: string; items: QueuedMessage[] };
 
 export const LOCAL_PREFIX = "local-";
-/** A dashboard-side failure, never part of an agent turn. */
+export const LOCAL_UPLOAD_PREFIX = "local-upload-";
 export const LOCAL_ERROR_PART_ID = "local-error";
-/** Server-side `USER_SHELL_TOOL`: a composer `!` command on a user message. */
 export const SHELL_TOOL = "bash";
 
 export function inputSummaryChanged(event: ChatEvent, promptStates: Map<string, string>): boolean {
@@ -49,6 +42,33 @@ export function inputSummaryChanged(event: ChatEvent, promptStates: Map<string, 
   return key !== previous;
 }
 
+export function optimisticUserMessage(
+  sent: Pick<Extract<Action, { type: "optimisticUser" }>, "id" | "text" | "attachments" | "annotations" | "uploadIds">,
+  parentId: string | null,
+): ChatMessage {
+  const parts: ChatPart[] = sent.text
+    ? [{ id: "p0", type: "text", text: sent.text }]
+    : [];
+  sent.attachments.forEach((a, i) =>
+    parts.push({ id: `img${i}`, type: "image", text: a.url, name: a.name, mediaType: a.mediaType }),
+  );
+  sent.annotations.forEach((annotation, i) =>
+    parts.push({
+      id: `annotation${i}`,
+      type: "annotation",
+      text: annotation.text,
+    }),
+  );
+  return {
+    id: sent.id ?? `${LOCAL_PREFIX}${Date.now()}`,
+    role: "user",
+    parts,
+    createdAt: Date.now(),
+    parentId,
+    uploadIds: sent.uploadIds?.length ? sent.uploadIds : undefined,
+  };
+}
+
 function upsertMessage(list: ChatMessage[], message: ChatMessage): ChatMessage[] {
   const i = list.findIndex((m) => m.id === message.id);
   if (i >= 0) {
@@ -56,27 +76,34 @@ function upsertMessage(list: ChatMessage[], message: ChatMessage): ChatMessage[]
     next[i] = message;
     return next;
   }
-  // The server's copy of the user message replaces the optimistic local one.
   if (message.role !== "user") return [...list, message];
-  return [...list.filter((m) => !m.id.startsWith(LOCAL_PREFIX)), message];
+  return [
+    ...list.filter((m) => !m.id.startsWith(LOCAL_PREFIX) || m.id.startsWith(LOCAL_UPLOAD_PREFIX)),
+    message,
+  ];
+}
+
+function descendsFrom(list: ChatMessage[], leaf: string | null, ancestorId: string): boolean {
+  const parents = new Map(list.map((m) => [m.id, m.parentId ?? null]));
+  const seen = new Set<string>();
+  for (let id = leaf; id !== null && !seen.has(id); id = parents.get(id) ?? null) {
+    if (id === ancestorId) return true;
+    seen.add(id);
+  }
+  return false;
 }
 
 export function reducer(state: ChatState, action: Exclude<Action, { type: "busy" }>): ChatState {
   switch (action.type) {
     case "upsertMessage": {
       const list = state.messagesBySession[action.sessionId] ?? [];
-      // A re-emitted message (a prompt card resolving, a streaming flush) must
-      // not drag the branch pointer backwards — only a message we have not seen
-      // extends the branch it arrived on.
       const known = list.some((m) => m.id === action.message.id);
       if (known && action.onlyIfMissing) return state;
       const leaf = state.activeLeafBySession[action.sessionId] ?? null;
       const replacesOptimistic =
         action.message.role === "user" && leaf !== null && leaf.startsWith(LOCAL_PREFIX);
-      // A known message still moves the pointer when it hangs off the leaf. That
-      // is forward-only, and it repairs a seed that raced the turn's first flush
-      // and would otherwise hide the reply for the rest of the turn.
       const extendsBranch = action.message.parentId != null && action.message.parentId === leaf;
+      const leafBelow = !known && descendsFrom(list, leaf, action.message.id);
       return {
         ...state,
         messagesBySession: {
@@ -84,7 +111,7 @@ export function reducer(state: ChatState, action: Exclude<Action, { type: "busy"
           [action.sessionId]: upsertMessage(list, action.message),
         },
         activeLeafBySession:
-          known && !replacesOptimistic && !extendsBranch
+          (known && !replacesOptimistic && !extendsBranch) || leafBelow
             ? state.activeLeafBySession
             : { ...state.activeLeafBySession, [action.sessionId]: action.message.id },
       };
@@ -98,7 +125,6 @@ export function reducer(state: ChatState, action: Exclude<Action, { type: "busy"
           { id: LOCAL_ERROR_PART_ID, type: "tool", tool: "error", state: { status: "error", error: action.text } },
         ],
         createdAt: Date.now(),
-        // Sit on the branch that is showing, not at the root of a new one.
         parentId: state.activeLeafBySession[action.sessionId] ?? null,
       };
       return {
@@ -109,8 +135,6 @@ export function reducer(state: ChatState, action: Exclude<Action, { type: "busy"
     }
     case "localShell": {
       const list = state.messagesBySession[action.sessionId] ?? [];
-      // An error re-dispatch replaces the card in place; a new card appends without
-      // the local sweep (its parent may be a local card; the server copy sweeps all).
       const known = list.find((m) => m.id === action.id);
       const msg: ChatMessage = {
         id: action.id,
@@ -151,31 +175,32 @@ export function reducer(state: ChatState, action: Exclude<Action, { type: "busy"
       };
     case "optimisticUser": {
       const list = state.messagesBySession[action.sessionId] ?? [];
-      const parts: ChatPart[] = action.text
-        ? [{ id: "p0", type: "text", text: action.text }]
-        : [];
-      // Data URLs stand in until the server's copy arrives with file names.
-      action.attachments.forEach((a, i) =>
-        parts.push({ id: `img${i}`, type: "image", text: a.url, name: a.name }),
-      );
-      action.annotations.forEach((annotation, i) =>
-        parts.push({
-          id: `annotation${i}`,
-          type: "annotation",
-          text: annotation.text,
-        }),
-      );
-      const msg: ChatMessage = {
-        id: `${LOCAL_PREFIX}${Date.now()}`,
-        role: "user",
-        parts,
-        createdAt: Date.now(),
-        parentId: state.activeLeafBySession[action.sessionId] ?? null,
-      };
+      const msg = optimisticUserMessage(action, state.activeLeafBySession[action.sessionId] ?? null);
       return {
         ...state,
         messagesBySession: { ...state.messagesBySession, [action.sessionId]: [...list, msg] },
-        activeLeafBySession: { ...state.activeLeafBySession, [action.sessionId]: msg.id },
+        activeLeafBySession: msg.id.startsWith(LOCAL_UPLOAD_PREFIX)
+          ? state.activeLeafBySession
+          : { ...state.activeLeafBySession, [action.sessionId]: msg.id },
+      };
+    }
+    case "confirmLocal":
+    case "removeLocal": {
+      const list = state.messagesBySession[action.sessionId] ?? [];
+      const local = list.find((m) => m.id === action.messageId);
+      if (!local) return state;
+      if (action.type === "confirmLocal") {
+        const next = list.map((message) => message === local ? { ...message, completedAt: Date.now() } : message);
+        return { ...state, messagesBySession: { ...state.messagesBySession, [action.sessionId]: next } };
+      }
+      const next = list.filter((m) => m.id !== action.messageId);
+      const leaf = state.activeLeafBySession[action.sessionId] ?? null;
+      return {
+        ...state,
+        messagesBySession: { ...state.messagesBySession, [action.sessionId]: next },
+        activeLeafBySession: leaf === action.messageId
+          ? { ...state.activeLeafBySession, [action.sessionId]: local.parentId ?? null }
+          : state.activeLeafBySession,
       };
     }
     case "setQueued": {

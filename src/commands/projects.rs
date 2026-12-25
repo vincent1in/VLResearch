@@ -1,10 +1,15 @@
-//! Lists projects registered by `orx up` in the local store.
-
-use crate::error::Result;
-use crate::store::Store;
+use store::LocalProject;
+use system::error::Result;
 
 pub async fn run(args: crate::ProjectsArgs) -> Result<()> {
-    let projects = Store::open()?.list_local_projects()?;
+    let mut projects: Vec<LocalProject> =
+        crate::plane::local_plane::invoke::<projects::routes::ListProjects>(&(), &())
+            .await?
+            .projects
+            .into_iter()
+            .map(|view| view.project)
+            .collect();
+    projects.retain(|project| !project.is_scratch());
 
     if args.json {
         let rows = projects

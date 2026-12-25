@@ -18,8 +18,7 @@ export interface TaskWorkspace {
   filesView: "files" | "changes";
   scope: "agent" | "project";
   panelMax: boolean;
-  /** Last React Flow viewport for the experiments tree, if it was opened. */
-  treeViewport?: { x: number; y: number; zoom: number } | null;
+  terminalId?: string;
 }
 
 export interface ProjectWorkspace {
@@ -42,8 +41,10 @@ export interface GlobalWorkspace {
 }
 
 // VLResearch: "research", the Research settings section.
-export const settingsTabs = ["settings", "harnesses", "projects", "compute", "openresearch", "instances", "environment", "storage", "research"] as const;
+export const settingsTabs = ["general", "appearance", "settings", "agents", "compute", "integrations", "openresearch", "instances", "environment", "storage", "project", "research"] as const;
 export type SettingsSection = typeof settingsTabs[number];
+/** Sections earlier versions linked to and saved as the last location. */
+const renamedSettingsSections: Record<string, SettingsSection | undefined> = { harnesses: "agents", projects: "integrations", settings: "general" };
 export const isSettingsSection = (value: unknown): value is SettingsSection =>
   settingsTabs.some((tab) => tab === value);
 
@@ -101,17 +102,20 @@ export function parseDestination(pathname: string): Destination | null {
   let projectId: string;
   let leaf: string;
   try { projectId = decodeURIComponent(parts[2]); leaf = decodeURIComponent(parts[4] ?? ""); } catch { return null; }
-  const validId = (id: string) => id.length > 0 && id !== "." && id !== ".." && !/[\\/?#\u0000-\u001f\u007f-\u009f]/.test(id);
+  const validId = (id: string) => id.length > 0 && id !== "." && id !== ".." && !/[\\/?#\p{Cc}]/u.test(id);
   if (!validId(projectId)) return null;
   if (parts.length === 3 || (parts.length === 4 && parts[3] === "")) return { kind: "resume", projectId };
   if (parts.length === 4 && parts[3] === "skills") return { kind: "skills", projectId };
   if (parts.length === 5 && parts[3] === "tasks" && validId(leaf)) return { kind: "task", projectId, ...(leaf === "new" ? {} : { sessionId: leaf }) };
-  if (parts.length === 5 && parts[3] === "settings" && isSettingsSection(leaf)) return { kind: "settings", projectId, section: leaf };
+  if (parts.length === 5 && parts[3] === "settings") {
+    const section = renamedSettingsSections[leaf] ?? leaf;
+    if (isSettingsSection(section)) return { kind: "settings", projectId, section };
+  }
   return null;
 }
 
 export function safeLocation(value: unknown): string | null {
-  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//") || /[\\#\u0000-\u001f\u007f-\u009f]/.test(value)) return null;
+  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//") || /[\\#\p{Cc}]/u.test(value)) return null;
   const delimiter = value.indexOf("?");
   const pathname = delimiter === -1 ? value : value.slice(0, delimiter);
   const query = delimiter === -1 ? "" : value.slice(delimiter + 1);
@@ -132,7 +136,6 @@ export function taskLocation(projectId: string, sessionId: string | null, pane?:
 
 export const emptyProjectWorkspace = (): ProjectWorkspace => ({ version: 1, lastTaskId: null, lastLocation: null, tasks: {} });
 
-// ponytail: one serialized writer per mounted workspace; add multi-window coordination only if needed.
 export function createWorkspaceWriter<T>(save: (value: T, unloading: boolean) => Promise<unknown>, onError: (error: unknown) => void) {
   let pending: T | undefined;
   let failed: T | undefined;
@@ -145,7 +148,7 @@ export function createWorkspaceWriter<T>(save: (value: T, unloading: boolean) =>
     if (running || pending === undefined) return;
     running = true;
     const value = pending;
-    pending = undefined;
+    pending = undefined as T | undefined;
     const keepalive = unloadPending;
     unloadPending = false;
     try { await save(value, keepalive); failed = undefined; }

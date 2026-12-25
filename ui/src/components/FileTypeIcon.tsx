@@ -5,6 +5,8 @@ const LATEX_RE = /\.tex$/i;
 const HTML_RE = /\.html?$/i;
 const CSV_RE = /\.[ct]sv$/i;
 const IMAGE_RE = /\.(apng|avif|bmp|gif|heic|heif|ico|jpe?g|jfif|jxl|pbm|pgm|png|pnm|ppm|svg|tiff?|webp)$/i;
+const VIDEO_RE = /\.(mp4|m4v|mov|webm|mkv|avi|ogv|3gp|mpeg|mpg)$/i;
+const AUDIO_RE = /\.(mp3|wav|m4a|ogg|oga|opus|flac|aac|aiff?)$/i;
 
 export function isImageFile(name: string): boolean {
   return IMAGE_RE.test(name);
@@ -28,15 +30,13 @@ export function isCsvFile(name: string): boolean {
 
 type Glyph =
   | "python" | "notebook" | "markdown" | "json" | "config" | "lock" | "git" | "shell"
-  | "ts" | "js" | "react" | "rust" | "css" | "code" | "yaml" | "image" | "spreadsheet"
-  | "data" | "archive" | "pdf" | "document";
+  | "ts" | "js" | "react" | "rust" | "css" | "code" | "yaml" | "image" | "video" | "audio"
+  | "spreadsheet" | "data" | "archive" | "pdf" | "document";
 
 type Tone = "blue" | "amber" | "orange" | "red" | "green" | "purple" | "teal" | "subtext" | "muted";
 
-// Compound selectors so tree rows' `[&_>_svg]:text-subtext` can't override the tone.
 const TONE_CLASS = "[&.blue]:text-accent-blue [&.amber]:text-accent-amber [&.orange]:text-accent-orange [&.red]:text-accent-red [&.green]:text-accent-green [&.purple]:text-accent-purple [&.teal]:text-accent-teal [&.subtext]:text-subtext [&.muted]:text-muted";
 
-// First match wins, so exact names and compound suffixes precede broad extension groups.
 const RULES: [RegExp, Glyph, Tone][] = [
   [/^\.git(ignore|attributes|modules|keep)$/i, "git", "orange"],
   [/(\.lockb?|^package-lock\.json|^pnpm-lock\.yaml)$/i, "lock", "muted"],
@@ -58,6 +58,8 @@ const RULES: [RegExp, Glyph, Tone][] = [
   [/\.(c|h|cc|cpp|hpp|cu|cuh)$/i, "code", "purple"],
   [/\.(go|swift|kt|java|scala|rb|php|lua|jl|r|sql|proto)$/i, "code", "teal"],
   [IMAGE_RE, "image", "purple"],
+  [VIDEO_RE, "video", "purple"],
+  [AUDIO_RE, "audio", "teal"],
   [/\.(csv|tsv|xlsx?|ods)$/i, "spreadsheet", "green"],
   [/\.(parquet|arrow|feather|h5|hdf5|npy|npz|pkl|pickle|pt|pth|ckpt|safetensors|gguf|bin|onnx|db|sqlite3?)$/i, "data", "teal"],
   [/\.(7z|bz2|gz|rar|tar|tgz|xz|zip|zst)$/i, "archive", "amber"],
@@ -188,6 +190,20 @@ function glyphFor(glyph: Glyph): ReactElement {
           <path d="m2.8 12 3.3-3.5 2.2 2 2.1-2.5 2.8 4H2.8Z" fill="currentColor" />
         </>
       );
+    case "video":
+      return (
+        <>
+          <rect x="1.5" y="2.5" width="13" height="11" rx="2" fill="currentColor" opacity=".18" />
+          <path d="M6.4 5.4 11.2 8 6.4 10.6V5.4Z" fill="currentColor" />
+        </>
+      );
+    case "audio":
+      return (
+        <>
+          <rect x="1.5" y="2.5" width="13" height="11" rx="2" fill="currentColor" opacity=".18" />
+          <path d="M4.5 7v2M7 5.2v5.6M9.5 6.4v3.2M12 7.2v1.6" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+        </>
+      );
     case "spreadsheet":
       return (
         <>
@@ -238,5 +254,24 @@ export function FileTypeIcon({ name }: { name: string }) {
     <svg className={`file-tree-icon w-[15px] h-[15px] shrink-0 overflow-visible select-none ${TONE_CLASS} ${tone}`} viewBox="0 0 16 16" aria-hidden="true">
       {glyphFor(glyph)}
     </svg>
+  );
+}
+
+export const FILE_CARD_CLASS = "inline-flex h-14 max-w-64 items-center gap-2.5 rounded-lg border border-border bg-surface ps-2 pe-3";
+
+export function FileCardContent({ name, size }: { name: string; size?: string }) {
+  const dot = name.lastIndexOf(".");
+  const type = dot > 0 ? name.slice(dot + 1).toUpperCase() : "";
+  const detail = [type, size].filter(Boolean).join(" · ");
+  return (
+    <>
+      <span className="flex size-10 shrink-0 items-center justify-center rounded-md border border-border bg-background [&>svg]:size-6">
+        <FileTypeIcon name={name} />
+      </span>
+      <span className="flex min-w-0 flex-col">
+        <span className="truncate text-sm font-medium text-text">{name}</span>
+        {detail && <span className="truncate text-xs text-subtext">{detail}</span>}
+      </span>
+    </>
   );
 }

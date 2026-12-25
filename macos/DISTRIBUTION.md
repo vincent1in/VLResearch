@@ -34,13 +34,14 @@ committed bundle. The artifact must still be available for manual re-attachments
 ## The app updater's contract
 
 The desktop app offers stable and canary update channels. A push to `main` runs
-`.github/workflows/release-canary.yml`: after CI succeeds, it builds the macOS
-app, Windows installer and Linux AppImages, and publishes versioned assets and
-`desktop-canary-v2.json` on the `canary` prerelease. The manifest records the
-build identity, source commit, and ancestry. Builds run sequentially, with up
-to 100 pending runs queued. An older rerun cannot replace the canary pointer,
-and publication retries retain already-published assets. The latest build and
-six other recent builds are retained.
+`.github/workflows/release-canary.yml`: alongside the release checks, it builds the macOS app,
+Windows installer and Linux AppImages; once they succeed, it publishes versioned
+assets and `desktop-canary-v2.json` on the `canary` prerelease. The manifest
+records the build identity, source commit, and ancestry. A running build always
+finishes; only the newest pending push waits behind it, so intermediate commits
+get no canary. An older rerun cannot replace the canary pointer, and
+publication retries retain already-published assets. The latest build and six
+other recent builds are retained.
 
 The first build after this change also publishes a compatibility release and
 `desktop-canary.json` for already-installed clients that download from a
@@ -107,8 +108,10 @@ dist does not generate this job's `needs: build-local-artifacts`, so
 `dist-workspace.toml` sets `allow-dirty = ["ci"]`, which makes `dist generate`
 skip `release.yml` entirely: dist config changes no longer reach CI on their own.
 To regenerate, remove `allow-dirty`, run the pinned `dist generate`, then restore
-the shared UI build, custom signing dependencies, release-only dispatch guard,
-immutable source SHA propagation, the full-history checkout and
+the shared UI build, the `build-host` job and its `needs` edges, the host artifact
+download and `ORX_EMBED_HOST_DIR` on embedding build steps, custom signing
+dependencies, release-only dispatch guard, immutable source SHA propagation,
+the full-history checkout and
 `desktop-ancestry.json` generation, and required publication checks before
 restoring `allow-dirty`.
 Release recovery requires an explicit version tag; set `source-sha` to the original
@@ -218,9 +221,9 @@ both must be safe to have at once:
 - **Ports** — the app binds loopback port 4792 rather than `orx up`'s 4791,
   falling back to an ephemeral port when 4792 is taken. Keeping it fixed keeps
   the window's origin, and so its localStorage, stable across launches.
-- **Store** — SQLite in WAL with a 5s busy timeout; concurrent readers/writers
-  are expected. Run supervisors hold a per-run exclusive lock, so a second
-  server recovering the same active run exits instead of double-driving it.
+- **Store** — only the server opens `store.db`, and the engine lock keeps a
+  second server for the same data dir from starting, so the app and `orx up`
+  never drive the same runs.
 - **Lifecycle lock** — app mode takes the same read lock `dispatch` takes for
   `orx up`, so `orx delete` refuses to wipe the store under a running app.
 - **`orx` on the agent's PATH** — the bundle ships `Contents/MacOS/orx`, a

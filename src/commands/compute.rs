@@ -1,13 +1,15 @@
-//! Configure compute and inspect execution readiness without a dashboard server.
-
-use super::up::compute_settings as settings;
-use crate::error::anyhow;
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{json, Map, Value};
+use system::error::anyhow;
 
-use crate::client::{list_catalog, list_cpu_catalog, Disk};
-use crate::error::{require_credentials, Result};
-use crate::output::print_table;
+use crate::commands::up::api_v2::ComputeArgs;
+use crate::plane::local_plane::{invoke, relay};
+use account::credentials::require_credentials;
+use account::openresearch::{Disk, OpenResearch};
+use compute::commands as settings;
+use runs::commands::engine::{Compute, ComputeActionPath};
+use system::error::Result;
+use system::output::print_table;
 
 pub async fn run(args: crate::ComputeArgs) -> Result<()> {
     if let Some(command) = args.command {
@@ -25,8 +27,6 @@ pub async fn run(args: crate::ComputeArgs) -> Result<()> {
     catalog(args.catalog, args.json).await
 }
 
-/// Lists the compute catalog. With `--cpu`, lists CPU-only offers; otherwise the
-/// GPU catalog, optionally filtered by gpu id and/or count.
 async fn catalog(args: CatalogArgs, json: bool) -> Result<()> {
     let CatalogArgs {
         cpu,
@@ -34,15 +34,14 @@ async fn catalog(args: CatalogArgs, json: bool) -> Result<()> {
         count,
         provider,
     } = args;
-    let creds = require_credentials().await;
+    let creds = require_credentials().await?;
 
     if cpu {
         return run_cpu(&creds, json).await;
     }
 
-    let offers = list_catalog(&creds).await?.offers;
+    let offers = OpenResearch::new(&creds).catalog().await?.offers;
 
-    // The API already returns offers sorted by price ascending; keep that order.
     let filtered: Vec<_> = offers
         .into_iter()
         .filter(|o| gpu.as_ref().is_none_or(|g| o.gpu.eq_ignore_ascii_case(g)))
@@ -92,23 +91,17 @@ async fn catalog(args: CatalogArgs, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Formats an offer's disk pricing for the `DISK` column: sizable offers show a
-/// per-GB/hour rate, fixed offers show the bundled capacity. Falls back to `—`
-/// if the expected payload is missing for the given `sizable` flag.
 fn fmt_disk(disk: &Disk) -> String {
     let value = if disk.sizable {
-        disk.per_gb_hour.map(|r| format!("${:.4}/GB·hr", r))
+        disk.per_gb_hour.map(|r| format!("${r:.4}/GB·hr"))
     } else {
-        disk.included_gb.map(|gb| format!("{:.0}GB incl", gb))
+        disk.included_gb.map(|gb| format!("{gb:.0}GB incl"))
     };
     value.unwrap_or_else(|| "—".to_string())
 }
 
-/// Lists the CPU-only offer catalog as a price-sorted table. From a local
-/// (`orx up`) project, launch one with `orx exp run --backend openresearch
-/// --flavor <flavor>:<vcpus>`.
-async fn run_cpu(creds: &crate::config::Credentials, json: bool) -> Result<()> {
-    let offers = list_cpu_catalog(creds).await?.offers;
+async fn run_cpu(creds: &account::credentials::Credentials, json: bool) -> Result<()> {
+    let offers = OpenResearch::new(creds).cpu_catalog().await?.offers;
 
     if json {
         println!("{}", serde_json::to_string(&offers)?);
@@ -178,7 +171,7 @@ impl Backend {
 pub enum ComputeCommand {
     /// Browse cloud offers (also the behavior without a subcommand).
     Catalog(CatalogArgs),
-    /// List backends and the machine-wide default.
+    /// List backends and the default for the chat's or folder's project.
     Status,
     /// Inspect backend configuration and hardware or credential sources.
     Show { backend: Backend },
@@ -212,23 +205,32 @@ pub struct CatalogArgs {
     #[arg(long)]
     pub cpu: bool,
     /// Filter to one GPU id (e.g. `H100_SXM`). Case-insensitive. GPU mode only.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "cpu")]
     pub gpu: Option<String>,
     /// Filter to a specific GPU count per instance. GPU mode only.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "cpu")]
     pub count: Option<i64>,
     /// Filter to one provider (e.g. `runpod`, `vast`, `lambda`). Case-insensitive. GPU mode only.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "cpu")]
     pub provider: Option<String>,
 }
 #[derive(Debug, Subcommand)]
 pub enum DefaultCommand {
+    /// Set the default for the chat's or folder's project, or the machine's outside one.
     Set {
         backend: Backend,
         #[arg(long)]
         flavor: Option<String>,
+        /// Set the machine's default, which projects without their own follow.
+        #[arg(long)]
+        machine: bool,
     },
-    Clear,
+    /// Return the project to the machine's default, or clear the machine's outside a project.
+    Clear {
+        /// Clear the machine's default instead.
+        #[arg(long)]
+        machine: bool,
+    },
 }
 #[derive(Debug, Args)]
 pub struct ConfigureArgs {
@@ -250,6 +252,9 @@ pub struct ConfigureArgs {
     partition: Option<String>,
     #[arg(long)]
     account: Option<String>,
+    /// Default `#SBATCH --qos` for Slurm runs.
+    #[arg(long)]
+    qos: Option<String>,
     #[arg(long)]
     time_limit: Option<String>,
     /// Default `#SBATCH --cpus-per-task` for Slurm runs.
@@ -258,6 +263,14 @@ pub struct ConfigureArgs {
     /// Default `#SBATCH --mem` for Slurm runs (64G, 4000M, or megabytes).
     #[arg(long)]
     mem: Option<String>,
+    /// An extra `#SBATCH` option for every Slurm run, such as --sbatch-arg='--rsc p=1:g=1';
+    /// repeat for several. Replaces the saved list.
+    #[arg(long = "sbatch-arg", value_name = "ARG", allow_hyphen_values = true)]
+    sbatch_args: Vec<String>,
+    /// true (the default) writes `#SBATCH --ntasks=1` into every Slurm job; false leaves it out,
+    /// for clusters that refuse it.
+    #[arg(long)]
+    request_one_task: Option<bool>,
     #[arg(long)]
     context: Option<String>,
     #[arg(long)]
@@ -275,9 +288,6 @@ pub struct ConfigureArgs {
 pub struct ConnectArgs {
     #[command(flatten)]
     check: CheckArgs,
-    /// Idle lifetime for a new SSH master, in seconds (default: 86400; 0 means indefinite).
-    #[arg(long)]
-    persist: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -341,15 +351,18 @@ impl ConfigureArgs {
                 "host",
                 "partition",
                 "account",
+                "qos",
                 "timeLimit",
                 "cpusPerTask",
                 "mem",
                 "remoteRoot",
                 "keepRemoteRuns",
+                "sbatchArgs",
+                "requestOneTask",
             ],
             "k8s" => &["context", "namespace"],
             "ray" => &["address"],
-            "hf" => &["token"],
+            "hf" => &["token", "namespace"],
             "tinker" => &["key"],
             "modal" => &["tokenId", "tokenSecret"],
             _ => return Err(anyhow!("{backend} has no editable settings.")),
@@ -362,6 +375,7 @@ impl ConfigureArgs {
             ("defaultHost", self.default_host),
             ("partition", self.partition),
             ("account", self.account),
+            ("qos", self.qos),
             ("timeLimit", self.time_limit),
             ("mem", self.mem),
             ("context", self.context),
@@ -375,8 +389,14 @@ impl ConfigureArgs {
         if let Some(keep) = self.keep_remote_runs {
             body.insert("keepRemoteRuns".into(), json!(keep));
         }
+        if let Some(one_task) = self.request_one_task {
+            body.insert("requestOneTask".into(), json!(one_task));
+        }
         if let Some(cpus) = self.cpus_per_task {
             body.insert("cpusPerTask".into(), json!(cpus));
+        }
+        if !self.sbatch_args.is_empty() {
+            body.insert("sbatchArgs".into(), json!(self.sbatch_args));
         }
         if let Some(path) = self.credentials_file {
             let credentials: Map<String, Value> = serde_json::from_str(&read_input(&path)?)
@@ -412,6 +432,8 @@ impl ConfigureArgs {
                 "default-host" => "defaultHost",
                 "remote-root" => "remoteRoot",
                 "keep-remote-runs" => "keepRemoteRuns",
+                "sbatch-arg" => "sbatchArgs",
+                "request-one-task" => "requestOneTask",
                 other => other,
             };
             if !allowed.contains(&key)
@@ -431,6 +453,10 @@ impl ConfigureArgs {
                     json!(0)
                 } else if key == "keepRemoteRuns" {
                     json!(false)
+                } else if key == "requestOneTask" {
+                    json!(true)
+                } else if key == "sbatchArgs" {
+                    json!([])
                 } else {
                     json!("")
                 },
@@ -461,54 +487,97 @@ impl ConfigureArgs {
     }
 }
 
+async fn set_default(
+    backend: Option<&str>,
+    flavor: Option<String>,
+    machine: bool,
+) -> Result<Value> {
+    relay::<settings::SetComputeDefault>(
+        &(),
+        &settings::SetComputeDefaultReq {
+            backend: backend.map(str::to_owned),
+            flavor,
+            project_id: (!machine).then(|| crate::local::resolve::CURRENT_PROJECT.to_owned()),
+        },
+    )
+    .await
+}
+
+async fn configure(backend: Backend, body: &Value) -> Result<Value> {
+    relay::<settings::ConfigureBackend>(
+        &settings::BackendPath {
+            backend: backend.name().to_owned(),
+        },
+        body,
+    )
+    .await
+}
+
+async fn show(backend: Backend) -> Result<Value> {
+    match backend {
+        Backend::Local => relay::<settings::GetLocalSettings>(&(), &()).await,
+        Backend::Ssh => relay::<settings::GetSshSettings>(&(), &()).await,
+        Backend::Slurm => relay::<settings::GetSlurmSettings>(&(), &()).await,
+        Backend::Ray => relay::<settings::GetRaySettings>(&(), &()).await,
+        Backend::Hf => relay::<settings::GetHfSettings>(&(), &()).await,
+        Backend::Modal => relay::<settings::GetModalSettings>(&(), &()).await,
+        Backend::Tinker => relay::<settings::GetTinkerSettings>(&(), &()).await,
+        Backend::K8s => relay::<settings::GetK8sSettings>(&(), &()).await,
+        Backend::Vercel => relay::<settings::GetVercelSettings>(&(), &()).await,
+        Backend::Openresearch => {
+            relay::<crate::commands::up::openresearch_settings::GetOpenResearchSettings>(&(), &())
+                .await
+        }
+    }
+}
+
 async fn run_command(command: ComputeCommand, json_output: bool) -> Result<()> {
     if let ComputeCommand::Test(ref args) = command {
         validate_check(args)?;
     }
     if let ComputeCommand::Connect(ref args) = command {
         validate_check(&args.check)?;
-        if args.persist.is_some()
-            && (!cfg!(unix) || !matches!(args.check.backend, Backend::Ssh | Backend::Slurm))
-        {
-            return Err(anyhow!("--persist requires SSH or Slurm on Unix."));
-        }
         if json_output {
             return Err(anyhow!(
                 "connect is interactive; use test --json for machine-readable checks."
             ));
         }
-        connect(&args.check, args.persist).await?;
+        if !matches!(args.check.backend, Backend::Ssh | Backend::Slurm) {
+            connect(&args.check).await?;
+        }
     }
     let is_check = matches!(
         command,
         ComputeCommand::Test(_) | ComputeCommand::Connect(_)
     );
     let value = match command {
+        ComputeCommand::Test(args) => check(&args, "test").await?,
+        ComputeCommand::Connect(ConnectArgs { check: args }) => check(&args, "connect").await?,
         ComputeCommand::Catalog(a) => return catalog(a, json_output).await,
-        ComputeCommand::Status => settings::status().await?,
-        ComputeCommand::Show { backend } => settings::show(backend.name()).await?,
-        ComputeCommand::Default { command } => match command {
-            DefaultCommand::Set { backend, flavor } => {
-                settings::default(Some(backend.name().into()), flavor).await?
-            }
-            DefaultCommand::Clear => settings::default(None, None).await?,
-        },
-        ComputeCommand::Configure(args) => {
-            let backend = args.backend.name();
-            settings::configure(backend, (*args).body()?).await?
-        }
-        ComputeCommand::Test(args) | ComputeCommand::Connect(ConnectArgs { check: args, .. }) => {
-            settings::check(
-                args.backend.name(),
-                args.host,
-                args.container,
-                args.no_container,
-                args.address,
+        ComputeCommand::Status => {
+            relay::<settings::GetComputeSettings>(
+                &(),
+                &settings::ComputeSettingsQuery {
+                    project_id: Some(crate::local::resolve::CURRENT_PROJECT.to_owned()),
+                },
             )
             .await?
         }
+        ComputeCommand::Show { backend } => show(backend).await?,
+        ComputeCommand::Default { command } => match command {
+            DefaultCommand::Set {
+                backend,
+                flavor,
+                machine,
+            } => set_default(Some(backend.name()), flavor, machine).await?,
+            DefaultCommand::Clear { machine } => set_default(None, None, machine).await?,
+        },
+        ComputeCommand::Configure(args) => {
+            let backend = args.backend;
+            configure(backend, &(*args).body()?).await?
+        }
         ComputeCommand::SshConfig { command } => match command {
-            SshConfigCommand::Show => settings::read_ssh_config().await?,
+            SshConfigCommand::Show => relay::<settings::GetSshConfig>(&(), &()).await?,
             SshConfigCommand::Set {
                 file,
                 previous_file,
@@ -516,7 +585,14 @@ async fn run_command(command: ComputeCommand, json_output: bool) -> Result<()> {
                 if file == "-" && previous_file == "-" {
                     return Err(anyhow!("Only one input can use stdin."));
                 }
-                settings::write_ssh_config(read_input(&file)?, read_input(&previous_file)?).await?
+                relay::<settings::SaveSshConfig>(
+                    &(),
+                    &settings::SaveSshConfigReq {
+                        content: read_input(&file)?,
+                        previous_content: read_input(&previous_file)?,
+                    },
+                )
+                .await?
             }
         },
         ComputeCommand::Instructions { command } => {
@@ -553,6 +629,36 @@ async fn run_command(command: ComputeCommand, json_output: bool) -> Result<()> {
     Ok(())
 }
 
+async fn check(args: &CheckArgs, action: &str) -> Result<Value> {
+    let body = ComputeArgs {
+        backend: Some(args.backend.name().to_owned()),
+        host: args.host.clone(),
+        container: args.container.clone(),
+        no_container: args.no_container,
+        address: args.address.clone(),
+        caller_python_overrides: Some(compute::jobs::caller_python_overrides()),
+        prompt: None,
+    };
+    if action == "connect" && matches!(args.backend, Backend::Ssh | Backend::Slurm) {
+        use std::io::IsTerminal as _;
+        if !std::io::stdin().is_terminal() {
+            return Err(anyhow!("connect requires a terminal for login/MFA. Use configure with --credentials-file - for unattended credential setup."));
+        }
+        let prompt: remote::transport::Prompt = std::sync::Arc::new(|question| {
+            Box::pin(async move { Ok(Some(secret_prompt(&question).await?)) })
+        });
+        return crate::plane::local_plane::connect(body, prompt).await;
+    }
+    invoke::<Compute>(
+        &ComputeActionPath {
+            action: action.to_owned(),
+        },
+        &body,
+    )
+    .await
+    .map(|check| check.0)
+}
+
 fn validate_check(args: &CheckArgs) -> Result<()> {
     let name = args.backend.name();
     if args.host.is_some() && !matches!(name, "ssh" | "slurm") {
@@ -568,7 +674,7 @@ fn validate_check(args: &CheckArgs) -> Result<()> {
 }
 
 fn instructions_path() -> std::path::PathBuf {
-    crate::config::config_dir().join("compute/CUSTOM.md")
+    system::paths::config_dir().join("compute/CUSTOM.md")
 }
 fn revision(content: &str) -> String {
     use sha2::{Digest, Sha256};
@@ -615,81 +721,19 @@ fn instructions_write(path: &std::path::Path, content: &str, expected: &str) -> 
             "Custom instructions changed. Read them again before saving."
         ));
     }
-    crate::local::git::atomic_write_with_mode(path, content.as_bytes(), Some(0o600))?;
+    system::paths::atomic_write_with_mode(path, content.as_bytes(), Some(0o600))?;
     instructions_read(path)
 }
 
-async fn connect(args: &CheckArgs, persist: Option<u64>) -> Result<()> {
+async fn connect(args: &CheckArgs) -> Result<()> {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
         return Err(anyhow!("connect requires a terminal for login/MFA. Use configure with --credentials-file - for unattended credential setup."));
     }
     match args.backend {
-        Backend::Ssh | Backend::Slurm => {
-            let host = match &args.host {
-                Some(host) => Some(host.clone()),
-                None => match args.backend {
-                    Backend::Ssh => crate::config::ssh_settings()?.default_host,
-                    _ => {
-                        crate::jobs::slurm::load_settings()?
-                            .unwrap_or_default()
-                            .host
-                    }
-                },
-            }
-            .ok_or_else(|| anyhow!("Pass --host or configure a default host."))?;
-            let target = crate::jobs::ssh::SshTarget::alias(&host);
-            #[cfg(unix)]
-            if !crate::jobs::ssh::service::healthy(&target).await {
-                let connection = crate::jobs::ssh::interactive_args(&target, persist, None).await?;
-                interactive_command("ssh", &connection.args).await?;
-                if let Some(warning) = crate::jobs::ssh::setup_connection_sharing(&target).await {
-                    eprintln!("orx: warning: {warning}");
-                }
-            }
-            #[cfg(windows)]
-            {
-                let _ = persist;
-                use crate::jobs::ssh::service;
-                let start = service::request(&target, json!({"op":"connect_start"})).await?;
-                let attempt = start["attempt"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("Missing SSH login attempt"))?;
-                let result = async {
-                    loop {
-                        let status = service::request(
-                            &target,
-                            json!({"op":"connect_status", "attempt":attempt}),
-                        )
-                        .await?;
-                        if status["done"] == true {
-                            if let Some(error) = status["error"].as_str() {
-                                return Err(anyhow!(error.to_owned()));
-                            }
-                            return Ok(());
-                        }
-                        if let Some(prompt) = status["prompt"].as_str() {
-                            let answer = secret_prompt(prompt).await?;
-                            service::request(
-                                &target,
-                                json!({"op":"connect_answer", "attempt":attempt, "answer":answer}),
-                            )
-                            .await?;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                    }
-                }
-                .await;
-                let _ =
-                    service::request(&target, json!({"op":"connect_cancel", "attempt":attempt}))
-                        .await;
-                result?;
-            }
-            crate::jobs::ssh::service::attach(&target).await?;
-        }
         Backend::Hf => {
             interactive_command("hf", &["auth".into(), "login".into()]).await?;
-            use crate::jobs::huggingface::{resolve_token_with_source, TokenSource};
+            use compute::jobs::huggingface::{resolve_token_with_source, TokenSource};
             if let Ok((_, TokenSource::Env | TokenSource::OpenresearchEnv)) =
                 resolve_token_with_source()
             {
@@ -697,12 +741,16 @@ async fn connect(args: &CheckArgs, persist: Option<u64>) -> Result<()> {
             }
         }
         Backend::Modal => {
-            settings::configure("modal", json!({"tokenId": secret_prompt("Modal token ID").await?, "tokenSecret": secret_prompt("Modal token secret").await?})).await?;
+            configure(
+                Backend::Modal,
+                &json!({"tokenId": secret_prompt("Modal token ID").await?, "tokenSecret": secret_prompt("Modal token secret").await?}),
+            )
+            .await?;
         }
         Backend::Tinker => {
-            settings::configure(
-                "tinker",
-                json!({"key": secret_prompt("Tinker API key").await?}),
+            configure(
+                Backend::Tinker,
+                &json!({"key": secret_prompt("Tinker API key").await?}),
             )
             .await?;
         }
@@ -711,6 +759,7 @@ async fn connect(args: &CheckArgs, persist: Option<u64>) -> Result<()> {
                 alphaxiv: false,
                 api_url: None,
                 non_interactive: false,
+                device: false,
             })
             .await?;
             super::ssh_key::add(None).await?;
@@ -722,16 +771,16 @@ async fn connect(args: &CheckArgs, persist: Option<u64>) -> Result<()> {
                  Environment. Check them with `orx compute test vercel`."
             );
         }
-        Backend::Local | Backend::Ray | Backend::K8s => {}
+        Backend::Local | Backend::Ray | Backend::K8s | Backend::Ssh | Backend::Slurm => {}
     }
     Ok(())
 }
 
 async fn interactive_command(program: &str, args: &[String]) -> Result<()> {
-    let path = crate::local::shell_env::find_on_path(program).ok_or_else(|| {
+    let path = system::shell_env::find(program).ok_or_else(|| {
         anyhow!("{program} is not installed. Install it, then retry compute connect.")
     })?;
-    let mut command = tokio::process::Command::new(path);
+    let mut command = system::process::tokio_command(path);
     command.args(args);
     if program == "ssh" {
         command.env("ORX_SSH_PROBE", "1");
@@ -750,41 +799,8 @@ fn credential_line(value: &str) -> &str {
         .unwrap_or(value)
 }
 
-#[cfg(unix)]
 async fn secret_prompt(label: &str) -> Result<String> {
-    use std::process::{Command, Stdio};
-    struct RestoreEcho(String);
-    impl Drop for RestoreEcho {
-        fn drop(&mut self) {
-            let _ = Command::new("stty")
-                .arg(&self.0)
-                .stdin(Stdio::inherit())
-                .status();
-            eprintln!();
-        }
-    }
-    let original = Command::new("stty")
-        .arg("-g")
-        .stdin(Stdio::inherit())
-        .output()?;
-    if !original.status.success() {
-        return Err(anyhow!(
-            "Cannot read terminal settings; use --credentials-file instead."
-        ));
-    }
-    let original = String::from_utf8(original.stdout)?.trim().to_owned();
-    eprint!("{label}: ");
-    if !Command::new("stty")
-        .arg("-echo")
-        .stdin(Stdio::inherit())
-        .status()?
-        .success()
-    {
-        return Err(anyhow!(
-            "Cannot disable terminal echo; use --credentials-file instead."
-        ));
-    }
-    let _restore = RestoreEcho(original);
+    let _echo = EchoOff::new(label)?;
     tokio::select! {
         value = tokio::task::spawn_blocking(|| -> Result<String> {
             let mut value = String::new();
@@ -794,94 +810,89 @@ async fn secret_prompt(label: &str) -> Result<String> {
         _ = tokio::signal::ctrl_c() => Err(anyhow!("Credential entry cancelled.")),
     }
 }
-#[cfg(windows)]
-async fn secret_prompt(label: &str) -> Result<String> {
-    eprintln!("{label}");
-    let output = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", "$s = Read-Host 'Credential' -AsSecureString; [System.Net.NetworkCredential]::new('', $s).Password"]).stdin(std::process::Stdio::inherit()).output()?;
-    if !output.status.success() {
-        return Err(anyhow!(
-            "Credential prompt failed; use --credentials-file instead."
-        ));
+
+#[cfg(unix)]
+struct EchoOff(String);
+
+#[cfg(unix)]
+impl EchoOff {
+    fn new(label: &str) -> Result<Self> {
+        use std::process::Stdio;
+        let original = system::process::command("stty")
+            .arg("-g")
+            .stdin(Stdio::inherit())
+            .output()?;
+        if !original.status.success() {
+            return Err(anyhow!(
+                "Cannot read terminal settings; use --credentials-file instead."
+            ));
+        }
+        let original = String::from_utf8(original.stdout)?.trim().to_owned();
+        eprint!("{label}: ");
+        if !system::process::command("stty")
+            .arg("-echo")
+            .stdin(Stdio::inherit())
+            .status()?
+            .success()
+        {
+            return Err(anyhow!(
+                "Cannot disable terminal echo; use --credentials-file instead."
+            ));
+        }
+        Ok(Self(original))
     }
-    Ok(credential_line(&String::from_utf8(output.stdout)?).to_owned())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser;
-
-    #[test]
-    fn credential_entry_preserves_spaces_and_removes_only_the_submitted_newline() {
-        for newline in ["\n", "\r\n", ""] {
-            assert_eq!(
-                credential_line(&format!(" \tsecret \t{newline}")),
-                " \tsecret \t"
-            );
-        }
-        assert_eq!(credential_line("\n"), "");
-        assert_eq!(credential_line("secret\r"), "secret\r");
+#[cfg(unix)]
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        let _ = system::process::command("stty")
+            .arg(&self.0)
+            .stdin(std::process::Stdio::inherit())
+            .status();
+        eprintln!();
     }
+}
 
-    #[test]
-    fn configuration_rejects_unsupported_and_conflicting_fields() {
-        let body = |flags: &[&str]| {
-            let cli = crate::Cli::try_parse_from(
-                ["orx", "compute", "configure"]
-                    .into_iter()
-                    .chain(flags.iter().copied()),
-            )
-            .unwrap();
-            let Some(crate::Command::Compute(crate::ComputeArgs {
-                command: Some(ComputeCommand::Configure(args)),
-                ..
-            })) = cli.command
-            else {
-                panic!()
-            };
-            (*args).body()
+#[cfg(windows)]
+struct EchoOff(windows_sys::Win32::System::Console::CONSOLE_MODE);
+
+#[cfg(windows)]
+impl EchoOff {
+    fn new(label: &str) -> Result<Self> {
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
         };
-        assert!(body(&["ray", "--host", "lab"]).is_err());
-        assert!(body(&["slurm", "--time-limit", "24h", "--clear", "time-limit"]).is_err());
-        assert_eq!(
-            body(&["slurm", "--clear", "time-limit"]).unwrap(),
-            json!({"timeLimit":""})
-        );
-        assert_eq!(
-            body(&["slurm", "--cpus-per-task", "8", "--mem", "64G"]).unwrap(),
-            json!({"cpusPerTask":8, "mem":"64G"})
-        );
-        assert_eq!(
-            body(&["slurm", "--clear", "cpus-per-task", "--clear", "mem"]).unwrap(),
-            json!({"cpusPerTask":0, "mem":""})
-        );
-        assert!(body(&["ssh", "--host", "lab", "--mem", "64G"]).is_err());
-        assert!(crate::Cli::try_parse_from([
-            "orx",
-            "compute",
-            "configure",
-            "slurm",
-            "--cpus-per-task",
-            "0"
-        ])
-        .is_err());
-        assert_eq!(
-            body(&["ssh", "--host", "lab", "--clear", "container"]).unwrap(),
-            json!({"host":"lab", "container":null})
-        );
-        assert_eq!(
-            body(&["ssh", "--host", "lab", "--remote-root", "/scratch/me/orx"]).unwrap(),
-            json!({"host":"lab", "remoteRoot":"/scratch/me/orx"})
-        );
-        assert_eq!(
-            body(&["slurm", "--clear", "remote-root"]).unwrap(),
-            json!({"remoteRoot":""})
-        );
-        assert_eq!(
-            body(&["ssh", "--host", "lab", "--keep-remote-runs", "true"]).unwrap(),
-            json!({"host":"lab", "keepRemoteRuns":true})
-        );
-        assert!(body(&["ssh", "--remote-root", "/scratch/me/orx"]).is_err());
-        assert!(crate::Cli::try_parse_from(["orx", "compute", "status", "--json"]).is_ok());
+        let mut original = 0;
+        // SAFETY: reads the mode of this process's own input handle.
+        if unsafe { GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut original) } == 0 {
+            return Err(anyhow!(
+                "Cannot read console settings; use --credentials-file instead."
+            ));
+        }
+        eprint!("{label}: ");
+        // SAFETY: as above.
+        if unsafe {
+            SetConsoleMode(
+                GetStdHandle(STD_INPUT_HANDLE),
+                original & !ENABLE_ECHO_INPUT,
+            )
+        } == 0
+        {
+            return Err(anyhow!(
+                "Cannot disable console echo; use --credentials-file instead."
+            ));
+        }
+        Ok(Self(original))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Console::{GetStdHandle, SetConsoleMode, STD_INPUT_HANDLE};
+        // SAFETY: restores the mode read from the same handle.
+        unsafe { SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), self.0) };
+        eprintln!();
     }
 }

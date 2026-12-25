@@ -2,7 +2,6 @@
 @import "tailwindcss/theme.css" layer(theme);
 @import "./theme.css";
 @import "./base.css";
-@import "@xyflow/react/dist/style.css" layer(vendor);
 @import "@xterm/xterm/css/xterm.css" layer(vendor);
 /* Must match rehype-katex's bundled version; skew breaks \boxed. */
 @import "katex/dist/katex.min.css" layer(vendor);
@@ -14,4 +13,6 @@
 /* The Windows app, where the page draws the caption buttons at the top-right. */
 @custom-variant win-titlebar (&:where(.win-titlebar *));
 @source "../index.html";
+@source "../public/update-overlay.js";
 @source ".";
+@source not inline("table");

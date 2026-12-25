@@ -1,32 +1,36 @@
-//! Lists a project's runs as a table, newest first.
+use crate::commands::up::ProjectIdPath;
+use crate::plane::local_plane::invoke;
+use runs::commands::{ListProjectRuns, ProjectRunsQuery};
+use runs::run::Run;
+use system::error::Result;
+use system::output::{format_duration, print_table};
 
-use crate::error::Result;
-use crate::output::{format_duration, print_table};
-use crate::plane::resolve_project;
-use crate::store::Store;
-
-/// Lists a project's runs as a table, newest first.
 pub async fn run(args: crate::RunsArgs) -> Result<()> {
-    let store = Store::open()?;
-    let plane = resolve_project(store, &args.project_id)?;
-    let listing = plane.list_runs().await?;
-
-    let filtered: Vec<_> = match &args.experiment {
-        Some(exp_id) => listing
-            .runs
-            .into_iter()
-            .filter(|r| &r.experiment_id == exp_id)
-            .collect(),
-        None => listing.runs,
-    };
+    let project = args
+        .project_id
+        .as_deref()
+        .unwrap_or(crate::local::resolve::CURRENT_PROJECT);
+    let listing = invoke::<ListProjectRuns>(
+        &ProjectIdPath {
+            id: project.to_owned(),
+        },
+        &ProjectRunsQuery {
+            stages: true,
+            experiment: args.experiment.clone(),
+        },
+    )
+    .await?;
+    let filtered: Vec<Run> = listing.runs.into_iter().map(|run| run.run).collect();
+    let stages: std::collections::HashMap<String, Vec<orx_signals::Phase>> =
+        serde_json::from_value(serde_json::Value::Object(
+            listing.stages.unwrap_or_default(),
+        ))?;
 
     if filtered.is_empty() {
         println!("No runs found.");
         return Ok(());
     }
 
-    // Collect why each failed run failed, to print under the table — the reason
-    // (provider error on spin-up failures) doesn't fit a fixed-width column.
     let failures: Vec<(String, String)> = filtered
         .iter()
         .filter_map(|r| r.failure_detail().map(|d| (r.id.clone(), d)))
@@ -37,18 +41,22 @@ pub async fn run(args: crate::RunsArgs) -> Result<()> {
         .map(|r| {
             vec![
                 r.id.clone(),
-                r.status.clone(),
+                r.display_status().into(),
                 listing
-                    .titles
+                    .experiment_titles
                     .get(&r.experiment_id)
-                    .cloned()
-                    .unwrap_or_else(|| r.experiment_id.clone()),
+                    .and_then(serde_json::Value::as_str)
+                    .map_or_else(|| r.experiment_id.clone(), str::to_owned),
                 match &r.commit_sha {
                     Some(sha) => sha.chars().take(7).collect::<String>(),
                     None => "—".to_string(),
                 },
-                format_duration(r.duration_secs),
-                r.updated_display.clone(),
+                if r.never_started() {
+                    "—".to_string()
+                } else {
+                    format_duration(r.duration_secs())
+                },
+                crate::local::fmt_ago(r.updated_at),
             ]
         })
         .collect();
@@ -64,6 +72,33 @@ pub async fn run(args: crate::RunsArgs) -> Result<()> {
         ],
         &rows,
     );
+
+    for run in &filtered {
+        if let Some(phases) = stages.get(&run.id) {
+            let stages: Vec<String> = phases
+                .iter()
+                .map(|phase| {
+                    let duration = match (phase.started_at, phase.ended_at) {
+                        (Some(start), Some(end)) if end >= start => {
+                            format_duration((end - start) / 1000)
+                        }
+                        _ => "unknown".to_owned(),
+                    };
+                    format!("{} {duration}", phase.name)
+                })
+                .collect();
+            if !stages.is_empty() {
+                println!("{}  stages: {}", run.id, stages.join(", "));
+            }
+        }
+
+        for detail in [run.waiting_detail(), run.contact_detail()]
+            .into_iter()
+            .flatten()
+        {
+            println!("{}  {detail}", run.id);
+        }
+    }
 
     if !failures.is_empty() {
         println!();

@@ -1,10 +1,14 @@
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import { WorkspaceDomContext } from "../WorkspaceDom";
+import { useWorkspace } from "../workspace";
 import type { DialogContentProps } from "../dialog";
-import { useEffect, useRef, useState } from "react";
+
 import { useQuery } from "@tanstack/react-query";
-import { saveAcpHarness, testAcpHarness, listAcpPresets, type AcpDefinition } from "../api";
-import { workspaceKey } from "../queries/client";
+import type { AcpDefinition } from "../api";
+
 import { formatAcpCommand, parseAcpCommand, validAcpLaunch } from "../acp";
 import { m } from "../paraglide/messages.js";
+import { mutSaveAcpHarness } from "../queries/settings";
 import { OptionPicker } from "./ModelPicker";
 import { Button, DialogContent, DialogTitle, Input } from "./ui";
 
@@ -13,6 +17,12 @@ export function AcpHarnessDialog({ definition, customOnly = false, cancel, confi
   definition?: AcpDefinition;
   onSaved: (id: AcpDefinition["id"]) => void;
 }) {
+  const { id: elementId } = useContext(WorkspaceDomContext);
+
+  const workspace = useWorkspace();
+  const { workspaceKey } = workspace;
+  const { listAcpPresets, testAcpHarness } = workspace.api;
+
   const cancelled = useRef(false);
   if (isDisabled && !isPending) cancelled.current = true;
 
@@ -24,7 +34,7 @@ export function AcpHarnessDialog({ definition, customOnly = false, cancel, confi
   const presets = useQuery({ queryKey: workspaceKey("getAcpPresets"), queryFn: listAcpPresets, enabled: !customOnly });
   const [preset, setPreset] = useState<string | null>(definition || customOnly ? "custom" : null);
   const [name, setName] = useState(definition?.name ?? "");
-  const [command, setCommand] = useState(definition ? formatAcpCommand(definition.executable, definition.arguments) : "");
+  const [command, setCommand] = useState(definition ? formatAcpCommand(definition.executable, definition.arguments ?? []) : "");
   const [commandTouched, setCommandTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [connected, setConnected] = useState<string | null>(null);
@@ -33,19 +43,19 @@ export function AcpHarnessDialog({ definition, customOnly = false, cancel, confi
   const valid = parsed !== null && validAcpLaunch(name, parsed.executable, parsed.arguments);
   const invalidCommand = commandTouched && command.trim().length > 0 && !parsed;
   const launch = parsed ? { name, ...parsed } : null;
-  const changePreset = (id: string) => {
+  const changePreset = useCallback((id: string) => {
     const selected = presets.data?.find((option) => option.id === id);
     if (id !== "custom" && !selected) return;
     setPreset(id);
     setName(selected?.name ?? "");
-    setCommand(selected ? formatAcpCommand(selected.executable, selected.arguments) : "");
+    setCommand(selected ? formatAcpCommand(selected.executable, selected.arguments ?? []) : "");
     setCommandTouched(false);
     setConnected(null);
     setError(null);
-  };
+  }, [presets.data]);
   useEffect(() => {
     if (preset === null && presets.data?.[0]) changePreset(presets.data[0].id);
-  }, [preset, presets.data]);
+  }, [preset, presets.data, changePreset]);
   const run = async (test: boolean) => {
     if (busy || !valid || !launch) return;
     if (test) setBusy(true);
@@ -60,10 +70,10 @@ export function AcpHarnessDialog({ definition, customOnly = false, cancel, confi
           const result = await testAcpHarness(launch);
           const selected = presets.data?.find((option) => option.id === preset);
           if (!selected) return;
-          const unchanged = selected.name === launch.name && selected.executable === launch.executable && selected.arguments.length === launch.arguments.length && selected.arguments.every((argument, index) => argument === launch.arguments[index]);
-          onSaved(unchanged ? result.harnessId ?? selected.id : (await saveAcpHarness(launch)).id);
+          const unchanged = selected.name === launch.name && selected.executable === launch.executable && (selected.arguments ?? []).length === launch.arguments.length && (selected.arguments ?? []).every((argument, index) => argument === launch.arguments[index]);
+          onSaved(unchanged ? result.harnessId ?? selected.id : (await mutSaveAcpHarness.runAsHeadlessPromise(workspace, launch, undefined, {})).id);
         } else {
-          onSaved((await saveAcpHarness(launch, definition?.id)).id);
+          onSaved((await mutSaveAcpHarness.runAsHeadlessPromise(workspace, launch, definition?.id, {})).id);
         }
       }
     } catch (error) {
@@ -86,9 +96,9 @@ export function AcpHarnessDialog({ definition, customOnly = false, cancel, confi
         <div className={`flex flex-col gap-3${preset === "custom" ? "" : " mt-3"}`}>
         <label className="flex flex-col gap-1 text-sm text-subtext">{m.acp_name()}<Input value={name} onChange={(event) => setName(event.target.value)} /></label>
         <div className="flex flex-col gap-1">
-          <label className="flex flex-col gap-1 text-sm text-subtext">{m.acp_executable()}<Input placeholder="kimi acp" spellCheck={false} autoCapitalize="none" autoComplete="off" aria-describedby={invalidCommand ? "acp-command-error" : "acp-command-help"} aria-invalid={invalidCommand || undefined} value={command} onBlur={() => setCommandTouched(true)} onChange={(event) => { setCommand(event.target.value); setConnected(null); setError(null); }} /></label>
-          <div id="acp-command-help" className="text-sm leading-snug text-subtext">{m.acp_command_help()}</div>
-          {invalidCommand && <div id="acp-command-error" role="alert" className="text-sm text-accent-red">{m.acp_command_invalid()}</div>}
+          <label className="flex flex-col gap-1 text-sm text-subtext">{m.acp_executable()}<Input placeholder="kimi acp" spellCheck={false} autoCapitalize="none" autoComplete="off" aria-describedby={invalidCommand ? elementId("acp-command-error") : elementId("acp-command-help")} aria-invalid={invalidCommand || undefined} value={command} onBlur={() => setCommandTouched(true)} onChange={(event) => { setCommand(event.target.value); setConnected(null); setError(null); }} /></label>
+          <div id={elementId("acp-command-help")} className="text-sm leading-snug text-subtext">{m.acp_command_help()}</div>
+          {invalidCommand && <div id={elementId("acp-command-error")} role="alert" className="text-sm text-accent-red">{m.acp_command_invalid()}</div>}
         </div>
         </div>
         </details>}

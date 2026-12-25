@@ -1,0 +1,479 @@
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use futures::StreamExt;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
+use system::error::{anyhow, bail, Context, Result};
+
+use crate::registry::agent;
+use agents_shared::accounts::installs::{self, node, parse, root, ManagedCopy, NODE};
+pub use agents_shared::accounts::releases::Release;
+use agents_shared::accounts::releases::{self, Format, Install};
+
+mod catalog;
+pub use catalog::{key, supported};
+
+fn catalog() -> impl Iterator<Item = &'static ManagedCopy> {
+    agents_acp::COPIES
+        .iter()
+        .chain([&agents_cursor::COPY, &agents_antigravity::COPY, &NODE])
+}
+
+pub fn product(key: &str) -> Option<&'static ManagedCopy> {
+    [
+        &agents_claude::COPY,
+        &agents_codex::COPY,
+        &agents_opencode::COPY,
+    ]
+    .into_iter()
+    .chain(catalog())
+    .find(|copy| copy.key == key)
+}
+
+fn package(harness: &str) -> Option<&'static str> {
+    product(harness)?.package
+}
+
+fn executable(harness: &str, release: &Path) -> PathBuf {
+    match product(harness) {
+        Some(copy) => installs::executable(copy, release),
+        None => release.join(format!("{harness}{}", std::env::consts::EXE_SUFFIX)),
+    }
+}
+
+pub fn source(harness: &str) -> Option<&'static str> {
+    Some(product(&key(harness))?.source)
+}
+
+pub fn installed(harness: &str) -> Option<(PathBuf, semver::Version)> {
+    installs::installed(product(&key(harness))?)
+}
+
+pub fn version_of(bin: &Path) -> Option<semver::Version> {
+    installs::version_of(product(&installs::key_of(bin)?)?, bin)
+}
+
+pub fn harnesses() -> impl Iterator<Item = &'static str> {
+    [
+        &agents_claude::COPY,
+        &agents_codex::COPY,
+        &agents_opencode::COPY,
+    ]
+    .into_iter()
+    .chain(catalog())
+    .map(|copy| copy.key)
+    .filter(|id| *id != "node")
+}
+
+pub fn runtime(harness: &str) -> Option<&'static str> {
+    product(harness)?.runtime
+}
+
+fn install_hooks(harness: &str) -> Option<&'static dyn Install> {
+    product(harness)?.install
+}
+
+pub fn lock_installations() -> Result<system::lock::FileLock> {
+    try_lock_installations()?.ok_or_else(|| {
+        anyhow!("Another agent install or removal is in progress. Try again when it finishes.")
+    })
+}
+
+pub fn try_lock_installations() -> Result<Option<system::lock::FileLock>> {
+    let root = system::paths::config_dir();
+    std::fs::create_dir_all(&root)
+        .with_context(|| format!("Couldn't create {}", root.display()))?;
+    let path = root.join("managed-agents.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("Couldn't open {}", path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(system::lock::FileLock::new(lock))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(anyhow!("Couldn't lock {}: {error}", path.display()))
+        }
+    }
+}
+
+pub async fn user_install(harness: &str) -> Option<(PathBuf, semver::Version)> {
+    let harness = key(harness);
+    if let Some(install) = install_hooks(&harness).filter(|install| install.own_user_install()) {
+        return install.user_install().await;
+    }
+    match user_probe(&harness).await? {
+        (bin, agents_shared::detect::BinProbe::Answered(Some(line))) => Some((bin, parse(&line)?)),
+        _ => None,
+    }
+}
+
+pub async fn user_install_broken(harness: &str) -> bool {
+    let harness = key(harness);
+    !install_hooks(&harness).is_some_and(Install::own_user_install)
+        && matches!(
+            user_probe(&harness).await,
+            Some((_, agents_shared::detect::BinProbe::Broken(_)))
+        )
+}
+
+async fn user_probe(harness: &str) -> Option<(PathBuf, agents_shared::detect::BinProbe)> {
+    let candidates = match harness.parse().ok().and_then(|harness| agent(&harness)) {
+        Some(agent) => agent.candidates(),
+        None => agents_acp::user_executable_path(harness)
+            .into_iter()
+            .collect(),
+    };
+    agents_shared::detect::select_working_from(candidates, None, product(harness), None).await
+}
+
+pub async fn latest(harness: &str) -> Result<Release> {
+    let client = client()?;
+    let harness = key(harness);
+    let harness = harness.as_str();
+    if catalog().any(|copy| copy.key == harness) {
+        return catalog::latest(&client, harness).await;
+    }
+    match install_hooks(harness) {
+        Some(install) => install.latest(&client).await,
+        None => bail!("orx does not install {harness}."),
+    }
+}
+
+pub async fn install(
+    harness: &str,
+    release: &Release,
+    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<PathBuf> {
+    let harness = key(harness);
+    let harness = harness.as_str();
+    if matches!(release.format, Format::Npm) {
+        let runtime = latest("node").await?;
+        Box::pin(install("node", &runtime, progress)).await?;
+    }
+    if let Some(runtime) = runtime(harness) {
+        let release = latest(runtime).await?;
+        Box::pin(install(runtime, &release, progress)).await?;
+    }
+    let parent = root().join(harness);
+    let target = parent.join(release.version.to_string());
+    let bin = executable(harness, &target);
+    if bin.is_file() && verify(harness, &bin, &release.version).await.is_ok() {
+        return Ok(bin);
+    }
+    tokio::fs::create_dir_all(&parent)
+        .await
+        .with_context(|| format!("Could not create {}", parent.display()))?;
+    let swept = parent.clone();
+    let _ = tokio::task::spawn_blocking(move || sweep_staging(&swept)).await;
+    let staging = parent.join(format!(".staging-{}", uuid::Uuid::new_v4().simple()));
+    let result = async {
+        tokio::fs::create_dir_all(&staging).await?;
+        let lock = staging.join(STAGING_LOCK);
+        let lock = std::fs::File::create(&lock)
+            .and_then(|file| file.lock().map(|()| file))
+            .with_context(|| format!("Could not lock {}", lock.display()))?;
+        let _claim = system::lock::FileLock::new(lock);
+        let download = staging.join("download");
+        let unpacked = staging.join("release");
+        if matches!(release.format, Format::Npm) {
+            progress(0, None);
+            tokio::fs::create_dir_all(&unpacked).await?;
+            catalog::npm_install(harness, release, &unpacked, progress).await?;
+            if !executable(harness, &unpacked).is_file() {
+                bail!("The package has no {harness} executable.");
+            }
+            return place(&unpacked, &target).await;
+        }
+        fetch(release, &download, progress).await?;
+        let (from, into, format) = (download.clone(), unpacked.clone(), release.format.clone());
+        let name = harness.to_string();
+        tokio::task::spawn_blocking(move || unpack(&name, &format, &from, &into))
+            .await
+            .map_err(|error| anyhow!("Unpacking failed: {error}"))??;
+        verify(harness, &executable(harness, &unpacked), &release.version).await?;
+        let hooks = install_hooks(harness);
+        let _activation = hooks.map(Install::claim).transpose()?.flatten();
+        if target.exists() {
+            tokio::fs::remove_dir_all(&target).await.with_context(|| {
+                format!("Could not replace the broken copy at {}", target.display())
+            })?;
+        }
+        if let Some(install) = hooks {
+            install.retire().await?;
+        }
+        place(&unpacked, &target).await
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    result?;
+    let mut kept_previous = false;
+    for (version, path) in copies(harness).await {
+        let previous =
+            !kept_previous && version < release.version && version.major == release.version.major;
+        kept_previous |= previous;
+        if version != release.version && !previous {
+            let _ = tokio::fs::remove_dir_all(path).await;
+        }
+    }
+    Ok(executable(harness, &target))
+}
+
+pub async fn remove_all(harness: &str) {
+    for (_, path) in copies(harness).await {
+        let _ = tokio::fs::remove_dir_all(path).await;
+    }
+}
+
+pub fn removable_key(harness: &str) -> Result<String> {
+    let key = key(harness);
+    if install_hooks(&key).is_some_and(Install::kept_current) {
+        bail!("This agent supports other accounts and providers. Turn it off in Settings → Agents instead.");
+    }
+    let runtime_only =
+        key == "node" || catalog().any(|copy| runtime(copy.key) == Some(key.as_str()));
+    if runtime_only || !catalog().any(|copy| copy.key == key) {
+        bail!("Choose an agent installed by OpenResearch to remove.");
+    }
+    Ok(key)
+}
+
+pub async fn uninstall(harness: &str) -> Result<()> {
+    uninstall_at(&root(), harness).await
+}
+
+async fn uninstall_at(root: &Path, harness: &str) -> Result<()> {
+    let key = removable_key(harness)?;
+    if std::fs::symlink_metadata(root).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        bail!("The managed agent directory is a link. Restore it before removing an agent.");
+    }
+    let keys: Vec<&str> = std::iter::once(key.as_str()).chain(runtime(&key)).collect();
+    for key in &keys {
+        let path = root.join(key);
+        if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            bail!("The managed {key} directory is a link. Restore it before removing the agent.");
+        }
+    }
+    for key in keys {
+        let path = root.join(key);
+        match tokio::fs::remove_dir_all(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "Could not remove {}. Close other apps using this agent and try again.",
+                        path.display()
+                    )
+                })
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn copies(harness: &str) -> Vec<(semver::Version, PathBuf)> {
+    let mut releases = Vec::new();
+    let Ok(mut entries) = tokio::fs::read_dir(root().join(harness)).await else {
+        return releases;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if let Some(version) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| semver::Version::parse(name).ok())
+        {
+            releases.push((version, entry.path()));
+        }
+    }
+    releases.sort_by(|a, b| b.0.cmp(&a.0));
+    releases
+}
+
+const STAGING_LOCK: &str = "install.lock";
+
+fn sweep_staging(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let older_than = |path: &Path, limit: Duration| {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > limit)
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(".staging-") {
+            continue;
+        }
+        let staging = entry.path();
+        let lock = staging.join(STAGING_LOCK);
+        let abandoned = match std::fs::File::open(&lock) {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => {
+                    drop(system::lock::FileLock::new(file));
+                    // An install creates its lock a moment before taking it.
+                    older_than(&lock, Duration::from_secs(10))
+                }
+                Err(_) => false,
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                older_than(&staging, Duration::from_secs(60 * 60))
+            }
+            Err(_) => false,
+        };
+        if abandoned {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+    }
+}
+
+async fn fetch(
+    release: &Release,
+    path: &Path,
+    progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
+) -> Result<()> {
+    let response = client()?
+        .get(&release.url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .with_context(|| format!("Could not download {}", release.url))?;
+    let total = response.content_length();
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .with_context(|| format!("Could not create {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut sha512 = sha2::Sha512::new();
+    let mut received = 0;
+    let mut body = response.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.context("The download was interrupted")?;
+        hasher.update(&chunk);
+        sha512.update(&chunk);
+        file.write_all(&chunk).await?;
+        received += chunk.len() as u64;
+        progress(received, total);
+    }
+    file.flush().await?;
+    let actual = if release.sha256.starts_with("sha512:") {
+        format!("sha512:{:x}", sha512.finalize())
+    } else {
+        format!("{:x}", hasher.finalize())
+    };
+    if !release.sha256.is_empty() && actual != release.sha256 {
+        bail!("The download does not match its published SHA-256.");
+    }
+    Ok(())
+}
+
+fn unpack(harness: &str, format: &Format, archive: &Path, into: &Path) -> Result<()> {
+    std::fs::create_dir_all(into)?;
+    let file = std::io::BufReader::new(std::fs::File::open(archive)?);
+    let bin = executable(harness, into);
+    match format {
+        Format::Npm => bail!("npm packages require the managed runtime"),
+        Format::Raw => {
+            std::fs::copy(archive, &bin)?;
+        }
+        Format::Zstd(sha256) => {
+            let mut decoder = ruzstd::decoding::StreamingDecoder::new(file)
+                .map_err(|error| anyhow!("The download is not zstd: {error}"))?;
+            let mut out = std::fs::File::create(&bin)?;
+            let mut hasher = Sha256::new();
+            let mut buffer = vec![0; 1 << 20];
+            loop {
+                let read = decoder.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                out.write_all(&buffer[..read])?;
+            }
+            out.flush()?;
+            if format!("{:x}", hasher.finalize()) != *sha256 {
+                bail!("The unpacked executable does not match its published SHA-256.");
+            }
+        }
+        Format::TarGz => tar::Archive::new(flate2::read::GzDecoder::new(file))
+            .unpack(into)
+            .context("Could not unpack the download")?,
+        Format::Zip => zip::ZipArchive::new(file)
+            .and_then(|mut archive| archive.extract(into))
+            .context("Could not unpack the download")?,
+    }
+    if !bin.is_file() {
+        let entries = std::fs::read_dir(into)?.collect::<std::io::Result<Vec<_>>>()?;
+        if entries.len() == 1 && entries[0].path().is_dir() {
+            let nested = entries[0].path();
+            for entry in std::fs::read_dir(&nested)? {
+                let entry = entry?;
+                std::fs::rename(entry.path(), into.join(entry.file_name()))?;
+            }
+            std::fs::remove_dir(nested)?;
+        }
+        if let Some(install) = install_hooks(harness) {
+            install.unpacked(into, &bin)?;
+        }
+    }
+    if !bin.is_file() {
+        bail!("The download has no {}.", bin.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+pub async fn verify(harness: &str, bin: &Path, version: &semver::Version) -> Result<()> {
+    let reported = match install_hooks(harness) {
+        Some(install) => install.version(harness, bin).await?,
+        None => releases::reported_version(harness, bin).await?,
+    };
+    if parse(&reported).as_ref() != Some(version) {
+        bail!(
+            "The downloaded {harness} reports {:?} instead of {version}.",
+            reported.trim()
+        );
+    }
+    Ok(())
+}
+
+/// Retried: antivirus and the search indexer briefly hold files that were just unpacked.
+async fn place(unpacked: &Path, target: &Path) -> Result<()> {
+    let mut attempt = 0;
+    loop {
+        match tokio::fs::rename(unpacked, target).await {
+            Ok(()) => return Ok(()),
+            Err(_) if target.is_dir() => return Ok(()),
+            Err(_) if attempt < 4 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("Could not move the release into {}", target.display())
+                })
+            }
+        }
+    }
+}
+
+fn client() -> Result<reqwest::Client> {
+    system::net::remote_client()
+        .user_agent(system::net::UA)
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .context("Could not create an HTTP client")
+}

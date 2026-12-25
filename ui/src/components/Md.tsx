@@ -1,14 +1,11 @@
+import { useWorkspace } from "../workspace";
 import { m } from "../paraglide/messages.js";
 import { ltr } from "../i18n";
 import { useLocale } from "../locale";
-// Chat markdown with evidence mentions, mirroring openresearch.sh's
-// MarkdownContent: `<file path="..." lines="20-40"/>` tags (and plain relative
-// links, with any `:42` or `#L42` line) render as chips that open the file as a
-// right-pane tab, and `<run id="..."/>` tags render as chips that open a run's
-// logs — so the agent can cite the code and the run behind a claim.
 
-import { Check, Copy, ScrollText, X, Download, Minus, Plus } from "lucide-react";
-import { createContext, memo, useContext, useEffect, useMemo, useState, type ImgHTMLAttributes, type ReactNode } from "react";
+import { Check, CodeXml, Copy, Network, ScrollText } from "lucide-react";
+import { Children, cloneElement, createContext, Fragment, isValidElement, memo, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ImgHTMLAttributes, type ReactElement, type ReactNode } from "react";
+import type { Components, ExtraProps } from "react-markdown";
 import { Markdown as StreamingMarkdown } from "@clo/react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -22,151 +19,166 @@ import { healKatexSource, rehypeKatexHealing, renderKatex } from "../katexHealin
 import { looksLikeFilePath } from "../fileReferences";
 import { normalizeMarkdownForRendering } from "../markdownNormalization";
 import { tabOpenGestureHandlers, type TabOpenIntent } from "../tabPreview";
-import { Button, Dialog, DialogContent, IconButton, IconButtonLink, Tooltip } from "./ui";
-import { absoluteFileUrl, artifactUrl, projectFileUrl } from "../api";
+import { IconButton, Tooltip } from "./ui";
+import { cn } from "./ui/cn";
+
+import { InStatus, RunFigure, StatusRunLink } from "./RunFigure";
 import { InlineHtmlFigure } from "./InlineHtmlFigure";
 import { ImageCarousel, ImageCarouselContext } from "./ImageCarousel";
 import { FileChip, FileReference, FileScopeContext, type OpenFile } from "./FileReference";
-import { imageWheelZoom } from "../imageZoom";
-import { chatImageTarget, chatImageTargets, citedFilePath, documentAssetTarget, encodeMarkdownPath, firstCitedLine, nativeMarkdownPath, rehypeSafeUrls, splitLineSuffix, type ImageCandidate } from "../markdownTarget";
+import { ImageModal } from "./ImageModal";
+import { ImageMenu } from "./ImageMenu";
+import { fileNameOf } from "../download";
+import { CITED_ID } from "../agentMessages";
+import { CitedRef } from "./ChatLinks";
+import { chatImageTarget, chatImageTargets, citedFilePath, documentAssetTarget, encodeMarkdownPath, firstCitedLine, isFileHref, rehypeNetworkImages, rehypeSafeUrls, splitLineSuffix, type ImageCandidate } from "../markdownTarget";
+import { writeClipboard } from "../clipboard";
 
 const ImageResolverContext = createContext<((src: string) => ImageCandidate[]) | undefined>(undefined);
+
+export const MentionContext = createContext<((token: string) => ReactNode) | null>(null);
 
 export function ChatImageScope({ projectId, sessionId, children }: {
   projectId: string;
   sessionId?: string | null;
   children: ReactNode;
 }) {
+  const { absoluteFileUrl, absoluteFileViewUrl, artifactUrl, artifactViewUrl, projectFileUrl, projectFileViewUrl } = useWorkspace().api;
+
   const resolver = useMemo(() => {
-    const url = (target: NonNullable<ReturnType<typeof chatImageTarget>>) => (target.source === "absolute" ? absoluteFileUrl(target.path)
-      : target.source === "artifact" ? artifactUrl(projectId, target.path)
-      : projectFileUrl(projectId, target.path, { sessionId: sessionId ?? undefined })) + target.hash;
-    return (src: string): ImageCandidate[] => /^(https?:)?\/\//i.test(src) ? [{ url: src, resolveAsset: () => null }]
-      : chatImageTargets(src).map(target => ({
-        url: url(target),
-        resolveAsset: (child: string) => {
-          const absolute = chatImageTarget(child);
-          if (absolute?.source === "absolute") return url(absolute);
-          const asset = documentAssetTarget(target.path, child, true);
-          return asset ? url({ ...target, path: asset.path, hash: asset.hash }) : null;
-        },
-      }));
-  }, [projectId, sessionId]);
+    const checkout = { sessionId: sessionId ?? undefined };
+    return (src: string): ImageCandidate[] => chatImageTargets(src).map(target => ({
+      url: (target.source === "absolute" ? absoluteFileUrl(target.path)
+        : target.source === "artifact" ? artifactUrl(projectId, target.path)
+        : projectFileUrl(projectId, target.path, checkout)) + target.hash,
+      viewUrl: (target.source === "absolute" ? absoluteFileViewUrl(target.path)
+        : target.source === "artifact" ? artifactViewUrl(projectId, target.path)
+        : projectFileViewUrl(projectId, target.path, checkout)) + target.hash,
+      resolveLink: (href: string) => {
+        const linked = documentAssetTarget(target.path, href, target.source === "absolute");
+        return linked && (target.source === "artifact" ? `artifacts/${linked.path}` : linked.path);
+      },
+    }));
+  }, [projectId, sessionId, absoluteFileUrl, absoluteFileViewUrl, artifactUrl, artifactViewUrl, projectFileUrl, projectFileViewUrl]);
   const files = useMemo(() => ({ projectId, sessionId }), [projectId, sessionId]);
   return <ImageResolverContext value={resolver}><FileScopeContext value={files}>{children}</FileScopeContext></ImageResolverContext>;
 }
 
-function ImageModal({ src, alt, name, onClose }: { src: string; alt: string; name?: string; onClose: () => void }) {
-  const [viewport, setViewport] = useState<HTMLDivElement | null>(null);
-  const [localZoom, setLocalZoom] = useState(1);
-  const carousel = useContext(ImageCarouselContext);
-  const zoom = carousel?.zoom ?? localZoom;
-  const setZoom = carousel?.setZoom ?? setLocalZoom;
-  const [bounds, setBounds] = useState({ width: 0, height: 0 });
-  const [size, setSize] = useState({ width: 0, height: 0 });
-  useEffect(() => {
-    const area = viewport;
-    if (!area) return;
-    const observer = new ResizeObserver(([entry]) => {
-      setBounds({ width: entry.contentRect.width, height: entry.contentRect.height });
-    });
-    const onWheel = (event: WheelEvent) => {
-      event.preventDefault();
-      setZoom((value) => imageWheelZoom(value, event.deltaY, event.deltaMode, area.clientHeight));
-    };
-    observer.observe(area);
-    area.addEventListener("wheel", onWheel, { passive: false });
-    return () => {
-      area.removeEventListener("wheel", onWheel);
-      observer.disconnect();
-    };
-  }, [viewport, setZoom]);
-  const fit = size.width && bounds.width
-    ? Math.min(1, bounds.width * 0.9 / size.width, bounds.height * 0.9 / size.height)
-    : 1;
-  return <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
-    <DialogContent aria-label={alt || m.chat_pasted_image()}
-      className="fixed inset-0 h-dvh w-screen max-w-none rounded-none border-0 bg-transparent p-0 text-text shadow-none"
-      onClick={(event) => { event.stopPropagation(); if (event.target === event.currentTarget) onClose(); }}>
-      <div ref={setViewport} className="absolute inset-x-4 sm:inset-x-12 top-16 bottom-32 overflow-auto overscroll-contain"
-        onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-        <div className="flex min-h-full min-w-full w-max pointer-events-none">
-          <img src={src} alt={alt} onLoad={(event) => setSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
-            style={size.width ? { width: size.width * fit * zoom, height: size.height * fit * zoom } : undefined}
-            className={`pointer-events-auto block m-auto shrink-0 max-w-none rounded-lg shadow-modal ${size.width && bounds.width ? "visible" : "invisible"}`} />
-        </div>
-      </div>
-      <div className="absolute top-5 right-5 flex gap-2">
-        <Tooltip interactive content={m.media_preview_download()}>
-          <IconButtonLink shape="circle" href={src} download={name || true} aria-label={m.media_preview_download()}
-            className="bg-background shadow-popover"><Download size={16} /></IconButtonLink>
-        </Tooltip>
-        <Tooltip interactive content={m.tour_close()}>
-          <IconButton shape="circle" onClick={onClose} aria-label={m.tour_close()}
-            className="bg-background shadow-popover"><X size={16} /></IconButton>
-        </Tooltip>
-      </div>
-      <div className="absolute bottom-6 inset-x-6 flex flex-col items-center gap-3 pointer-events-none">
-        {alt && <div className="max-w-xl line-clamp-2 rounded-xl bg-background px-4 py-2 text-center text-sm leading-snug shadow-popover">{alt}</div>}
-        <div className="pointer-events-auto flex items-center gap-1 rounded-full bg-background p-1.5 shadow-popover">
-          <Tooltip interactive content={m.image_zoom_out()}>
-            <IconButton shape="circle" disabled={zoom <= 0.25} onClick={() => setZoom((value) => Math.max(0.25, value - 0.25))}
-              aria-label={m.image_zoom_out()}><Minus size={16} /></IconButton>
-          </Tooltip>
-          <Tooltip interactive content={m.image_zoom_reset()}>
-            <Button variant="ghost" className="min-w-16 tabular-nums" onClick={() => setZoom(1)} aria-label={m.image_zoom_reset()}>{Math.round(zoom * 100)}%</Button>
-          </Tooltip>
-          <Tooltip interactive content={m.image_zoom_in()}>
-            <IconButton shape="circle" disabled={zoom >= 4} onClick={() => setZoom((value) => Math.min(4, value + 0.25))}
-              aria-label={m.image_zoom_in()}><Plus size={16} /></IconButton>
-          </Tooltip>
-        </div>
-      </div>
-    </DialogContent>
-  </Dialog>;
-}
-
-function MarkdownImage({ sources, downloadName, alt = "", ...props }: ImgHTMLAttributes<HTMLImageElement> & { sources: string[]; downloadName?: string }) {
+export function MarkdownImage({ sources, downloadName, alt = "", ...props }: ImgHTMLAttributes<HTMLImageElement> & { sources: string[]; downloadName: string }) {
   const [attempt, setAttempt] = useState(0);
   const [expanded, setExpanded] = useState(false);
   const carousel = useContext(ImageCarouselContext);
   const changeExpanded = carousel?.setExpanded ?? setExpanded;
-  const displayedSrc = sources[attempt];
+  const displayedSrc = sources.at(attempt);
   return <>
-    <img {...props} src={displayedSrc} alt={alt} role="button" tabIndex={0} aria-haspopup="dialog"
+    <ImageMenu src={displayedSrc ?? ""} name={downloadName}><img {...props} src={displayedSrc} alt={alt} role="button" tabIndex={0} aria-haspopup="dialog"
       onClick={(event) => { event.preventDefault(); event.stopPropagation(); changeExpanded(true); }}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault(); event.stopPropagation(); changeExpanded(true);
         }
       }}
-      onError={attempt + 1 < sources.length ? () => setAttempt(attempt + 1) : undefined} />
-    {(carousel?.expanded ?? expanded) && displayedSrc && <ImageModal src={displayedSrc} alt={alt} name={downloadName} onClose={() => changeExpanded(false)} />}
+      onError={attempt + 1 < sources.length ? () => setAttempt(attempt + 1) : undefined} /></ImageMenu>
+    {(carousel?.expanded ?? expanded) && displayedSrc && <ImageModal key={displayedSrc} src={displayedSrc} alt={alt} name={downloadName} onClose={() => changeExpanded(false)} />}
   </>;
 }
 
-// Chat blocks are short; cap tokenizing well below the file viewer's limit.
 const HIGHLIGHT_MAX_BYTES = 100_000;
 
-/** A fenced code block: syntax-highlighted body + a copy button. */
-function CodeBlock({ code, lang }: { code: string; lang: string | null }) {
+export function CopyCodeButton({ code, className = "md-code-copy absolute top-1.5 end-1.5 opacity-0 focus-within:opacity-100" }: { code: string; className?: string }) {
   const [copied, setCopied] = useState(false);
   const copy = () => {
-    navigator.clipboard?.writeText(code).then(() => {
+    void writeClipboard(code).then((copied) => {
+      if (!copied) return;
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     });
   };
+
+  return (
+    <Tooltip interactive content={m.md_copy()} className={className}>
+      <IconButton size="small" className="bg-background" aria-description={m.md_copy()} aria-label={m.md_copy_code()} onClick={copy}>
+        {copied ? <Check size={14} /> : <Copy size={14} />}
+      </IconButton>
+    </Tooltip>
+  );
+}
+
+function CodeBlock({ code, lang }: { code: string; lang: string | null }) {
   return (
     <div className="md-code relative my-2.5 mx-0 [&_pre]:m-0 [&:hover_.md-code-copy]:opacity-100">
-      <Tooltip interactive content={m.md_copy()} className="md-code-copy absolute top-1.5 end-1.5 opacity-0 focus-within:opacity-100">
-        <IconButton size="small" className="bg-background" aria-description={m.md_copy()} aria-label={m.md_copy_code()} onClick={copy}>
-          {copied ? <Check size={14} /> : <Copy size={14} />}
-        </IconButton>
-      </Tooltip>
+      <CopyCodeButton code={code} />
       <pre>
         <code>{highlight(code, lang, HIGHLIGHT_MAX_BYTES)}</code>
       </pre>
+    </div>
+  );
+}
+
+const MERMAID_THEME = "[--pele-bg:var(--color-background)] [--pele-fg:var(--color-text)] [--pele-muted:var(--color-subtext)] [--pele-line:var(--color-subtext)] [--pele-surface:var(--color-surface)] [--pele-surface-alt:var(--color-panel)] [--pele-border:var(--color-border)] [--pele-accent:var(--color-accent-blue)] [--pele-font:var(--font-sans)] [--pele-font-mono:var(--font-mono)] [--pele-series-1:var(--color-accent-blue)] [--pele-series-2:var(--color-accent-green)] [--pele-series-3:var(--color-accent-amber)] [--pele-series-4:var(--color-accent-purple)] [--pele-series-5:var(--color-accent-teal)] [--pele-series-6:var(--color-accent-orange)] [--pele-series-7:var(--color-accent-pink)] [--pele-series-8:var(--color-accent-red)] [&_.pele-slice-labels[fill]]:fill-black";
+
+export function MermaidDiagram({ code }: { code: string }) {
+  const streaming = useContext(StreamingContext);
+  const host = useRef<HTMLDivElement>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const [showSource, setShowSource] = useState(false);
+
+  useEffect(() => {
+    const element = host.current;
+    if (!element) return;
+
+    let cancelled = false;
+    let mounted: { destroy: () => void } | undefined;
+    const fail = (error: unknown) => {
+      if (!cancelled) setFailed(error instanceof Error ? error.message : String(error));
+    };
+
+    import("pele/lazy")
+      .then(({ mountAsync }) => {
+        if (cancelled) return;
+        return mountAsync(element, code, {
+          images: false,
+          links: false,
+          responsive: true,
+          zoom: { labels: { zoomIn: m.image_zoom_in(), zoomOut: m.image_zoom_out(), reset: m.image_zoom_reset() } },
+          onError: fail,
+        });
+      })
+      .then((result) => {
+        if (!result) return;
+        if (cancelled) result.destroy();
+        else mounted = result;
+      }, fail);
+
+    return () => {
+      cancelled = true;
+      mounted?.destroy();
+    };
+  }, [code, streaming, showSource, failed]);
+
+  if (streaming) return <CodeBlock code={code} lang={null} />;
+
+  const toggle = showSource ? m.md_mermaid_show_diagram() : m.md_mermaid_show_source();
+  return (
+    <div className="md-mermaid relative my-2.5 mx-0 [&:hover_.md-code-copy]:opacity-100">
+      {failed === null && (
+        <Tooltip interactive content={toggle} className="md-code-copy absolute top-1.5 end-10 z-1 opacity-0 focus-within:opacity-100">
+          <IconButton size="small" className="bg-background" aria-label={toggle} aria-pressed={showSource} onClick={() => setShowSource(!showSource)}>
+            {showSource ? <Network size={14} /> : <CodeXml size={14} />}
+          </IconButton>
+        </Tooltip>
+      )}
+      {showSource || failed !== null ? (
+        <>
+          <CodeBlock code={code} lang={null} />
+          {failed !== null && <p role="status" className="m-0 font-mono text-xs whitespace-pre-wrap text-subtext">{m.md_mermaid_failed({ error: ltr(failed) })}</p>}
+        </>
+      ) : (
+        <div className="rounded-md border border-border-variant bg-background pt-8">
+          <CopyCodeButton code={code} />
+          <div ref={host} role="group" aria-label={m.md_mermaid_diagram()} className={cn("min-h-24 overflow-x-auto px-3 pb-4 [&>svg]:mx-auto [&>svg]:block", MERMAID_THEME)} />
+        </div>
+      )}
     </div>
   );
 }
@@ -190,19 +202,18 @@ interface MdastPosition {
   start: MdastPoint;
 }
 
-/** Pull `name="value"` (or single-quoted) attributes off a tag's attribute run. */
 function parseTagAttrs(attrs: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const attr of attrs.matchAll(/([\w-]+)=(["'])(.*?)\2/g)) {
+  for (const attr of attrs.matchAll(/([\w-]+)(?:=(["'])(.*?)\2)?/g)) {
     const key = attr[1];
-    if (key) out[key.toLowerCase()] = attr[3] ?? "";
+    if (key && (attr[2] || key.toLowerCase() === "figure")) out[key.toLowerCase()] = attr.at(3) ?? "";
   }
   return out;
 }
 
 function pointAt(value: string, start: MdastPoint, relativeOffset: number): MdastPoint {
-  let line = start.line;
-  let column = start.column;
+  let { line } = start;
+  let { column } = start;
   for (let i = 0; i < relativeOffset; i += 1) {
     if (value[i] === "\n") {
       line += 1;
@@ -226,7 +237,6 @@ function positionFor(node: MdastNode, start: number, end: number): MdastPosition
   };
 }
 
-/** Split raw HTML around valid `<file>` and `<run>` tags into custom nodes. */
 function parseMentionHtml(node: MdastNode): MdastNode[] | null {
   const value = node.value ?? "";
   const regex = /<(file|run)\b([^>]*?)\/?>/gi;
@@ -235,8 +245,8 @@ function parseMentionHtml(node: MdastNode): MdastNode[] | null {
   let matched = false;
 
   for (const match of value.matchAll(regex)) {
-    const tag = (match[1] ?? "").toLowerCase();
-    const attrs = parseTagAttrs(match[2] ?? "");
+    const tag = match[1].toLowerCase();
+    const attrs = parseTagAttrs(match[2]);
     const required = tag === "run" ? "id" : "path";
     if (!attrs[required]) continue;
 
@@ -269,12 +279,47 @@ function parseMentionHtml(node: MdastNode): MdastNode[] | null {
   return nodes;
 }
 
+function citedIdNode(cited: string, kind: "code" | "text", position?: MdastPosition): MdastNode {
+  return { type: "citedId", children: [], position, data: { hName: "cited-id", hProperties: { cited, kind } } };
+}
+
+function splitCitedIds(node: MdastNode): MdastNode[] | null {
+  const value = node.value ?? "";
+  const nodes: MdastNode[] = [];
+  let lastIndex = 0;
+  for (const match of value.matchAll(CITED_ID)) {
+    if (match.index > lastIndex) {
+      nodes.push({ type: "text", value: value.slice(lastIndex, match.index), position: positionFor(node, lastIndex, match.index) });
+    }
+    const end = match.index + match[0].length;
+    nodes.push(citedIdNode(match[0], "text", positionFor(node, match.index, end)));
+    lastIndex = end;
+  }
+  if (lastIndex === 0) return null;
+  if (lastIndex < value.length) {
+    nodes.push({ type: "text", value: value.slice(lastIndex), position: positionFor(node, lastIndex, value.length) });
+  }
+  return nodes;
+}
+
 function replaceMentions(parent: MdastNode) {
-  const children = parent.children;
+  const { children } = parent;
   if (!children) return;
   for (let i = 0; i < children.length; i += 1) {
     const child = children[i];
-    if (!child) continue;
+    if (child.type === "text" && parent.type !== "link") {
+      const replacement = splitCitedIds(child);
+      if (replacement) {
+        children.splice(i, 1, ...replacement);
+        i += replacement.length - 1;
+      }
+      continue;
+    }
+    const code = child.type === "inlineCode" && parent.type !== "link" ? child.value ?? "" : "";
+    if (code && code.match(CITED_ID)?.[0] === code) {
+      children.splice(i, 1, citedIdNode(code, "code", child.position));
+      continue;
+    }
     if (child.type === "html" && typeof child.value === "string") {
       const replacement = parseMentionHtml(child);
       if (replacement) {
@@ -291,6 +336,9 @@ function replaceMentions(parent: MdastNode) {
       }
     }
     replaceMentions(child);
+    if (child.type === "paragraph" && child.children?.some((node) => node.type === "runMention" && node.data?.hProperties?.figure !== undefined)) {
+      child.data = { hName: "div", hProperties: { className: "my-2.5" } };
+    }
   }
 }
 
@@ -298,9 +346,18 @@ function remarkMentions() {
   return (tree: MdastNode) => replaceMentions(tree);
 }
 
-/** A `<run id="..."/>` evidence mention: a chip that opens the run's logs (the
- * only evidence channel for a metric). `label` overrides the default text so a
- * claim can read "…, not significant [+3.65pp]" rather than a bare run id. */
+function markStrongEmphasis(node: MdastNode) {
+  const only = node.children?.length === 1 ? node.children[0] : undefined;
+  const nested = only != null && ((node.type === "emphasis" && only.type === "strong") || (node.type === "strong" && only.type === "emphasis"));
+  if (nested) only.data = { ...only.data, hProperties: { ...only.data?.hProperties, className: "strong-em" } };
+
+  node.children?.forEach(markStrongEmphasis);
+}
+
+function remarkStrongEmphasis() {
+  return markStrongEmphasis;
+}
+
 function RunChip({
   id,
   label,
@@ -318,33 +375,40 @@ function RunChip({
       disabled={!onOpenRun}
     >
       <ScrollText size={12} />
-      <span className="file-chip-label">{label || m.tree_view_logs()}</span>
+      <span className="file-chip-label">{label || (id.length > 8 ? id.slice(0, 8) : id) || m.tree_view_logs()}</span>
     </button>
   );
 }
 
 export const remarkMathOptions = { singleDollarTextMath: true };
 
-const markdownProcessor = unified()
-  .use(remarkParse)
-  .use(remarkGfm)
-  .use(remarkMath, remarkMathOptions)
-  .use(remarkFigures)
-  .use(remarkMentions)
-  .use(remarkRehype)
-  .use(rehypeSafeUrls)
-  .use(rehypeKatexHealing);
+const markdownProcessor = unified().use([
+  remarkParse,
+  remarkGfm,
+  [remarkMath, remarkMathOptions],
+  remarkFigures,
+  remarkMentions,
+  remarkStrongEmphasis,
+  remarkRehype,
+  rehypeNetworkImages,
+  rehypeSafeUrls,
+  rehypeKatexHealing,
+]);
 
 const StreamingContext = createContext(false);
 const InsideLinkContext = createContext(false);
 
-/** Code that looks like a repo path becomes a file reference once it is verified; inside a link it stays code. */
+function CitedId({ cited, code }: { cited: string; code: boolean }) {
+  const insideLink = useContext(InsideLinkContext);
+  const asWritten = code ? <code>{cited}</code> : <>{cited}</>;
+  return insideLink ? asWritten : <CitedRef cited={cited} fallback={asWritten} />;
+}
+
 function InlinePathCode({ text, fallback, onOpenFile }: { text: string; fallback: ReactNode; onOpenFile: OpenFile }) {
   const insideLink = useContext(InsideLinkContext);
   return insideLink ? fallback : <FileReference path={text} optimistic={false} fallback={fallback} onOpenFile={onOpenFile} />;
 }
 
-/** Math healed to what KaTeX accepts: a streaming tail is trimmed, a finished error stays as literal text. */
 function KatexMath({ code = "", displayMode }: { code?: string; displayMode?: string }) {
   const streaming = useContext(StreamingContext);
   const display = displayMode === "true";
@@ -358,23 +422,19 @@ function KatexMath({ code = "", displayMode }: { code?: string; displayMode?: st
     : <span dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
-/** A link target that is a file path rather than a web URL. */
-function isFileHref(href: string): boolean {
-  if (nativeMarkdownPath(href)) return true;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return false; // has a scheme
-  if (href.startsWith("#") || href.startsWith("//")) return false;
-  return true;
+function childrenText(children: ReactNode): string {
+  if (children == null) return "";
+  if (typeof children === "object") {
+    return Array.isArray(children) ? children.map((child: ReactNode) => childrenText(child)).join(",") : Object.prototype.toString.call(children);
+  }
+  return String(children);
 }
 
-/** Shared `code`/`pre` renderers: fenced blocks (language-*) become
- * highlighted CodeBlocks with a copy button; inline code stays a plain
- * <code> chip. The <pre> wrapper is handled inside CodeBlock, so
- * react-markdown's is unwrapped. Reused by the Artifacts markdown renderer. */
-export const mdCodeComponents: Record<string, (props: any) => ReactNode> = {
-  code: ({ node: _node, className, children, ...rest }: any) => {
-    const cls: string = className ?? "";
+export const mdCodeComponents = {
+  code: ({ node: _node, className, children, ...rest }: ComponentProps<"code"> & ExtraProps) => {
+    const cls = className ?? "";
     const match = /language-(\w+)/.exec(cls);
-    const raw = String(children ?? "").replace(/\n$/, "");
+    const raw = childrenText(children).replace(/\n$/, "");
     const isBlock = match != null || raw.includes("\n");
     if (!isBlock) {
       return (
@@ -383,34 +443,70 @@ export const mdCodeComponents: Record<string, (props: any) => ReactNode> = {
         </code>
       );
     }
+    if (/(?:^|\s)language-mermaid(?:\s|$)/i.test(cls)) return <MermaidDiagram key={raw} code={raw} />;
     const lang = match ? resolveSyntaxLanguage(match[1]) : null;
     return <CodeBlock code={raw} lang={lang} />;
   },
-  pre: ({ children }: any) => <>{children}</>,
-};
+  pre: ({ children }: ComponentProps<"pre"> & ExtraProps) => <>{children}</>,
+} satisfies Components;
 
 function PaperFigure({ children }: { children: ReactNode }) {
   return <figure className="my-6 mx-auto max-w-full text-left [&_img]:mx-auto [&_img]:my-0 [&_img]:w-auto [&_img]:h-auto [&_img]:max-h-[min(480px,60vh)] [&_img]:object-contain [&_img]:border-0 [&_img]:rounded-none">{children}</figure>;
 }
 
-const stableComponents: Record<string, (props: any) => ReactNode> = {
-  figure: ({ children }) => <PaperFigure>{children}</PaperFigure>,
-  figcaption: ({ children }) => <figcaption className="mt-3 text-sm italic leading-relaxed text-text">{children}</figcaption>,
-  th: ({ node: _node, ...rest }) => <th dir="auto" {...rest} />,
-  td: ({ node: _node, ...rest }) => <td dir="auto" {...rest} />,
+const stableComponents = {
+  "image-carousel": ({ children }: { children?: ReactNode }) => <ImageCarousel>{children}</ImageCarousel>,
+  figure: ({ children }: ComponentProps<"figure"> & ExtraProps) => <PaperFigure>{children}</PaperFigure>,
+  figcaption: ({ children }: ComponentProps<"figcaption"> & ExtraProps) => <figcaption className="mt-3 text-sm italic leading-relaxed text-text">{children}</figcaption>,
+  th: ({ node: _node, ...rest }: ComponentProps<"th"> & ExtraProps) => <th dir="auto" {...rest} />,
+  td: ({ node: _node, ...rest }: ComponentProps<"td"> & ExtraProps) => <td dir="auto" {...rest} />,
 };
 
-/** Memoized: markdown + KaTeX parsing is the expensive part of a chat render,
- * and during streaming only the growing part's text actually changes — every
- * other Md in the transcript can skip the re-parse (memo compares `text` by
- * value; keep `onOpenFile` referentially stable at call sites). */
-export const Md = memo(function Md({
+const MENTION_TOKEN_RE = /(?<![A-Za-z0-9_])@[A-Za-z0-9_.-]+/g;
+const MENTION_CONTAINER_TAGS = new Set([
+  "p", "li", "strong", "em", "del", "span", "blockquote", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6",
+]);
+
+function splitMentionText(text: string, renderMention: (token: string) => ReactNode): ReactNode {
+  MENTION_TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let lastIndex = 0;
+  const out: ReactNode[] = [];
+  while ((match = MENTION_TOKEN_RE.exec(text)) !== null) {
+    const raw = match[0];
+    const token = raw.replace(/[.,;:!?)]+$/, "");
+    if (token.length <= 1) continue;
+    if (match.index > lastIndex) out.push(text.slice(lastIndex, match.index));
+    out.push(<Fragment key={`m-${match.index}`}>{renderMention(token)}</Fragment>);
+    lastIndex = match.index + token.length;
+  }
+  if (lastIndex === 0) return text;
+  if (lastIndex < text.length) out.push(text.slice(lastIndex));
+  return out;
+}
+
+function decorateMentions(children: ReactNode, renderMention: (token: string) => ReactNode): ReactNode {
+  return Children.map(children, (child) => {
+    if (typeof child === "string") return splitMentionText(child, renderMention);
+    if (!isValidElement(child)) return child;
+    const el = child as ReactElement<{ children?: ReactNode }>;
+    if (el.type === Fragment || (typeof el.type === "string" && MENTION_CONTAINER_TAGS.has(el.type))) {
+      if (el.props.children === undefined) return el;
+      return cloneElement(el, undefined, decorateMentions(el.props.children, renderMention));
+    }
+    return el;
+  });
+}
+
+export const Md = memo(({
   text,
   onOpenFile,
   onOpenRun,
   resolveFilePath,
   resolveImageSrc,
   predict = false,
+  partId,
+  className,
 }: {
   text: string;
   onOpenFile?: OpenFile;
@@ -418,23 +514,29 @@ export const Md = memo(function Md({
   resolveFilePath?: (path: string) => string | null;
   resolveImageSrc?: (src: string) => ImageCandidate[];
   predict?: boolean;
-}) {
+  partId?: string;
+  className?: string;
+}) => {
   useLocale();
+  const renderMention = useContext(MentionContext);
   const chatImageSrc = useContext(ImageResolverContext);
+  const inStatus = useContext(InStatus);
   const imageSrc = resolveImageSrc ?? chatImageSrc;
-  // Callers pass fresh callbacks; a new `img` type would remount every image.
-  const img = useMemo(() => function MarkdownImg({ node: _node, src, alt, className, ...rest }: any) {
-    const sources = useMemo(() => typeof src === "string" && src ? imageSrc?.(src) ?? [{ url: src, resolveAsset: () => null }] : [], [src, imageSrc]);
+  const onOpenFileRef = useRef(onOpenFile);
+  onOpenFileRef.current = onOpenFile;
+  const img = useMemo(() => function MarkdownImg({ node: _node, src, alt, className, ...rest }: ComponentProps<"img"> & ExtraProps) {
+    const sources = useMemo(() => typeof src === "string" && src ? imageSrc?.(src) ?? [{ url: src, viewUrl: src, resolveLink: () => null }] : [], [src]);
     const resolved = sources[0]?.url;
-    if (!resolved) return null;
+    if (!resolved || !src) return null;
     if (imageSrc && chatImageTarget(src)?.path.match(/\.html?$/i)) {
-      return <InlineHtmlFigure key={resolved} candidates={sources} name={alt || src} />;
+      return <InlineHtmlFigure key={resolved} candidates={sources} name={alt || src}
+        onOpenFile={(...args) => onOpenFileRef.current?.(...args)} />;
     }
     return (
       <MarkdownImage
         {...rest}
         key={resolved}
-        downloadName={src.split(/[\\/]/).pop()?.split(/[?#]/)[0]}
+        downloadName={fileNameOf(src)}
         sources={sources.map(source => source.url)}
         alt={alt ?? ""}
         loading="lazy"
@@ -442,20 +544,23 @@ export const Md = memo(function Md({
      />
     );
   }, [imageSrc]);
-  const components: Record<string, (props: any) => ReactNode> = useMemo(() => ({
-    "image-carousel": ({ children }) => <ImageCarousel>{children}</ImageCarousel>,
+  const components = useMemo(() => ({
     "katex-math": KatexMath,
-    "file-mention": (props) => {
+    "file-mention": (props: { path: string; lines?: string; exp?: string }) => {
       const cited = splitLineSuffix(props.path);
       const line = (props.lines && firstCitedLine(props.lines)) || cited.line;
       return onOpenFile
         ? <FileReference path={cited.path} line={line} exp={props.exp} optimistic fallback={<code>{cited.path}</code>} onOpenFile={onOpenFile} />
         : <FileChip path={cited.path} line={line} exp={props.exp} />;
     },
-    "run-mention": (props) => (
-      <RunChip id={props.id} label={props.label} onOpenRun={onOpenRun} />
+    "run-mention": (props: { id: string; label?: string; figure?: string }) => (
+      props.figure !== undefined
+        ? <RunFigure id={props.id} onOpenRun={onOpenRun}><RunChip id={props.id} label={props.label} onOpenRun={onOpenRun} /></RunFigure>
+        : inStatus ? <StatusRunLink id={props.id} label={props.label} onOpenRun={onOpenRun} />
+        : <RunChip id={props.id} label={props.label} onOpenRun={onOpenRun} />
     ),
-    a: ({ node: _node, href, children, "data-figure-src": figureSrc, "data-cited-href": citedHref, ...rest }) => {
+    "cited-id": (props: { cited: string; kind: string }) => <CitedId cited={props.cited} code={props.kind === "code"} />,
+    a: ({ node: _node, href, children, "data-figure-src": figureSrc, "data-cited-href": citedHref, ...rest }: ComponentProps<"a"> & ExtraProps & { "data-figure-src"?: unknown; "data-cited-href"?: unknown }) => {
       const figure = typeof figureSrc === "string" ? chatImageTarget(figureSrc) : null;
       if (figure && onOpenFile) {
         const localPath = figure.source === "artifact" ? `artifacts/${figure.path}` : figure.path;
@@ -465,8 +570,6 @@ export const Md = memo(function Md({
           {children}
         </button>;
       }
-      // Agents sometimes link files as plain markdown links; open those as
-      // file tabs instead of navigating the dashboard away.
       const target = typeof citedHref === "string" ? citedHref : href;
       const cited = target ? splitLineSuffix(target) : null;
       if (cited && isFileHref(cited.path)) {
@@ -483,19 +586,32 @@ export const Md = memo(function Md({
       );
     },
     ...stableComponents,
+    ...(renderMention
+      ? {
+        p: ({ node: _node, children, ...rest }: ComponentProps<"p"> & ExtraProps) => <p {...rest}>{decorateMentions(children, renderMention)}</p>,
+        li: ({ node: _node, children, ...rest }: ComponentProps<"li"> & ExtraProps) => <li {...rest}>{decorateMentions(children, renderMention)}</li>,
+        blockquote: ({ node: _node, children, ...rest }: ComponentProps<"blockquote"> & ExtraProps) => <blockquote {...rest}>{decorateMentions(children, renderMention)}</blockquote>,
+        th: ({ node: _node, children, ...rest }: ComponentProps<"th"> & ExtraProps) => <th dir="auto" {...rest}>{decorateMentions(children, renderMention)}</th>,
+        td: ({ node: _node, children, ...rest }: ComponentProps<"td"> & ExtraProps) => <td dir="auto" {...rest}>{decorateMentions(children, renderMention)}</td>,
+        h1: ({ node: _node, children, ...rest }: ComponentProps<"h1"> & ExtraProps) => <h1 {...rest}>{decorateMentions(children, renderMention)}</h1>,
+        h2: ({ node: _node, children, ...rest }: ComponentProps<"h2"> & ExtraProps) => <h2 {...rest}>{decorateMentions(children, renderMention)}</h2>,
+        h3: ({ node: _node, children, ...rest }: ComponentProps<"h3"> & ExtraProps) => <h3 {...rest}>{decorateMentions(children, renderMention)}</h3>,
+        h4: ({ node: _node, children, ...rest }: ComponentProps<"h4"> & ExtraProps) => <h4 {...rest}>{decorateMentions(children, renderMention)}</h4>,
+      }
+      : {}),
     img,
     ...mdCodeComponents,
-    code: (props) => {
-      const code = mdCodeComponents.code!(props);
-      const text = String(props.children ?? "");
+    code: (props: ComponentProps<"code"> & ExtraProps) => {
+      const code = mdCodeComponents.code(props);
+      const text = childrenText(props.children);
       return onOpenFile && !props.className && looksLikeFilePath(text)
         ? <InlinePathCode text={text} fallback={code} onOpenFile={onOpenFile} />
         : code;
     },
-  }), [onOpenFile, onOpenRun, resolveFilePath, img]);
+  }), [onOpenFile, onOpenRun, resolveFilePath, img, inStatus, renderMention]);
 
   return (
-    <div dir="auto" data-streaming={predict || undefined} className="md min-w-0 wrap-anywhere text-text leading-relaxed [&_>_*:first-child]:mt-0 [&_>_*:last-child]:mb-0 [&_p]:my-2.5 [&_p]:mx-0 [&_strong]:text-text [&_strong]:font-semibold [&_pre]:bg-surface [&_pre]:border [&_pre]:border-border-muted [&_pre]:rounded-md [&_pre]:py-2 [&_pre]:px-3 [&_pre]:overflow-x-auto [&_pre]:text-sm [&_pre]:text-text [&_code]:font-mono [&_code]:text-sm [&_code]:font-normal [&_code]:text-text [&_code]:bg-surface [&_code]:border [&_code]:border-border-variant [&_code]:rounded-xs [&_code]:py-px [&_code]:px-1 [&_.katex]:text-prose-emphasis [&_.katex-display]:my-3 [&_.katex-display]:mx-0 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden [&_.katex-display]:py-0.5 [&_.katex-display]:px-0 [&_.file-chip]:inline-flex [&_.file-chip]:items-center [&_.file-chip]:gap-1 [&_.file-chip]:max-w-full [&_.file-chip]:my-0 [&_.file-chip]:mx-px [&_.file-chip]:py-0 [&_.file-chip]:px-1.5 [&_.file-chip]:align-baseline [&_.file-chip]:font-mono [&_.file-chip]:text-sm [&_.file-chip]:font-medium [&_.file-chip]:text-text [&_.file-chip]:bg-panel [&_.file-chip]:border [&_.file-chip]:border-border-variant [&_.file-chip]:rounded-xs [&_.file-chip]:cursor-pointer [&_.file-chip:hover:not(:disabled)]:bg-surface [&_.file-chip_svg]:flex-none [&_.file-chip_svg]:opacity-60 [&_.file-chip-label]:min-w-0 [&_.file-chip-label]:overflow-hidden [&_.file-chip-label]:text-ellipsis [&_.file-chip-label]:whitespace-nowrap [&_.run-chip_svg]:opacity-100 [&_.run-chip_svg]:text-subtext [&_pre_code]:bg-none [&_pre_code]:bg-transparent [&_pre_code]:border-0 [&_pre_code]:text-inherit [&_pre_code]:p-0 [&_pre_code]:font-normal [&_h1]:text-text [&_h1]:text-prose-emphasis [&_h1]:font-semibold [&_h1]:mt-3 [&_h1]:mx-0 [&_h1]:mb-1.5 [&_h2]:text-text [&_h2]:text-prose-emphasis [&_h2]:font-semibold [&_h2]:mt-3 [&_h2]:mx-0 [&_h2]:mb-1.5 [&_h3]:text-text [&_h3]:text-prose-emphasis [&_h3]:font-semibold [&_h3]:mt-3 [&_h3]:mx-0 [&_h3]:mb-1.5 [&_h4]:text-text [&_h4]:text-prose-emphasis [&_h4]:font-semibold [&_h4]:mt-3 [&_h4]:mx-0 [&_h4]:mb-1.5 [&_ul]:my-1.5 [&_ul]:mx-0 [&_ul]:ps-5.5 [&_ol]:my-1.5 [&_ol]:mx-0 [&_ol]:ps-5.5 [&_li::marker]:text-text [&_table]:border-collapse [&_table]:block [&_table]:w-max [&_table]:max-w-full [&_table]:text-sm [&_table]:my-2.5 [&_table]:mx-0 [&_table]:border [&_table]:border-border [&_table]:rounded-md [&_table]:overflow-x-auto [&_th]:border-b [&_th]:border-b-border-variant [&_th]:py-2 [&_th]:px-3.5 [&_th]:text-start [&_th]:text-text [&_th]:break-normal [&_th]:break-words [&_td]:border-b [&_td]:border-b-border-variant [&_td]:py-2 [&_td]:px-3.5 [&_td]:text-start [&_td]:text-text [&_td]:break-normal [&_td]:break-words [&_tr:last-child_td]:border-b-0 [&_thead_th]:bg-surface [&_thead_th]:font-medium [&_thead_th]:text-text [&_thead_th]:border-b [&_thead_th]:border-b-border [&_tbody_tr:hover_td]:bg-surface [&_blockquote]:my-1.5 [&_blockquote]:mx-0 [&_blockquote]:pt-0.5 [&_blockquote]:pe-0 [&_blockquote]:pb-0.5 [&_blockquote]:ps-2.5 [&_blockquote]:border-s-[3px] [&_blockquote]:border-s-border [&_blockquote]:text-subtext [:is(&,_.openresearch-diff,_.file-view)_.token.comment]:italic [:is(&,_.openresearch-diff,_.file-view)_.token.prolog]:italic [:is(&,_.openresearch-diff,_.file-view)_.token.cdata]:italic [:is(&,_.openresearch-diff,_.file-view)_.token.operator]:text-syntax-cyan [:is(&,_.openresearch-diff,_.file-view)_.token.entity]:text-syntax-cyan [:is(&,_.openresearch-diff,_.file-view)_.token.url]:text-syntax-cyan [:is(&,_.openresearch-diff,_.file-view)_.token.comment]:text-syntax-comment [:is(&,_.openresearch-diff,_.file-view)_.token.prolog]:text-syntax-comment [:is(&,_.openresearch-diff,_.file-view)_.token.cdata]:text-syntax-comment [:is(&,_.openresearch-diff,_.file-view)_.token.punctuation]:text-syntax-text [:is(&,_.openresearch-diff,_.file-view)_.token.property]:text-syntax-red [:is(&,_.openresearch-diff,_.file-view)_.token.tag]:text-syntax-red [:is(&,_.openresearch-diff,_.file-view)_.token.deleted]:text-syntax-red [:is(&,_.openresearch-diff,_.file-view)_.token.constant]:text-syntax-orange [:is(&,_.openresearch-diff,_.file-view)_.token.symbol]:text-syntax-orange [:is(&,_.openresearch-diff,_.file-view)_.token.boolean]:text-syntax-orange [:is(&,_.openresearch-diff,_.file-view)_.token.number]:text-syntax-orange [:is(&,_.openresearch-diff,_.file-view)_.token.selector]:text-syntax-green [:is(&,_.openresearch-diff,_.file-view)_.token.attr-name]:text-syntax-green [:is(&,_.openresearch-diff,_.file-view)_.token.char]:text-syntax-green [:is(&,_.openresearch-diff,_.file-view)_.token.inserted]:text-syntax-green [:is(&,_.openresearch-diff,_.file-view)_.token.string]:text-syntax-green [:is(&,_.openresearch-diff,_.file-view)_.token.builtin]:text-syntax-yellow [:is(&,_.openresearch-diff,_.file-view)_.token.atrule]:text-syntax-orange [:is(&,_.openresearch-diff,_.file-view)_.token.attr-value]:text-syntax-orange [:is(&,_.openresearch-diff,_.file-view)_.token.keyword]:text-syntax-purple [:is(&,_.openresearch-diff,_.file-view)_.token.function]:text-syntax-blue [:is(&,_.openresearch-diff,_.file-view)_.token.decorator]:text-syntax-blue [:is(&,_.openresearch-diff,_.file-view)_.token.def]:text-syntax-blue [:is(&,_.openresearch-diff,_.file-view)_.token.class-name]:text-syntax-yellow [:is(&,_.openresearch-diff,_.file-view)_.token.namespace]:text-syntax-yellow [:is(&,_.openresearch-diff,_.file-view)_.token.regex]:text-syntax-green [:is(&,_.openresearch-diff,_.file-view)_.token.important]:text-syntax-red [:is(&,_.openresearch-diff,_.file-view)_.token.variable]:text-syntax-red [:is(&,_.openresearch-diff,_.file-view)_.token.parameter]:text-syntax-text">
+    <div dir="auto" data-part-id={partId} data-streaming={predict || undefined} className={cn("md min-w-0 wrap-anywhere text-text leading-relaxed [&_>_*:first-child]:mt-0 [&_>_*:last-child]:mb-0 [&_p]:my-2.5 [&_p]:mx-0 [&_strong]:text-text [&_strong]:font-semibold [&_pre]:bg-surface [&_pre]:border [&_pre]:border-border-muted [&_pre]:rounded-md [&_pre]:py-2 [&_pre]:px-3 [&_pre]:overflow-x-auto [&_pre]:text-sm [&_pre]:text-text [&_code]:font-mono [&_:is(code,.mention-chip)]:text-sm [&_code]:font-normal [&_code]:text-text [&_code]:bg-surface [&_code]:border [&_code]:border-border-variant [&_code]:rounded-xs [&_code]:py-px [&_code]:px-1 [&_.katex]:text-prose-emphasis [&_.katex-display]:my-3 [&_.katex-display]:mx-0 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden [&_.katex-display]:py-0.5 [&_.katex-display]:px-0 [&_.file-chip]:inline-flex [&_.file-chip]:items-center [&_.file-chip]:gap-1 [&_.file-chip]:max-w-full [&_.file-chip]:my-0 [&_.file-chip]:mx-px [&_.file-chip]:py-0 [&_.file-chip]:px-1.5 [&_.file-chip]:align-baseline [&_.file-chip]:font-mono [&_.file-chip]:text-sm [&_.file-chip]:font-medium [&_.file-chip]:text-text [&_.file-chip]:bg-panel [&_.file-chip]:border [&_.file-chip]:border-border-variant [&_.file-chip]:rounded-xs [&_.file-chip]:cursor-pointer [&_.file-chip:hover:not(:disabled)]:bg-surface [&_.file-chip_svg]:flex-none [&_.file-chip_svg]:opacity-60 [&_.file-chip-label]:min-w-0 [&_.file-chip-label]:overflow-hidden [&_.file-chip-label]:text-ellipsis [&_.file-chip-label]:whitespace-nowrap [&_.run-chip_svg]:opacity-100 [&_.run-chip_svg]:text-subtext [&_pre_code]:bg-none [&_pre_code]:bg-transparent [&_pre_code]:border-0 [&_pre_code]:text-inherit [&_pre_code]:p-0 [&_pre_code]:font-normal [&_h1]:text-text [&_h1]:text-prose-emphasis [&_h1]:font-semibold [&_h1]:mt-3 [&_h1]:mx-0 [&_h1]:mb-1.5 [&_h2]:text-text [&_h2]:text-prose-emphasis [&_h2]:font-semibold [&_h2]:mt-3 [&_h2]:mx-0 [&_h2]:mb-1.5 [&_h3]:text-text [&_h3]:text-prose-emphasis [&_h3]:font-semibold [&_h3]:mt-3 [&_h3]:mx-0 [&_h3]:mb-1.5 [&_h4]:text-text [&_h4]:text-prose-emphasis [&_h4]:font-semibold [&_h4]:mt-3 [&_h4]:mx-0 [&_h4]:mb-1.5 [&_ul]:my-1.5 [&_ul]:mx-0 [&_ul]:ps-5.5 [&_ol]:my-1.5 [&_ol]:mx-0 [&_ol]:ps-5.5 [&_li::marker]:text-text [&_table]:border-collapse [&_table]:block [&_table]:w-max [&_table]:max-w-full [&_table]:text-sm [&_table]:my-2.5 [&_table]:mx-0 [&_table]:border [&_table]:border-border [&_table]:rounded-md [&_table]:overflow-x-auto [&_th]:border-b [&_th]:border-b-border-variant [&_th]:py-2 [&_th]:px-3.5 [&_th]:text-start [&_th]:text-text [&_th]:break-normal [&_th]:break-words [&_td]:border-b [&_td]:border-b-border-variant [&_td]:py-2 [&_td]:px-3.5 [&_td]:text-start [&_td]:text-text [&_td]:break-normal [&_td]:break-words [&_tr:last-child_td]:border-b-0 [&_thead_th]:bg-surface [&_thead_th]:font-medium [&_thead_th]:text-text [&_thead_th]:border-b [&_thead_th]:border-b-border [&_tbody_tr:hover_td]:bg-surface [&_blockquote]:my-1.5 [&_blockquote]:mx-0 [&_blockquote]:pt-0.5 [&_blockquote]:pe-0 [&_blockquote]:pb-0.5 [&_blockquote]:ps-2.5 [&_blockquote]:border-s-[3px] [&_blockquote]:border-s-border [&_blockquote]:text-subtext [:is(&,_.openresearch-diff,_.file-view)_.token.comment]:italic [:is(&,_.openresearch-diff,_.file-view)_.token.prolog]:italic [:is(&,_.openresearch-diff,_.file-view)_.token.cdata]:italic [:is(&,_.openresearch-diff,_.file-view)_.token.operator]:text-syntax-cyan [:is(&,_.openresearch-diff,_.file-view)_.token.entity]:text-syntax-cyan [:is(&,_.openresearch-diff,_.file-view)_.token.url]:text-syntax-cyan [:is(&,_.openresearch-diff,_.file-view)_.token.comment]:text-syntax-comment [:is(&,_.openresearch-diff,_.file-view)_.token.prolog]:text-syntax-comment [:is(&,_.openresearch-diff,_.file-view)_.token.cdata]:text-syntax-comment [:is(&,_.openresearch-diff,_.file-view)_.token.punctuation]:text-syntax-text [:is(&,_.openresearch-diff,_.file-view)_.token.property]:text-syntax-red [:is(&,_.openresearch-diff,_.file-view)_.token.tag]:text-syntax-red [:is(&,_.openresearch-diff,_.file-view)_.token.deleted]:text-syntax-red [:is(&,_.openresearch-diff,_.file-view)_.token.constant]:text-syntax-orange [:is(&,_.openresearch-diff,_.file-view)_.token.symbol]:text-syntax-orange [:is(&,_.openresearch-diff,_.file-view)_.token.boolean]:text-syntax-orange [:is(&,_.openresearch-diff,_.file-view)_.token.number]:text-syntax-orange [:is(&,_.openresearch-diff,_.file-view)_.token.selector]:text-syntax-green [:is(&,_.openresearch-diff,_.file-view)_.token.attr-name]:text-syntax-green [:is(&,_.openresearch-diff,_.file-view)_.token.char]:text-syntax-green [:is(&,_.openresearch-diff,_.file-view)_.token.inserted]:text-syntax-green [:is(&,_.openresearch-diff,_.file-view)_.token.string]:text-syntax-green [:is(&,_.openresearch-diff,_.file-view)_.token.builtin]:text-syntax-yellow [:is(&,_.openresearch-diff,_.file-view)_.token.atrule]:text-syntax-orange [:is(&,_.openresearch-diff,_.file-view)_.token.attr-value]:text-syntax-orange [:is(&,_.openresearch-diff,_.file-view)_.token.keyword]:text-syntax-purple [:is(&,_.openresearch-diff,_.file-view)_.token.function]:text-syntax-blue [:is(&,_.openresearch-diff,_.file-view)_.token.decorator]:text-syntax-blue [:is(&,_.openresearch-diff,_.file-view)_.token.def]:text-syntax-blue [:is(&,_.openresearch-diff,_.file-view)_.token.class-name]:text-syntax-yellow [:is(&,_.openresearch-diff,_.file-view)_.token.namespace]:text-syntax-yellow [:is(&,_.openresearch-diff,_.file-view)_.token.regex]:text-syntax-green [:is(&,_.openresearch-diff,_.file-view)_.token.important]:text-syntax-red [:is(&,_.openresearch-diff,_.file-view)_.token.variable]:text-syntax-red [:is(&,_.openresearch-diff,_.file-view)_.token.parameter]:text-syntax-text", className)}>
       <StreamingContext value={predict}>
         <StreamingMarkdown
           content={normalizeMarkdownForRendering(text, { predictMath: predict })}

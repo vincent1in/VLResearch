@@ -35,7 +35,7 @@ const appMenu: AppMenu[] = [
     command(appHotkeys["app.quit"]),
   ] },
   { id: "file", label: m.menu_file(), items: [
-    command(appHotkeys["task.new"]), command(appHotkeys["tab.keepOpen"]),
+    command(appHotkeys["task.new"]), command(appHotkeys["tab.new"]), command(appHotkeys["tab.keepOpen"]),
     command(appHotkeys["settings.open"], { windowsOnly: true }),
     { kind: "separator" },
     command(appHotkeys["tab.close"]), command(appHotkeys["window.close"], { macOnly: true }),
@@ -48,6 +48,8 @@ const appMenu: AppMenu[] = [
     { kind: "native", name: "copy", label: m.menu_copy(), hotkey: "Mod+C" },
     { kind: "native", name: "paste", label: m.menu_paste(), hotkey: "Mod+V" },
     { kind: "native", name: "select_all", label: m.menu_select_all(), hotkey: "Mod+A" },
+    { kind: "separator" },
+    command(appHotkeys["chat.find"]),
   ] },
   { id: "view", label: m.menu_view(), items: [
     command(appHotkeys["sidebar.toggle"], { checked: false }),

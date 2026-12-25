@@ -53,7 +53,6 @@ fn main() {
 
     println!("cargo:rustc-env=ORX_BUILD_CHANNEL={channel}");
 
-    // `desktop_app`: this build includes the windowed app (src/commands/app.rs).
     println!("cargo:rustc-check-cfg=cfg(desktop_app)");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let linux_desktop = os == "linux" && std::env::var_os("CARGO_FEATURE_DESKTOP").is_some();
@@ -64,18 +63,26 @@ fn main() {
     embed_windows_icon();
 }
 
-/// Resource 1 is the icon Explorer shows for orx.exe and the app window loads.
 fn embed_windows_icon() {
     println!("cargo:rerun-if-changed=windows/OpenResearch.ico");
+    println!("cargo:rerun-if-changed=windows/orx.manifest");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let icon = manifest_dir.join("windows").join("OpenResearch.ico");
-    // An absolute path, so it doesn't matter which directory rc.exe resolves against.
     let rc = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("icon.rc");
-    let escaped = icon.display().to_string().replace('\\', "\\\\");
-    std::fs::write(&rc, format!("1 ICON \"{escaped}\"\n")).unwrap();
+    let escape = |path: std::path::PathBuf| path.display().to_string().replace('\\', "\\\\");
+    let manifest = manifest_dir.join("windows").join("orx.manifest");
+    std::fs::write(
+        &rc,
+        format!(
+            "1 ICON \"{}\"\n1 24 \"{}\"\n",
+            escape(icon),
+            escape(manifest)
+        ),
+    )
+    .unwrap();
     embed_resource::compile(&rc, embed_resource::NONE)
         .manifest_required()
         .unwrap();

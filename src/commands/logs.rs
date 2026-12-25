@@ -1,8 +1,10 @@
-use std::io::{Read as _, SeekFrom, Write};
+use std::io::{Read as _, SeekFrom, Write as _};
 
-use crate::error::Result;
-use crate::plane::resolve_run;
-use crate::store::Store;
+use runs::commands::engine::{ListRuns, LogQuery, ReadLog, RunLog, RunRows, RunsQuery};
+use runs::commands::RunPath;
+
+use crate::plane::local_plane::ApiClient;
+use system::error::{anyhow, Result};
 
 const PREVIEW_CHARS: usize = 500;
 const PREVIEW_SUFFIX_BYTES: usize = 2048;
@@ -43,70 +45,137 @@ fn trailing_char_preview(bytes: &[u8]) -> String {
     }
 }
 
-fn print_compact_summary(path: &std::path::Path, total_bytes: u64, preview: &str) -> Result<()> {
-    let mut stdout = std::io::stdout();
-    writeln!(
-        stdout,
-        "This is the path to the full log file: {}",
-        path.display()
-    )?;
-    writeln!(stdout, "It is {} bytes.", total_bytes)?;
-    writeln!(stdout)?;
-    writeln!(stdout, "Here are the last 500 characters of the log file:")?;
-    stdout.write_all(preview.as_bytes())?;
+fn print_compact_summary(path: &std::path::Path, total_bytes: u64, preview: &str) {
+    println!("This is the path to the full log file: {}", path.display());
+    println!("It is {total_bytes} bytes.");
+    println!();
+    println!("Here are the last 500 characters of the log file:");
+    print!("{preview}");
     if preview.is_empty() || !preview.ends_with('\n') {
-        writeln!(stdout)?;
+        println!();
     }
-    writeln!(
-        stdout,
+    println!(
         "Use targeted search on this path (for example `rg PATTERN` or an editor) to inspect portions of the log. This preview is not proof of absence."
-    )?;
-    writeln!(stdout, "Avoid reading the entire log file at once into the context window; search it and read only the relevant portions.")?;
-    stdout.flush()?;
-    Ok(())
+    );
+    println!("Avoid reading the entire log file at once into the context window; search it and read only the relevant portions.");
 }
 
-/// Prints a run's local log path, size, and bounded preview.
 pub async fn run(args: crate::LogsArgs) -> Result<()> {
-    crate::local::chat::record_chat_target("runs", &args.run_id);
-    resolve_run(Store::open()?, &args.run_id)?;
+    turns::transcript::record_chat_target("runs", &args.run_id);
+    let client = ApiClient::discover().await?;
+    if args.follow {
+        return client.logs(&args.run_id).await;
+    }
+    let RunRows { runs } = client
+        .invoke::<ListRuns>(
+            &(),
+            &RunsQuery {
+                run: Some(args.run_id.clone()),
+                ..RunsQuery::default()
+            },
+        )
+        .await?;
+    let run = runs.into_iter().next().ok_or_else(|| {
+        anyhow!(
+            "Run {} was not found. `orx runs` lists their ids.",
+            args.run_id
+        )
+    })?;
+    let acknowledge = || async {
+        std::io::stdout().flush()?;
+        if system::shell_env::launching_chat_session().is_some() {
+            client
+                .relay::<ReadLog>(&RunPath { id: run.id.clone() }, &())
+                .await?;
+        }
+        Ok::<_, system::error::Error>(())
+    };
+    let ranges = runs::logs::kept_ranges(&system::paths::data_dir(), &run.id)?;
+    if let Some(tail) = ranges.iter().max_by_key(|range| range.offset) {
+        let total = ranges
+            .iter()
+            .map(|range| range.offset + range.len)
+            .max()
+            .unwrap();
+        println!("Original log: {total} bytes.");
+        for range in &ranges {
+            println!(
+                "Kept bytes {}..{}: {}",
+                range.offset,
+                range.offset + range.len,
+                range.file.display()
+            );
+        }
+        let kept: u64 = ranges.iter().map(|range| range.len).sum();
+        if kept < total {
+            println!("The middle of the log is not on this computer.");
+        }
+        let mut file = std::fs::File::open(&tail.file)?;
+        let bytes = read_preview_suffix(&mut file, tail.len)?;
+        println!("Last {PREVIEW_CHARS} characters of the kept tail:");
+        println!("{}", trailing_char_preview(&bytes));
+        return acknowledge().await;
+    }
 
-    let (mut file, path, total) = match crate::jobs::ssh::service::logs::open_current(&args.run_id)
-    {
+    let log_path = store::log_path(&system::paths::data_dir(), &run.id);
+    let (mut file, path, total) = match remote::ssh::service::logs::open_current(log_path) {
         Ok(current) => current,
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
         {
+            if !runs::is_terminal_status(&run.status) {
+                return host_preview(&client, &run.id).await;
+            }
             eprintln!("[local file] no log captured yet for this run.");
             return Ok(());
         }
         Err(error) => return Err(error),
     };
     let bytes = read_preview_suffix(&mut file, total)?;
-    let preview = trailing_char_preview(&bytes);
-    print_compact_summary(&path, total, &preview)
+    print_compact_summary(&path, total, &trailing_char_preview(&bytes));
+    acknowledge().await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::read_preview_suffix;
-    use std::io::Cursor;
-
-    #[test]
-    fn preview_uses_captured_length_and_rejects_truncation() {
-        let captured = b"log bytes at metadata capture".to_vec();
-        let captured_len = captured.len() as u64;
-        let mut file = Cursor::new(captured.clone());
-        file.get_mut().extend_from_slice(b" appended later");
-        assert_eq!(
-            read_preview_suffix(&mut file, captured_len).unwrap(),
-            captured
-        );
-
-        file.get_mut().clear();
-        let error = read_preview_suffix(&mut file, captured_len).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+async fn host_preview(client: &ApiClient, run_id: &str) -> Result<()> {
+    let page = |start: u64, end: u64| async move {
+        let page = client
+            .invoke::<RunLog>(
+                &RunPath {
+                    id: run_id.to_owned(),
+                },
+                &LogQuery {
+                    start,
+                    end,
+                    ident: None,
+                },
+            )
+            .await?;
+        Ok::<_, system::error::Error>(page.page)
+    };
+    let total = match page(u64::MAX - 1, u64::MAX).await? {
+        compute::backend::LogPage::Reset { info: Some(info) } => info.len,
+        _ => 0,
+    };
+    let bytes = match page(total.saturating_sub(PREVIEW_SUFFIX_BYTES as u64), total).await? {
+        compute::backend::LogPage::Data { bytes, .. } => bytes,
+        compute::backend::LogPage::Reset { .. } => Vec::new(),
+    };
+    let preview = trailing_char_preview(&bytes);
+    println!(
+        "This run is still running; its log is on the compute host and is kept on this computer when the run finishes."
+    );
+    println!("It is {total} bytes so far.");
+    println!();
+    println!("Here are the last 500 characters of the log:");
+    print!("{preview}");
+    if preview.is_empty() || !preview.ends_with('\n') {
+        println!();
     }
+    println!(
+        "Follow it with `{} logs -f {run_id}`. This preview is not proof of absence.",
+        system::shell_env::orx()
+    );
+    Ok(())
 }

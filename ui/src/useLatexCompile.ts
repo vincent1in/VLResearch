@@ -1,41 +1,26 @@
-// The compile side of a .tex tab: probe the machine for an engine, compile the
-// file to a real PDF, and track whether that PDF still matches the source.
-// Split out of FileViewer, which already carries three file sources, an editor
-// and five render modes.
+import { useWorkspace } from "./workspace";
 
 import { useQuery } from "@tanstack/react-query";
 
-import { getLatexEngineQuery } from "./queries/files";
-
 import { useCallback, useEffect, useRef, useState } from "react";
-import { compileLatex } from "./api";
+
 import { m } from "./paraglide/messages.js";
 
 interface CompiledPdf {
-  /** Checkout-relative path of the PDF, for the raw-file URL. */
   path: string;
-  /** Cache-buster, so a recompile reloads the PDF without refetching the source. */
   version: number;
-  /** Source it was built from — the only way to know it has gone stale. */
   source: string;
 }
 
 export interface LatexCompile {
-  /** The engine that will run; null when the machine has none, undefined while probing. */
   engine: string | null | undefined;
-  /** Install guidance, present only when there is no engine. */
   installHint: string | null;
-  /** A paste-ready install command, where this platform has one. */
   installCommand: string | null;
   compiling: boolean;
   compiled: CompiledPdf | null;
-  /** The PDF no longer matches the source in the editor. */
   stale: boolean;
-  /** Engine output, present when the run reported errors. */
   log: string | null;
-  /** A PDF was produced, but not cleanly. */
   builtWithErrors: boolean;
-  /** The toolchain could not honour the document's requested engine. */
   note: string | null;
   error: string | null;
   showPdf: boolean;
@@ -54,23 +39,24 @@ export function useLatexCompile({
   sessionId,
   enabled,
   autoRun = true,
+  revealOnCompile,
   onManualAction,
   ready,
   source,
 }: {
   projectId: string;
-  /** The path that answered — an artifacts tab can resolve under another name. */
   filePath: string;
   sessionId?: string;
-  /** This is a .tex file the compiler can actually reach (live checkout). */
   enabled: boolean;
   autoRun?: boolean;
+  revealOnCompile: boolean;
   onManualAction?: () => void;
-  /** The file has loaded, so `source` is real and not the empty initial buffer. */
   ready: boolean;
-  /** The live edit buffer, which is what a compile should reflect. */
   source: string;
 }): LatexCompile {
+  const { getLatexEngineQuery } = useWorkspace().queries;
+  const { compileLatex } = useWorkspace().api;
+
   const engineQuery = useQuery({ ...getLatexEngineQuery(), enabled, subscribed: enabled });
   const engine = engineQuery.data?.engine ?? (engineQuery.isPending ? undefined : null);
   const installHint = engineQuery.data?.hint ?? null;
@@ -88,9 +74,10 @@ export function useLatexCompile({
     if (next) setViewNonce((n) => n + 1);
   }, []);
 
-  // Read at call time, so typing doesn't rebuild `compile` on every keystroke.
   const sourceRef = useRef(source);
   sourceRef.current = source;
+  const revealOnCompileRef = useRef(revealOnCompile);
+  revealOnCompileRef.current = revealOnCompile;
 
   // The in-flight guard lives in a ref, not in a setState updater: React
   // double-invokes updaters under StrictMode, so a guard inside one lets two
@@ -103,12 +90,13 @@ export function useLatexCompile({
     compilingRef.current = true;
     setCompiling(true);
     const built = sourceRef.current;
+    const reveal = revealOnCompileRef.current;
     setError(null);
     setLog(null);
     setNote(null);
     compileLatex(projectId, filePath, { sessionId })
       .then((result) => {
-        const pdfPath = result.pdfPath;
+        const { pdfPath } = result;
         if (result.ok && pdfPath) {
           setCompiled((prev) => ({
             path: pdfPath,
@@ -116,18 +104,16 @@ export function useLatexCompile({
             source: built,
           }));
           setBuiltWithErrors(result.hadErrors);
-          setNote(result.note);
-          // A document that built despite errors still shows the log — the
-          // errors are usually why a reference or a float looks wrong.
-          if (result.hadErrors) setLog(result.log?.trim() || null);
-          showPdfPane(true);
+          setNote(result.note ?? null);
+          if (result.hadErrors) setLog(result.log.trim() || null);
+          if (reveal && revealOnCompileRef.current) showPdfPane(true);
           return;
         }
         setCompiled(null);
         setBuiltWithErrors(false);
-        setNote(result.note);
+        setNote(result.note ?? null);
         setShowPdf(false);
-        setLog(result.log?.trim() || m.latex_no_pdf_or_log());
+        setLog(result.log.trim() || m.latex_no_pdf_or_log());
       })
       .catch((e: unknown) => {
         setCompiled(null);
@@ -140,10 +126,8 @@ export function useLatexCompile({
         compilingRef.current = false;
         setCompiling(false);
       });
-  }, [projectId, filePath, sessionId, showPdfPane]);
+  }, [compileLatex, projectId, filePath, sessionId, showPdfPane]);
 
-  // Render the real document on open. Once per file: a compile that fails must
-  // not spin, and the user can retry from the header.
   useEffect(() => {
     if (!enabled || !autoRun || !ready || !engine) return;
     if (autoCompiled.current === filePath) return;
