@@ -29,6 +29,10 @@ pub const RETIRED_SKILL_NAMES: &[&str] = &[
     "orx-evidence",
     "orx-logs",
     "orx-instances",
+    // VLResearch: merged into orx-improve.
+    "orx-metrics",
+    "orx-ideas",
+    "orx-findings",
 ];
 
 const FULL_ONLY: &[&str] = &["orx-create"];

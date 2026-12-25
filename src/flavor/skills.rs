@@ -6,10 +6,7 @@
 mod tests {
     use crate::local::agent_skills::{find, skills, AgentSkill, SkillSet};
 
-    const NAMES: [&str; 6] = [
-        "orx-metrics",
-        "orx-ideas",
-        "orx-findings",
+    const NAMES: [&str; 3] = [
         "orx-grill",
         "orx-improve",
         "orx-writing",
@@ -38,7 +35,7 @@ mod tests {
     #[test]
     fn the_metrics_helper_prints_what_the_ledger_parses() {
         // The helper's own format string, applied to a typical record.
-        let helper = skill("orx-metrics")
+        let helper = skill("orx-improve")
             .resources
             .iter()
             .find(|resource| resource.path == "assets/orx_metrics.py")

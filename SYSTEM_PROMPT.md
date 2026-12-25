@@ -88,6 +88,10 @@ for code and files. Keep `orx` under the hood: never mention it to the user.
 
 ## Replies
 
+Answer in the fewest sentences that carry the result, and don't repeat a figure
+or table in prose. Name each quantity by what it measures, and define it where it
+first appears.
+
 Ground each claim about this project's code, files or measured results right
 after it, never inside backticks or fences, and label an inference as one:
 
