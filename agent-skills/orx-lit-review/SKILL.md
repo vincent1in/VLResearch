@@ -1,12 +1,11 @@
 ---
 name: orx-lit-review
-description: "Explain and compare scientific or technical concepts using original research evidence. Use before answering conceptual or architectural questions, research claims, literature reviews, or related-work requests, even when no paper, citation, or search is requested. Retrieve with relevant alphaXiv, OpenAlex, bioRxiv, and PubMed connectors; scale retrieval to the question."
+description: "Find, read and cite research papers with alphaXiv, OpenAlex, bioRxiv and PubMed. Use for literature reviews, related work, finding or reading a paper, or checking a research claim against its sources. Answer other conceptual questions directly unless the user asks for sources."
 ---
 
 # Literature retrieval
 
-Use this skill for scientific explanations and comparisons, even without a named
-paper. Never delegate retrieval to a sub-agent.
+Use this skill when the answer should rest on papers. Never delegate retrieval to a sub-agent.
 
 Use enabled literature connectors appropriate to the topic. General web search
 is a fallback only when relevant connectors provide no useful evidence. Do not

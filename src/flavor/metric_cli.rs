@@ -137,7 +137,7 @@ fn direction_flag(maximize: bool, minimize: bool) -> Option<Direction> {
     }
 }
 
-const HOW_TO_REPORT: &str = "Print lines like `ORX_METRIC {\"key\": \"val_loss\", \"value\": 0.42, \"step\": 100}` from the run's code; `orx skill metrics` has the details.";
+const HOW_TO_REPORT: &str = "Print lines like `ORX_METRIC {\"key\": \"val_loss\", \"value\": 0.42, \"step\": 100}` from the run's code; `orx skill improve` has the details.";
 
 fn show(store: &Store, run_id: &str, json: bool) -> Result<()> {
     let run = crate::local::resolve::resolve_run(store, run_id)?;
