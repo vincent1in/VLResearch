@@ -25,7 +25,7 @@ ORX_METRIC {"key": "val_ic", "value": 0.031, "step": 1200}
 ORX_METRIC {"step": 1200, "val_ic": 0.031, "train_loss": 0.42}
 ```
 
-`orx skill metrics/assets/orx_metrics.py` prints a small Python helper that writes these lines. Then:
+`orx skill improve/assets/orx_metrics.py` prints a small Python helper that writes these lines. Then:
 
 ```sh
 orx metric primary <projectId> val_ic --maximize   # once per optimization
@@ -37,7 +37,7 @@ orx metric guard <projectId> output_diff --max 0   # a bound another key must ke
 
 A guard holds what must not change while the primary metric improves: a speed-up's output must match the baseline's (`output_diff` at most 0), or turnover must stay under a cap. An experiment that breaks a guard, or doesn't report its key, can't be kept or become the best, whatever it gained. Guards can also be set under Limits in the Research view's brief form.
 
-A run's score is the last value it reported, and an experiment's is the mean of its finished runs, so have each run draw its own seed. A noise floor (`--noise-floor`) is the smallest gain worth keeping; leave it unset unless smaller gains wouldn't matter in practice. Choose a validation metric as primary, and keep test splits for final reports; when a key is reported under several splits, `orx metric primary` asks which one to score (`--split val`). Coding agents in VLResearch chats get these instructions as the `orx-metrics` skill.
+A run's score is the last value it reported, and an experiment's is the mean of its finished runs, so have each run draw its own seed. A noise floor (`--noise-floor`) is the smallest gain worth keeping; leave it unset unless smaller gains wouldn't matter in practice. Choose a validation metric as primary, and keep test splits for final reports; when a key is reported under several splits, `orx metric primary` asks which one to score (`--split val`). Coding agents in VLResearch chats get these instructions as the `orx-improve` skill.
 
 ## Tracking ideas
 
@@ -51,7 +51,7 @@ orx idea done <ideaId>                  # measured against the parent: kept or r
 orx idea calibration <projectId>        # how well forecasts have held up, and which classes of idea pay
 ```
 
-Forecasts are changes in the primary metric, in its units and sign. Once five ideas have been tested, orx also reads each new forecast in the light of past ones: shifted by the mean error, with its interval stretched until 80% of past outcomes would have landed inside. Agents follow the same steps through the `orx-ideas` skill.
+Forecasts are changes in the primary metric, in its units and sign. Once five ideas have been tested, orx also reads each new forecast in the light of past ones: shifted by the mean error, with its interval stretched until 80% of past outcomes would have landed inside. Agents follow the same steps through the `orx-improve` skill.
 
 When a kept idea makes a new best, orx queues a replicate: run the same experiment again with a new seed. If the gain was luck, the experiment's mean falls back, the best returns to what it was, and the idea is refuted. `orx idea next` takes replicates before new ideas.
 

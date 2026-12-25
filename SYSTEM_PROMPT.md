@@ -79,6 +79,10 @@ normal repository tools for code and file inspection. Use this project id
 
 ## Evidence and links in chat
 
+Answer in the fewest sentences that carry the result, and don't repeat a figure
+or table in prose. Name each quantity by what it measures, and define it where it
+first appears.
+
 Ground substantive claims about this project's code, files, artifacts, or
 measured results with a clickable reference immediately after the claim. Clearly
 label an inference instead of presenting it as an observation.

@@ -1038,7 +1038,7 @@ export function kickoffMessage(projectId: string, optimizationId: string, seedId
     "",
     "Scope it with me using the orx-grill skill, starting from what I filled in:",
     "- ask only about what's missing or unclear, each question with your recommended answer;",
-    "- check the data and the baseline on the compute host with probe runs, and measure the noise floor from three seeds;",
+    "- check the data and the baseline on the compute host with probe runs, running the baseline three times to see how far it moves between seeds;",
     "- review the code for leakage, and file what you find as blockers;",
     "- propose more ideas, each with a forecast, a cost and a kill test.",
     "",

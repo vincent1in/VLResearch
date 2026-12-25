@@ -41,7 +41,15 @@ pub struct AgentSkill {
     pub resources: &'static [AgentSkillResource],
 }
 
-pub const RETIRED_SKILL_NAMES: &[&str] = &["orx-lit", "orx-compute-k8s", "orx-evidence"];
+pub const RETIRED_SKILL_NAMES: &[&str] = &[
+    "orx-lit",
+    "orx-compute-k8s",
+    "orx-evidence",
+    // VLResearch: merged into orx-improve.
+    "orx-metrics",
+    "orx-ideas",
+    "orx-findings",
+];
 
 /// Which module set to serve. Both sets use the same canonical module bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,7 +200,7 @@ const S_AGENT_DELEGATION: AgentSkill = AgentSkill {
 };
 const S_LIT: AgentSkill = AgentSkill {
     name: "orx-lit-review",
-    description: "Explain and compare scientific or technical concepts using original research evidence. Use before answering conceptual or architectural questions, research claims, literature reviews, or related-work requests, even when no paper, citation, or search is requested. Retrieve with relevant alphaXiv, OpenAlex, bioRxiv, and PubMed connectors; scale retrieval to the question.",
+    description: "Find, read and cite research papers with alphaXiv, OpenAlex, bioRxiv and PubMed. Use for literature reviews, related work, finding or reading a paper, or checking a research claim against its sources. Answer other conceptual questions directly unless the user asks for sources.",
     content: LIT,
     resources: &[],
 };
